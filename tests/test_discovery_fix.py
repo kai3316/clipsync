@@ -1097,3 +1097,100 @@ def test_the_rebuild_log_names_its_own_reason(monkeypatch, caplog):
         "Rebuilt mDNS sockets after a browse that stopped hearing answers" in line for line in lines
     ), lines
     assert not any("after a network change" in line for line in lines), lines
+
+
+# ── the sleeping-laptop shape: cached ≠ deaf ────────────────────────────
+
+
+def _cache_with(alias: str, address_live: bool):
+    """A cache double whose PTR is live and whose address record is as asked.
+
+    The real TTLs are the point: the PTR (4500 s) outlives the A record
+    (120 s) by over an hour, so a lid-closed laptop keeps its PTR here long
+    after it stopped speaking.
+    """
+    from zeroconf.const import _TYPE_A, _TYPE_AAAA, _TYPE_SRV
+
+    ptr = SimpleNamespace(alias=alias, is_expired=lambda now: False)
+    srv = SimpleNamespace(server="sleepy.local.", is_expired=lambda now: False)
+    addr = SimpleNamespace(is_expired=lambda now: not address_live)
+
+    def lookup(name, rtype, rclass):
+        if rtype == _TYPE_PTR:
+            return [ptr]
+        if rtype == _TYPE_SRV:
+            return [srv]
+        if rtype in (_TYPE_A, _TYPE_AAAA):
+            return [addr]
+        return []
+
+    return SimpleNamespace(get_all_by_details=lookup)
+
+
+def _primed_for_rebuild(subject, answering):
+    """Six answerless rounds with a recent sighting: the repair's threshold."""
+    import time
+
+    answering.clear()
+    with subject._heard_lock:
+        subject._heard.clear()
+    subject._last_peer_seen_at = time.monotonic()
+    subject._empty_rounds = discovery_module.BROWSE_REBUILD_AFTER_EMPTY_ROUNDS
+
+
+def test_a_sleeping_peers_lingering_ptr_is_not_deafness():
+    """The field shape: 592 rebuilds for a network whose laptops were asleep.
+
+    The peer was reported lost when its stale window ran out, but its PTR
+    lives on in the cache for over an hour.  Its address record expired long
+    ago — nobody has spoken for it since it slept — so the silence is the
+    network's, and new sockets cannot fix it.
+    """
+    subject, _found, _lost, answering = rig({})
+    alias = "Sleepy-1234._clipsync._tcp.local."
+    subject._zc.cache = _cache_with(alias, address_live=False)
+    _primed_for_rebuild(subject, answering)
+    rebuilt: list[str] = []
+    subject._restart_zeroconf = lambda reason="": rebuilt.append(reason)
+
+    assert subject._repair_deaf_browse() is False
+    assert rebuilt == []
+
+
+def test_a_cached_service_with_a_live_address_still_triggers_the_repair():
+    """The control: a service that spoke recently is evidence worth repairing for."""
+    subject, _found, _lost, answering = rig({})
+    alias = "Awake-5678._clipsync._tcp.local."
+    subject._zc.cache = _cache_with(alias, address_live=True)
+    _primed_for_rebuild(subject, answering)
+    rebuilt: list[str] = []
+    subject._restart_zeroconf = lambda reason="": rebuilt.append(reason)
+
+    assert subject._repair_deaf_browse() is True
+    assert rebuilt == ["a browse that stopped hearing answers"]
+
+
+def test_a_live_tcp_link_keeps_the_original_deafness_repair():
+    """The fault the repair was built for: mDNS silent, TCP still up."""
+    subject, _found, _lost, answering = rig({"Kitchen-9f2a": "peer-2"})
+    subject._presence_round()  # discover the peer
+    subject.set_link_checker(lambda pid: True)
+    _primed_for_rebuild(subject, answering)
+    rebuilt: list[str] = []
+    subject._restart_zeroconf = lambda reason="": rebuilt.append(reason)
+
+    assert subject._repair_deaf_browse() is True
+    assert rebuilt == ["a browse that stopped hearing answers"]
+
+
+def test_known_peers_with_dead_links_are_a_silent_network():
+    """Every known peer's TCP link is dead: their silence is their own."""
+    subject, _found, _lost, answering = rig({"Kitchen-9f2a": "peer-2"})
+    subject._presence_round()
+    subject.set_link_checker(lambda pid: False)
+    _primed_for_rebuild(subject, answering)
+    rebuilt: list[str] = []
+    subject._restart_zeroconf = lambda reason="": rebuilt.append(reason)
+
+    assert subject._repair_deaf_browse() is False
+    assert rebuilt == []

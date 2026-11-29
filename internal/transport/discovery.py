@@ -28,7 +28,7 @@ from zeroconf import (
 # The wire numbers for a PTR question.  Not exported at the top level -- the
 # protocol constants have no public names -- and the alternative is writing
 # 12 and 1 into a query nobody can check.
-from zeroconf.const import _CLASS_IN, _FLAGS_QR_QUERY, _TYPE_PTR
+from zeroconf.const import _CLASS_IN, _FLAGS_QR_QUERY, _TYPE_A, _TYPE_AAAA, _TYPE_PTR, _TYPE_SRV
 
 from internal.protocol.clipboard_limits import peer_clipboard_limit
 from internal.system.updater import running_shell
@@ -1231,32 +1231,63 @@ class Discovery:
         except Exception:
             logger.debug("Discovery state callback failed", exc_info=True)
 
-    def _cached_service_names(self, zc=None) -> list[str]:
+    def _cached_service_names(self, zc=None, live_addresses_only: bool = False) -> list[str]:
         """The service instances the browser's cache still holds, minus our own.
 
         This is the counter-evidence the sweep and the repair need: a cache with
         services in it while a round answers nothing is a machine that can no
         longer hear, not a network that emptied.  Read through the library's own
         cache API where the stand-in object has no cache.
+
+        An expired PTR is not evidence of anything: it is a record nobody has
+        renewed, kept only until the cache sweeps it.  With *live_addresses_only*
+        the service must also hold an unexpired address record — the PTR's TTL
+        (4500 s) outlives the A record's (120 s) by over an hour, so a lid-closed
+        laptop's PTR sits here long after the machine stopped speaking.
         """
         zc = self._zc if zc is None else zc
         cache = getattr(zc, "cache", None)
         lookup = getattr(cache, "get_all_by_details", None)
         if not callable(lookup):
             return []
+        now = time.monotonic() * 1000
         try:
             records = lookup(self._service_type, _TYPE_PTR, _CLASS_IN) or []
         except Exception:
             return []
         names: list[str] = []
         for record in records:
+            expired = getattr(record, "is_expired", None)
+            if callable(expired) and expired(now):
+                continue
             alias = getattr(record, "alias", None)
-            if alias and alias != self._instance_name:
-                names.append(alias)
+            if not alias or alias == self._instance_name:
+                continue
+            if live_addresses_only and not self._cached_address_live(lookup, alias, now):
+                continue
+            names.append(alias)
         return names
 
-    def _browser_cached_service_count(self, zc=None) -> int:
-        return len(self._cached_service_names(zc))
+    @staticmethod
+    def _cached_address_live(lookup, alias: str, now: float) -> bool:
+        """Whether the service's SRV target still holds a live A/AAAA record."""
+        try:
+            for srv in lookup(alias, _TYPE_SRV, _CLASS_IN) or []:
+                expired = getattr(srv, "is_expired", None)
+                if callable(expired) and expired(now):
+                    continue
+                server = getattr(srv, "server", "")
+                for rtype in (_TYPE_A, _TYPE_AAAA):
+                    for addr in lookup(server, rtype, _CLASS_IN) or []:
+                        expired = getattr(addr, "is_expired", None)
+                        if not callable(expired) or not expired(now):
+                            return True
+        except Exception:
+            return False
+        return False
+
+    def _browser_cached_service_count(self, zc=None, live_addresses_only: bool = False) -> int:
+        return len(self._cached_service_names(zc, live_addresses_only))
 
     @staticmethod
     def _label(device_name: str, device_id_hash: str) -> str:
@@ -1907,6 +1938,40 @@ class Discovery:
             logger.warning("Re-registering mDNS failed: %s: %s", type(exc).__name__, exc)
         self._emit_state()
 
+    def _silence_is_the_networks(self, zc) -> bool:
+        """True when an unheard round is a sleeping network, not a deaf browse.
+
+        The repair was built for a machine whose mDNS reception broke while its
+        TCP links stayed up: the cache held peers, nobody answered, and only new
+        sockets brought the answers back.  A lid-closed laptop is the opposite
+        shape — its PTR lingers in the cache for up to 75 minutes while it
+        answers nothing, and no rebuild can wake it.  Rebuilding for that
+        silence churned the sockets 592 times in one field log and flapped the
+        sleeping peer's row on every pass.  So:
+
+        * a live TCP link to any known peer is the original deafness shape —
+          the repair applies;
+        * every known peer's link dead — the silence is theirs, not this
+          machine's, and new sockets cannot fix it;
+        * no known peer at all — the cache is the only evidence, and only
+          services whose address records are still live count: an expired
+          address is a machine that has not spoken since it slept.
+        """
+        with self._lock:
+            known = list(self._known_peers)
+            link_checker = self._link_checker
+        if known:
+            if link_checker is None:
+                return False
+            for pid in known:
+                try:
+                    if link_checker(pid):
+                        return False
+                except Exception:
+                    continue
+            return True
+        return self._browser_cached_service_count(zc, live_addresses_only=True) <= 0
+
     def _repair_deaf_browse(self, answered: int = 0, *, send_failed: bool = False) -> bool:
         """Rebuild the browse when asking produces nothing for a minute.
 
@@ -1932,6 +1997,9 @@ class Discovery:
           ran (332 rebuilds in one five-day log);
         * the browser's cache still holds our service type -- an empty cache is
           an empty network, and there is nothing to be deaf about;
+        * the silence is not a sleeping network's (see
+          :meth:`_silence_is_the_networks`): a lid-closed laptop's cached PTR
+          is not evidence this machine stopped hearing;
         * the wait since the last rebuild has passed.  That wait starts at the
           cooldown and doubles for every rebuild that did not bring a peer back,
           up to ``BROWSE_REBUILD_MAX_BACKOFF_SECONDS``: one fault no rebuild can
@@ -1962,6 +2030,8 @@ class Discovery:
                 # Nothing in the cache to be deaf about.  (The browser's cache is
                 # the evidence the field logs were missing: with it the state line
                 # says "we hold 3 services and heard 0 answers" instead of nothing.)
+                return False
+            if self._silence_is_the_networks(zc):
                 return False
         else:
             # The exception itself proves the asking path is broken; neither a
