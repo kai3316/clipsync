@@ -596,7 +596,14 @@ const errorSummary = computed(() => {
   const code = state.error?.code;
   if (code === "DATA_INVALID") return t("数据目录需要修复，无法读取设备身份或剪贴板历史。");
   if (code === "DATA_IN_USE") return t("数据目录正被另一个 ClipSync 占用。");
-  return state.error?.message || "";
+  const message = state.error?.message || "";
+  // The updater's detail is an English fragment from the plugin; the band
+  // says what happened in the reader's own language and keeps the fragment
+  // under 详情, where it can be read and copied for a report.
+  if (code === "UPDATE_ERROR" || code === "UPDATE_DOWNLOAD_ERROR" || code === "UPDATE_INSTALL_ERROR") {
+    return message.split(/：|: /)[0] || message;
+  }
+  return message;
 });
 const recoverDialog = useDialog(recoverOpen);
 async function confirmRecover() {
@@ -6830,13 +6837,13 @@ async function translateText() {
                        check that cannot reach the server wants the release page
                        opened by hand, and a download that stopped halfway wants
                        another try.  The card used to say 更新失败 and stop. -->
-                  <div class="setting-actions">
+                  <div class="setting-actions setting-actions--card">
                     <button v-if="updateAttempt === 'download' && updateAvailable" type="button" @click="startUpdateDownload">{{ t("再试一次") }}</button>
                     <button type="button" @click="checkForUpdate">{{ t("重新检查") }}</button>
                     <button type="button" @click="openUpdateReleases">{{ t("手动下载最新版") }}</button>
                   </div>
                   <p class="note">{{ t("校验失败时不会安装未通过校验的文件；可以在发布页手动下载最新版，或先在另一台设备上完成更新。") }}</p>
-                  <ErrorDetail v-if="updateState.error" :code="String(updateState.error)" />
+                  <ErrorDetail v-if="updateState.error" code="UPDATE_ERROR" :message="String(updateState.error)" />
                 </div>
                 <p v-if="updateInstallable" class="note setting-note">{{ t("下载并安装最新版本，完成后应用会自动重启。") }}</p>
                 <p v-else class="note setting-note">{{ t("自动下载最新版本，下载完成后提示你手动替换旧版本。") }}</p>

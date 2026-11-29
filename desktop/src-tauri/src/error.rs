@@ -180,4 +180,22 @@ mod tests {
             "检查更新失败：signature verification failed"
         );
     }
+
+    #[test]
+    fn a_failed_download_or_install_is_not_worded_as_a_failed_check() {
+        let _held = locale();
+        // The band said "检查更新失败" for every UPDATE_ERROR, so a signature
+        // refusal during the install read as a check that never reached the
+        // server — the wrong step, and the wrong thing to retry.
+        let download = BridgeError::new("UPDATE_DOWNLOAD_ERROR", "signature verification failed");
+        assert_eq!(
+            download.localized_message(),
+            "更新下载失败：signature verification failed"
+        );
+        let install = BridgeError::new("UPDATE_INSTALL_ERROR", "signature verification failed");
+        assert_eq!(
+            install.localized_message(),
+            "更新安装失败：signature verification failed"
+        );
+    }
 }

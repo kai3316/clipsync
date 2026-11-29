@@ -70,6 +70,8 @@ pub struct Errors {
     pub sidecar_start_failed: &'static str,
     pub startup_timeout: &'static str,
     pub update_error: &'static str,
+    pub update_download_error: &'static str,
+    pub update_install_error: &'static str,
     /// What this language calls the sidecar's own last words (`{detail}`).
     pub reason_detail: &'static str,
 }
@@ -96,6 +98,8 @@ impl Errors {
             "SIDECAR_START_FAILED" => self.sidecar_start_failed,
             "STARTUP_TIMEOUT" => self.startup_timeout,
             "UPDATE_ERROR" => self.update_error,
+            "UPDATE_DOWNLOAD_ERROR" => self.update_download_error,
+            "UPDATE_INSTALL_ERROR" => self.update_install_error,
             _ => return None,
         })
     }
@@ -247,6 +251,8 @@ const ZH: Strings = Strings {
         sidecar_start_failed: "无法启动后台进程（{detail}）。",
         startup_timeout: "后台进程没有在时限内就绪。{reason}",
         update_error: "检查更新失败：{detail}",
+        update_download_error: "更新下载失败：{detail}",
+        update_install_error: "更新安装失败：{detail}",
         reason_detail: "原因：{detail}",
     },
 };
@@ -306,6 +312,8 @@ const EN: Strings = Strings {
         sidecar_start_failed: "Could not start the background process ({detail}).",
         startup_timeout: "The background process did not become ready in time. {reason}",
         update_error: "Could not check for updates: {detail}",
+        update_download_error: "Update download failed: {detail}",
+        update_install_error: "Update install failed: {detail}",
         reason_detail: "Reason: {detail}",
     },
 };
@@ -431,7 +439,7 @@ pub(crate) mod tests {
     }
 
     /// Every field, so the tests below cannot miss a new one.
-    fn all(strings: &Strings) -> [&'static str; 48] {
+    fn all(strings: &Strings) -> [&'static str; 50] {
         [
             strings.tray.device,
             strings.tray.sync,
@@ -480,6 +488,8 @@ pub(crate) mod tests {
             strings.errors.sidecar_start_failed,
             strings.errors.startup_timeout,
             strings.errors.update_error,
+            strings.errors.update_download_error,
+            strings.errors.update_install_error,
             strings.errors.reason_detail,
         ]
     }
@@ -522,6 +532,8 @@ pub(crate) mod tests {
             "SIDECAR_START_FAILED",
             "STARTUP_TIMEOUT",
             "UPDATE_ERROR",
+            "UPDATE_DOWNLOAD_ERROR",
+            "UPDATE_INSTALL_ERROR",
         ] {
             let zh = source.sentence(code).expect("a host code with no sentence");
             let en = english.sentence(code).expect("a host code with no sentence");

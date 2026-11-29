@@ -2552,7 +2552,7 @@ async fn update_install(
         // nothing at all.
         Err(err) => {
             emit_update_state(&app, json!({"phase": "failed", "error": err.to_string()}));
-            return Err(err.into());
+            return Err(BridgeError::new("UPDATE_INSTALL_ERROR", &err.to_string()));
         }
     };
     fetch_and_install(&app, &bridge, update).await
@@ -2901,7 +2901,7 @@ async fn install_verified_update(
         if let Err(err) = update.install(bytes) {
             emit_update_state(app, json!({"phase": "failed", "error": err.to_string()}));
             recover_after_failed_update(app).await;
-            return Err(err.into());
+            return Err(BridgeError::new("UPDATE_INSTALL_ERROR", &err.to_string()));
         }
         // macOS/Linux only swap files here; bringing the new build up is ours.
         app.restart();
@@ -3235,7 +3235,7 @@ async fn fetch_and_install(
         // nothing at all for a phase that never arrives.
         Err(err) => {
             emit_update_state(app, json!({"phase": "failed", "error": err.to_string()}));
-            return Err(err.into());
+            return Err(BridgeError::new("UPDATE_DOWNLOAD_ERROR", &err.to_string()));
         }
     };
 
@@ -3258,7 +3258,7 @@ async fn fetch_and_install(
         // installer: on Windows a successful one never returns.  The sidecar is
         // already stopped, so it has to be brought back here.
         recover_after_failed_update(app).await;
-        return Err(err.into());
+        return Err(BridgeError::new("UPDATE_INSTALL_ERROR", &err.to_string()));
     }
     // Unreachable on Windows: a successful install hands the process to the
     // installer, which brings the new version back up itself.  On macOS and
@@ -4522,7 +4522,7 @@ mod offline_update {
     }
 
     fn offline_error(error: impl std::fmt::Display) -> BridgeError {
-        BridgeError::new("UPDATE_ERROR", &error.to_string())
+        BridgeError::new("UPDATE_INSTALL_ERROR", &error.to_string())
     }
 
     /// What the signed payload is, from its name and its first bytes.

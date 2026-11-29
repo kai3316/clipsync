@@ -41,6 +41,7 @@ onBeforeUnmount(() => clearTimeout(timer));
     <div class="error-detail-body">
       <code>{{ code }}</code>
       <button type="button" class="link-button" @click="copy">{{ copied ? t("已复制") : t("复制诊断信息") }}</button>
+      <span v-if="message" class="error-detail-message">{{ message }}</span>
     </div>
   </details>
 </template>
