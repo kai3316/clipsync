@@ -3381,6 +3381,22 @@ async function showCertificates() {
   await nextTick();
   certDialog.value?.showModal();
 }
+/** Remove a device — and with it the certificate pinned to it.
+ *
+ *  The fingerprint list is where a stale pin gets noticed ("I repaired this
+ *  machine, why is the old fingerprint still here?"), so the way to delete one
+ *  belongs beside it.  It runs the same removal the device rows offer, so the
+ *  device lands in 已移除的设备 where it can be restored; the pin itself is
+ *  deleted with it (`pairing.remove_peer`), which is the part a plain unpair
+ *  leaves behind. */
+function forgetFromCertificates(item: DeviceCertificate) {
+  certDialog.value?.close();
+  certificates.value = null;
+  forgetDevice.value = {
+    id: item.device_id,
+    name: item.device_name || item.device_id,
+  } as Device;
+}
 function openSendUrl(device: Device) {
   sendUrlCandidates.value = [device];
   sendUrlValue.value = "";
@@ -7944,7 +7960,7 @@ async function translateText() {
       <button class="icon-button modal-close" :aria-label="t('关闭')" :title="t('关闭')" @click="forgetDevice = null"><X :size="18" /></button>
       <h2 id="forget-title">{{ t("移除这台设备？") }}</h2>
       <p class="muted">{{ t("{name} 将停止同步并从此列表消失，可在“已移除的设备”中恢复。", { name: deviceNamed(forgetDevice) }) }}</p>
-      <div class="modal-actions"><button autofocus @click="forgetDevice = null">{{ t("取消") }}</button><button class="danger" :disabled="busy || !state.devices.some(device => device.id === forgetDevice?.id && !device.archived)" @click="confirmForget">{{ t("移除设备") }}</button></div>
+      <div class="modal-actions"><button autofocus @click="forgetDevice = null">{{ t("取消") }}</button><button class="danger" :disabled="busy" @click="confirmForget">{{ t("移除设备") }}</button></div>
     </dialog>
     <dialog ref="purgeDialog" aria-labelledby="purge-title" class="modal" @close="purgeDevice = null" @cancel="purgeDevice = null">
       <button class="icon-button modal-close" :aria-label="t('关闭')" :title="t('关闭')" @click="purgeDevice = null"><X :size="18" /></button>
@@ -7983,6 +7999,7 @@ async function translateText() {
       <button class="icon-button modal-close" :aria-label="t('关闭')" :title="t('关闭')" @click="certDialog?.close()"><X :size="18" /></button>
       <h2 id="cert-title">{{ t("已固定证书指纹") }}</h2>
       <p class="note">{{ t("同步与聊天只接受指纹一致的设备，发现不一致请撤销信任后重新配对。") }}</p>
+      <p class="note">{{ t("移除设备会同时删除这里固定的证书；被移除的设备可以在「已移除的设备」里恢复。") }}</p>
       <!-- The fingerprint is shown whole and in groups of four: it exists to be
            read off this screen and compared with the other machine's, and a
            short form makes that comparison impossible.  The short form stays
@@ -7998,6 +8015,14 @@ async function translateText() {
             :aria-label="t('复制 {name} 的指纹', { name: item.device_name || item.device_id })"
             :title="t('复制完整指纹')"
             @click="copyText(fingerprintGroups(item.fingerprint))"><Copy :size="14" /></button>
+          <!-- The delete half the window never had: a pin outlives an unpair,
+               so the list that shows pins is the one that has to be able to
+               delete them.  It goes through the same forget dialog as the
+               device rows, which is where the consequence is spelled out. -->
+          <button v-if="item.fingerprint" class="icon-button icon-button--inline icon-button--danger"
+            :aria-label="t('移除 {name}（删除已固定的证书）', { name: item.device_name || item.device_id })"
+            :title="t('移除设备（删除已固定的证书）')"
+            @click="forgetFromCertificates(item)"><Trash2 :size="14" /></button>
           <span v-if="item.fingerprint_short && fingerprintGroups(item.fingerprint)" class="note">{{ t("短号 {short}", { short: item.fingerprint_short }) }}</span>
         </li>
       </ul>

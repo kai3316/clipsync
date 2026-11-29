@@ -3569,6 +3569,14 @@ describe("history rendering", () => {
       expect(app.find(".fingerprint--full").text()).toContain("ab12 cd34 ef56 ab12");
       expect(app.text()).toContain("短号 ab12cd34...ef56ab12");
       expect(app.find(".modal--wide").exists()).toBe(true);
+      // The window can delete the pin it is showing: no part of ordinary use
+      // should require going back to the device list to remove a stale one.
+      await app.get('[aria-label="移除 Trusted（删除已固定的证书）"]').trigger("click");
+      await flushPromises();
+      expect(app.find('[aria-labelledby="forget-title"]').exists()).toBe(true);
+      await app.get('[aria-labelledby="forget-title"] .danger').trigger("click");
+      await flushPromises();
+      expect(bridge.forgetDevice).toHaveBeenCalledWith("t");
     } finally {
       app.unmount();
       vi.mocked(bridge.devices).mockResolvedValue({ items: [] });

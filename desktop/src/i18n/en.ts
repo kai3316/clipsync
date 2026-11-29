@@ -328,6 +328,10 @@ export const EN: Record<string, string> = {
   "复制全部指纹": "Copy all fingerprints",
   "短号 {short}": "Short form {short}",
   "暂无已固定的设备证书": "No pinned device certificates",
+  "移除设备会同时删除这里固定的证书；被移除的设备可以在「已移除的设备」里恢复。":
+    "Removing a device also deletes the certificate pinned here; a removed device can be restored from Removed devices.",
+  "移除 {name}（删除已固定的证书）": "Remove {name} (deletes its pinned certificate)",
+  "移除设备（删除已固定的证书）": "Remove the device (deletes its pinned certificate)",
   "已打开本地网络权限设置": "Opened the local network permission settings",
   "无法打开系统设置": "Could not open system settings",
   "打开本地网络权限": "Open local network permission",
