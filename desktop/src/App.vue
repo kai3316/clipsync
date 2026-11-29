@@ -524,6 +524,9 @@ const MAX_RELAY_RATE_KB = 2048;
 const DEFAULT_MAX_NON_FILE_PASTE_MB = 8;
 const MIN_MAX_NON_FILE_PASTE_MB = 0;
 const MAX_MAX_NON_FILE_PASTE_MB = 1024;
+const DEFAULT_MAX_CLIPBOARD_SYNC_MB = 10;
+const MIN_MAX_CLIPBOARD_SYNC_MB = 1;
+const MAX_MAX_CLIPBOARD_SYNC_MB = 64;
 /** The three file-transfer limits (1.3.1), in megabytes.
  *
  *  `max_file_mb` is the policy ceiling on one file (`0` = whatever the protocol
@@ -3080,6 +3083,13 @@ async function renameThisDevice(name: string) {
  * the backend's one user-editable name per device — the same alias the row
  * shows — rather than inventing a second one; a peer on the
  * internet-pairing page has its own local alias and its own call. */
+function renameKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void confirmRename();
+  }
+}
 async function confirmRename() {
   const target = renameTarget.value;
   const alias = renameValue.value.trim();
@@ -3434,8 +3444,8 @@ async function confirmPushText() {
     if (result) {
       pushTextOpen.value = false;
       store.toast("ui.devices", result.sent
-        ? t("已推送到本机剪贴板并同步到所有设备")
-        : t("已推送到本机剪贴板（同步未开启，未广播）"));
+        ? t("已推送到本机剪贴板并提交同步")
+        : t("已推送到本机剪贴板（未同步到其他设备）"));
     }
   } finally {
     pushTextBusy.value = false;
@@ -4083,7 +4093,7 @@ function onShortcut(event: KeyboardEvent) {
     // Space is the keyboard's double click: the same card, held open.
     if (event.key === " " && state.kbdIndex >= 0) {
       const onAControl = !!(event.target as HTMLElement | null)?.closest?.('button, a, select, [role="button"]');
-      if (!onAControl && state.history[state.kbdIndex]) {
+      if (!onAControl && store.visibleHistory.value[state.kbdIndex]) {
         event.preventDefault();
         historyView.value?.pinKbdRow();
         return;
@@ -4091,7 +4101,7 @@ function onShortcut(event: KeyboardEvent) {
     }
     const actionKey = event.key === "Enter" || event.key === "Delete" || event.key === "Backspace";
     const onControl = !!(event.target as HTMLElement | null)?.closest?.('button, a, select, [role="button"]');
-    const item = state.history[state.kbdIndex];
+    const item = store.visibleHistory.value[state.kbdIndex];
     if (actionKey && !onControl && state.kbdIndex >= 0 && item) {
       event.preventDefault();
       if (event.key === "Enter") void store.copy(item);
@@ -4377,6 +4387,9 @@ const settingsDirty = computed(() =>
 const settingsErrors = computed<Record<string, string>>(() => {
   if (!settingsLoaded.value) return {};
   const errors: Record<string, string> = {};
+  if (!String(settings.value.device_name ?? "").trim()) {
+    errors.device_name = t("设备名称不能留空。");
+  }
   const rawPort = settings.value.port;
   // A payload that does not carry the field at all is not a field the reader
   // typed into: nothing to refuse, and nothing to clamp either — the save sends
@@ -4653,6 +4666,12 @@ function buildSettingsForm(loaded: Record<string, any>): Record<string, any> {
     source_exclusion_patterns: Array.isArray(loaded.source_exclusion_patterns)
       ? loaded.source_exclusion_patterns.join("\n")
       : (loaded.source_exclusion_patterns || ""),
+    max_clipboard_sync_mb: clampNumber(
+      loaded.max_clipboard_sync_mb ?? DEFAULT_MAX_CLIPBOARD_SYNC_MB,
+      DEFAULT_MAX_CLIPBOARD_SYNC_MB,
+      MIN_MAX_CLIPBOARD_SYNC_MB,
+      MAX_MAX_CLIPBOARD_SYNC_MB,
+    ),
     // Which kinds of clip this machine sends (1.3.0 next iteration).  All six
     // ship on, and an absent key reads as on: a config that predates them, or a
     // sidecar mid-upgrade, must not start withholding types nobody switched off.
@@ -5045,7 +5064,7 @@ async function openSettings() {
  *
  * The one place the page is filled end to end: when it opens with nothing
  * loaded, and when it is re-opened with nothing pending in it. */
-async function hydrateSettings() {
+async function hydrateSettings(): Promise<boolean> {
   settingsLoading = true;
   try {
     const loaded = (await bridge.settings()).settings;
@@ -5072,8 +5091,12 @@ async function hydrateSettings() {
     settingsEditedCards.value = {};
     settingsLoaded.value = true;
     void nextTick(() => { if (settingsForm.value) wireSettingNotes(settingsForm.value); });
+    return true;
   }
-  catch (error) { store.setError(error); }
+  catch (error) {
+    store.setError(error);
+    return false;
+  }
   finally { settingsLoading = false; }
 }
 /** Fold in a settings change made while this page is on screen.
@@ -5167,7 +5190,7 @@ async function revertSettings() {
   if (settingsBusy.value || settingsLoading || !settingsLoaded.value || !settingsDirty.value) return;
   settingsBusy.value = true;
   try {
-    await hydrateSettings();
+    if (!await hydrateSettings()) return;
     settingsSaved.value = false;
     settingsSaveFailed.value = false;
     settingsSavedAt.value = 0;
@@ -5241,6 +5264,12 @@ async function saveSettings() {
         settings.value.confirm_large_file_mb, DEFAULT_CONFIRM_LARGE_FILE_MB, 0, MAX_FILE_MB),
       relay_paste_max_mb: clampNumber(
         settings.value.relay_paste_max_mb, DEFAULT_RELAY_PASTE_MAX_MB, 0, MAX_FILE_MB),
+      max_clipboard_sync_mb: clampNumber(
+        settings.value.max_clipboard_sync_mb,
+        DEFAULT_MAX_CLIPBOARD_SYNC_MB,
+        MIN_MAX_CLIPBOARD_SYNC_MB,
+        MAX_MAX_CLIPBOARD_SYNC_MB,
+      ),
     };
     const fileReceiveDir = String(settings.value.file_receive_dir || "").trim();
     const serviceType = String(settings.value.service_type || "").trim() || "_clipsync._tcp.local.";
@@ -5386,16 +5415,16 @@ async function saveSettings() {
   }
   finally { settingsBusy.value = false; }
 }
-async function refreshBackups() {
-  try { backups.value = (await bridge.listBackups()).backups; }
-  catch (error) { store.setError(error); }
+async function refreshBackups(): Promise<boolean> {
+  try { backups.value = (await bridge.listBackups()).backups; return true; }
+  catch (error) { store.setError(error); return false; }
 }
 /** 刷新备份, which reports what the folder holds. */
 async function refreshBackupsNow() {
-  await refreshBackups();
+  if (!(await refreshBackups())) return;
   store.toast("ui.settings", t("已刷新 · {count} 个备份", { count: backups.value.length }));
 }
-async function refreshInternetPairing() {
+async function refreshInternetPairing(): Promise<boolean> {
   try {
     internetPairing.value = await bridge.internetPairingStatus();
     internetPairingFetchedAt.value = Date.now();
@@ -5412,8 +5441,9 @@ async function refreshInternetPairing() {
       if (!known.has(peerId)) delivery.forget(peerId);
     }
     for (const peerId of known) void delivery.load(peerId);
+    return true;
   }
-  catch (error) { store.setError(error); }
+  catch (error) { store.setError(error); return false; }
 }
 /** The internet card's own refresh, and now the only one over that read.  The
  * send list had a second button asking the same question — the ledger it
@@ -5421,7 +5451,7 @@ async function refreshInternetPairing() {
  * open, so the button is the manual nudge rather than the way it stays current.
  */
 async function refreshInternetPairingNow() {
-  await refreshInternetPairing();
+  if (!(await refreshInternetPairing())) return;
   store.toast("ui.settings", t("已刷新互联网配对状态"));
 }
 /** The internet switch, on the card it turns on.
@@ -6074,7 +6104,10 @@ async function translateText() {
                 <h2>{{ t("常规") }}</h2>
                 <label class="setting">
                   <span class="setting-name">{{ t("设备名称") }}</span>
-                  <span class="setting-control"><input v-model="settings.device_name" maxlength="128" required /></span>
+                  <span class="setting-control"><input v-model="settings.device_name" :aria-label="t('设备名称')" maxlength="128" required
+                    data-settings-field="device_name" :aria-invalid="!!settingsErrors.device_name"
+                    :aria-describedby="settingsErrors.device_name ? 'settings-error-device-name' : undefined" />
+                    <span v-if="settingsErrors.device_name" id="settings-error-device-name" class="field-error" role="alert">{{ settingsErrors.device_name }}</span></span>
                 </label>
                 <!-- Two groups instead of five loose rows.  The card mixed the
                      two things people come here for — how the window looks, and
@@ -6146,6 +6179,14 @@ async function translateText() {
                 </label>
                 <label class="setting setting--check">
                   <span class="setting-control"><input v-model="settings.source_tracking_enabled" type="checkbox" /><span>{{ t("记录来源应用") }}</span></span>
+                </label>
+                <label class="setting">
+                  <span class="setting-name">{{ t("剪贴板同步大小上限") }}</span>
+                  <span class="setting-control">
+                    <input v-model.number="settings.max_clipboard_sync_mb" :aria-label="t('剪贴板同步大小上限')"
+                      type="number" :min="MIN_MAX_CLIPBOARD_SYNC_MB" :max="MAX_MAX_CLIPBOARD_SYNC_MB" step="0.1" />
+                    <span class="note">{{ t("单位 MB，范围 1–64；超过 10 MB 会自动分块。此上限独立于采集上限；要同步大于 8 MB 的内容，还需同时提高“非文件类单条大小上限”。旧版设备最多接收 10 MB。") }}</span>
+                  </span>
                 </label>
                 <!-- Which kinds of clip this machine sends (1.3.0 next
                      iteration).  Off means "recorded here, not sent": the local
@@ -6812,7 +6853,7 @@ async function translateText() {
               </section>
               <div class="settings-save">
                 <button type="button" :disabled="settingsBusy || !settingsLoaded || !settingsDirty" :title="t('放弃未保存的更改，恢复为已保存的设置')" @click="revertSettings">{{ t("撤销") }}</button>
-                <button class="primary" type="submit" :disabled="settingsBusy || !settingsLoaded || passwordBlocked || settingsBlocked"
+                <button class="primary" type="submit" formnovalidate :disabled="settingsBusy || !settingsLoaded || passwordBlocked || settingsBlocked"
                   :title="passwordBlockedReason || (settingsBlocked ? t('有字段还不能保存，改好之后才能保存') : undefined)"><Save :size="17" />{{ settingsSaved ? t('已保存') : t('保存设置') }}</button>
                 <span v-if="passwordBlocked" class="settings-save-block" role="status">{{ passwordBlockedReason }}</span>
                 <!-- A field the sidecar would refuse, said at the foot of the
@@ -7480,24 +7521,6 @@ async function translateText() {
              See U03. -->
         <AiView v-if="aiVisited" v-show="tab === 'ai'" ref="aiView" :store="store" />
       </div>
-      <!-- A paste of a remote file is a transfer the reader can watch from
-           anywhere in the window: their paste came back later than the click,
-           and the row it came from may be a page away.  Fixed above the status
-           bar, with the one action that ends it. -->
-      <div v-if="pasteFetch" class="paste-fetch" role="status" aria-live="polite">
-        <RefreshCw :size="15" class="spinning" aria-hidden="true" />
-        <span class="paste-fetch-name">{{ pasteFetchName }}</span>
-        <template v-if="pasteFetchExtracting">
-          <span class="note">{{ t("正在准备文件夹…") }}</span>
-        </template>
-        <template v-else>
-          <progress class="paste-fetch-progress" :value="pasteFetchPercent" max="100" aria-hidden="true"></progress>
-          <span class="note paste-fetch-percent">{{ Math.round(pasteFetchPercent) }}%</span>
-          <span v-if="pasteFetchSpeed" class="note">{{ pasteFetchSpeed }}</span>
-          <span v-if="pasteFetchEta" class="note">{{ t("剩余 {eta}", { eta: pasteFetchEta }) }}</span>
-          <button class="text-button" type="button" @click="cancelPasteFetch">{{ t("取消取回") }}</button>
-        </template>
-      </div>
       <div class="bottom-status"><ShieldCheck :size="14" />{{ t("本地数据") }}
         <span role="status" class="sync-state" :class="{ 'sync-state--stopped': syncStopped && !state.pending }">
           <Pause v-if="syncStopped && !state.pending" :size="12" />{{ state.pending ? t('正在处理') : (state.status?.runtime_error || syncLabel) }}</span>
@@ -7529,6 +7552,22 @@ async function translateText() {
           role="alert"
           :title="warning.guidance_text || warning.guidance"
         >⚠ {{ warning.detail_text || warning.detail }}</span>
+        <!-- The fetch bar is anchored to the status bar, whose height changes
+             when its status messages wrap in a narrow window. -->
+        <div v-if="pasteFetch" class="paste-fetch" role="status" aria-live="polite">
+          <RefreshCw :size="15" class="spinning" aria-hidden="true" />
+          <span class="paste-fetch-name">{{ pasteFetchName }}</span>
+          <template v-if="pasteFetchExtracting">
+            <span class="note">{{ t("正在准备文件夹…") }}</span>
+          </template>
+          <template v-else>
+            <progress class="paste-fetch-progress" :value="pasteFetchPercent" max="100" aria-hidden="true"></progress>
+            <span class="note paste-fetch-percent">{{ Math.round(pasteFetchPercent) }}%</span>
+            <span v-if="pasteFetchSpeed" class="note">{{ pasteFetchSpeed }}</span>
+            <span v-if="pasteFetchEta" class="note">{{ t("剩余 {eta}", { eta: pasteFetchEta }) }}</span>
+            <button class="text-button" type="button" @click="cancelPasteFetch">{{ t("取消取回") }}</button>
+          </template>
+        </div>
         <!-- The notice stack is placed against this bar rather than against the
              window: the stylesheet measures it from the bar's top edge, because
              the bar is the only element that knows where its own top edge is.
@@ -7890,7 +7929,7 @@ async function translateText() {
       <h2 id="rename-title">{{ t("重命名设备") }}</h2>
       <p class="note">{{ t("名称只保存在这台设备上，对方看到的仍是自己的名字。") }}</p>
       <input :value="renameValue" maxlength="512" :aria-label="t('设备名称')" autofocus
-        @input="renameValue = ($event.target as HTMLInputElement).value" @keydown.enter.prevent="confirmRename" />
+        @input="renameValue = ($event.target as HTMLInputElement).value" @keydown="renameKeydown" />
       <div class="modal-actions"><button @click="renameTarget = null">{{ t("取消") }}</button><button class="primary" :disabled="!renameValue.trim()" @click="confirmRename">{{ t("保存") }}</button></div>
     </dialog>
     <!-- A device whose certificate no longer matches its pin was refused, so

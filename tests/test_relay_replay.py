@@ -16,7 +16,9 @@ and a v1-compatible keyed MAC covers ``ts`` while envelopes from older builds
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,7 @@ from internal.transport.relay import (
     RELAY_TS_WINDOW,
     RelayTransport,
     _envelope_replay_key,
+    _timestamp_mac,
     open_envelope_ex,
     pack_envelope,
 )
@@ -59,6 +62,40 @@ def test_a_duplicate_blob_is_routed_once():
     deliver(transport, blob)
 
     assert routed == [b"frame"]
+
+
+def test_unauthenticated_ciphertext_cannot_suppress_the_genuine_envelope():
+    routed: list[bytes] = []
+    transport = a_transport(routed)
+    now = time.time()
+    genuine = pack_envelope(b"frame", KEY, now)
+    env = json.loads(genuine)
+    env["ts"] += 5.0  # same ciphertext, but the old MAC no longer authenticates
+    forged = json.dumps(env, separators=(",", ":")).encode("ascii")
+
+    deliver(transport, forged)
+    assert routed == []
+    assert not transport._seen, "unauthenticated bytes entered the replay cache"
+
+    deliver(transport, genuine)
+    assert routed == [b"frame"]
+
+
+def test_concurrent_authenticated_duplicates_are_routed_once():
+    routed: list[bytes] = []
+    transport = a_transport(routed)
+    blob = pack_envelope(b"frame", KEY, time.time())
+    barrier = threading.Barrier(12)
+
+    def deliver_together():
+        barrier.wait(timeout=5)
+        deliver(transport, blob)
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        list(pool.map(lambda _index: deliver_together(), range(12)))
+
+    assert routed == [b"frame"]
+    assert len(transport._seen) == 1
 
 
 def test_a_replay_after_more_than_the_old_512_frames_is_refused():
@@ -185,11 +222,14 @@ def test_a_rerecorded_envelope_is_still_a_replay_even_inside_the_window():
     blob = pack_envelope(b"frame", KEY, now)
     deliver(transport, blob)
 
-    # Same ciphertext, new timestamp, new MAC computed by nobody: the cache
-    # must recognise the bytes it already routed.
+    # Same ciphertext with a valid freshly recorded timestamp/MAC.  It passes
+    # authentication, so only ciphertext-keyed replay suppression can refuse it.
     env = json.loads(blob)
     env["ts"] = env["ts"] + 5.0
-    deliver(transport, json.dumps(env, separators=(",", ":")).encode("ascii"))
+    env["mac"] = _timestamp_mac(KEY, env["ts"])
+    rerecorded = json.dumps(env, separators=(",", ":")).encode("ascii")
+    assert open_envelope_ex(rerecorded, KEY, now + 5.0) == (b"frame", "")
+    deliver(transport, rerecorded)
 
     assert len(routed) == 1
 

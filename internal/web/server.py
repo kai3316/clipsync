@@ -23,6 +23,7 @@ import shutil
 import socket
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -87,7 +88,6 @@ def _mobile_i18n_payload(translations: dict[str, str]) -> str:
         {key: translations[key] for key in MOBILE_I18N_KEYS if key in translations},
         ensure_ascii=False,
     )
-
 
 
 def _escape_script_json(json_text: str) -> str:
@@ -155,6 +155,7 @@ def _get_upload_dir(cfg=None) -> str:
 # spelled again here: two copies of a device-name blocklist is two chances for
 # one of them to miss a name the other catches, and the upload path and the
 # transfer path must refuse the same names.
+
 
 def _sanitize_upload_filename(name: str) -> str:
     """Sanitize an upload filename (ported from the P2P file-transfer
@@ -1309,17 +1310,13 @@ class WebServer:
                     # The store's own version prefix ("v2.33|") is not a field
                     # and splits into a token no comparison will match.
                     fields = text.split("|")
-                    if not any(
-                        field.casefold() == f"name={wanted}" for field in fields
-                    ):
+                    if not any(field.casefold() == f"name={wanted}" for field in fields):
                         continue
                     seen = True
                     for field in fields:
                         if not field.startswith("LPort="):
                             continue
-                        ports.update(
-                            p for p in field[len("LPort=") :].split(",") if p
-                        )
+                        ports.update(p for p in field[len("LPort=") :].split(",") if p)
         except OSError:
             return None
         if not seen:
@@ -1940,7 +1937,8 @@ class WebServer:
                 # when the client asked, only when the body is worth it (it
                 # always is, here), and `Vary` on every response either way.
                 compressed = _gzip_if_worthwhile(
-                    inner_self.headers.get("Accept-Encoding", ""), body,
+                    inner_self.headers.get("Accept-Encoding", ""),
+                    body,
                     "text/html; charset=utf-8",
                 )
                 gzipped = compressed is not None
@@ -2171,16 +2169,13 @@ class WebServer:
                 immutable = False
                 if not safe_path.endswith(".html") and safe_path != "sw.js":
                     try:
-                        requested_v = (
-                            urllib.parse.parse_qs(urllib.parse.urlsplit(inner_self.path).query)
-                            .get("v", [""])[0]
-                        )
+                        requested_v = urllib.parse.parse_qs(
+                            urllib.parse.urlsplit(inner_self.path).query
+                        ).get("v", [""])[0]
                     except ValueError:
                         requested_v = ""
                     immutable = bool(requested_v) and requested_v == _asset_version(safe_path)
-                cache_control = (
-                    "public, max-age=31536000, immutable" if immutable else "no-cache"
-                )
+                cache_control = "public, max-age=31536000, immutable" if immutable else "no-cache"
                 compressed = _gzip_if_worthwhile(
                     inner_self.headers.get("Accept-Encoding", ""), data, mime
                 )
@@ -2795,47 +2790,61 @@ class WebServer:
                         upload_target = request_upload_dir
                     # Sanitize filename
                     safe_name = _sanitize_upload_filename(fname)
-                    # Create the destination atomically.  The old
-                    # os.path.exists() loop followed by open(dest, "wb") was a
-                    # TOCTOU: two uploads racing on the same filename (phone and
-                    # laptop, or a double-tap on Send) both saw the name as free
-                    # and the second write silently destroyed the first file.
-                    # O_CREAT|O_EXCL makes the kernel arbitrate -- the loser gets
-                    # EEXIST and tries the next candidate name.  O_BINARY (a
-                    # no-op off Windows) keeps os.open from newline-translating.
+                    # Write outside the received-files namespace, then fsync
+                    # before publishing.  A scanner sees either no final name or
+                    # the complete file, never a readable half-upload.  The temp
+                    # directory is on the same filesystem but is not itself a
+                    # file, so GET /api/files cannot list its in-progress bytes.
                     base, ext = os.path.splitext(safe_name)
-                    _excl_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                    temp_dir = None
+                    temp_path = None
                     fd = None
-                    counter = 0
-                    while fd is None:
-                        candidate = safe_name if counter == 0 else f"{base} ({counter}){ext}"
-                        dest = os.path.join(upload_target, candidate)
-                        try:
-                            fd = os.open(dest, _excl_flags, 0o644)
-                        except FileExistsError:
-                            counter += 1
-                            if counter > 999:
-                                logger.warning("Web upload: no free name for %s", safe_name)
-                                inner_self._send_json(
-                                    {"ok": False, "error": "could not save file"}, 400
-                                )
-                                return
-                        except (OSError, ValueError) as exc:
-                            logger.warning("Web upload create failed: %s", exc)
-                            inner_self._send_json(
-                                {"ok": False, "error": "could not save file"}, 400
-                            )
-                            return
                     try:
-                        with os.fdopen(fd, "wb") as f:
-                            f.write(fdata)
+                        temp_dir = tempfile.mkdtemp(dir=upload_target, prefix=".clipsync-upload-")
+                        fd, temp_path = tempfile.mkstemp(
+                            dir=temp_dir, prefix="upload-", suffix=".part"
+                        )
+                        handle = os.fdopen(fd, "wb")
+                        fd = None  # the handle owns it now
+                        with handle:
+                            handle.write(fdata)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+
+                        # A hard link publishes the complete inode atomically
+                        # and fails with EEXIST rather than replacing a name.
+                        # os.replace() would overwrite on POSIX; os.rename()
+                        # would overwrite there too.  The kernel therefore still
+                        # arbitrates duplicate names across concurrent uploads.
+                        counter = 0
+                        while True:
+                            candidate = safe_name if counter == 0 else f"{base} ({counter}){ext}"
+                            dest = os.path.join(upload_target, candidate)
+                            try:
+                                os.link(temp_path, dest)
+                                break
+                            except FileExistsError:
+                                counter += 1
+                                if counter > 999:
+                                    logger.warning("Web upload: no free name for %s", safe_name)
+                                    inner_self._send_json(
+                                        {"ok": False, "error": "could not save file"}, 400
+                                    )
+                                    return
                     except (OSError, ValueError) as exc:
-                        logger.warning("Web upload write failed: %s", exc)
-                        # Don't leave the empty file we just claimed behind.
-                        with contextlib.suppress(OSError):
-                            os.unlink(dest)
+                        logger.warning("Web upload save failed: %s", exc)
                         inner_self._send_json({"ok": False, "error": "could not save file"}, 400)
                         return
+                    finally:
+                        if fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                        if temp_path is not None:
+                            with contextlib.suppress(OSError):
+                                os.unlink(temp_path)
+                        if temp_dir is not None:
+                            with contextlib.suppress(OSError):
+                                os.rmdir(temp_dir)
                     logger.info("Web upload: %s (%d bytes) -> %s", safe_name, len(fdata), dest)
                     if is_chat_upload:
                         # A chat staging upload must not trigger the received-

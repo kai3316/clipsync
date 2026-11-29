@@ -190,9 +190,7 @@ def _routing_body(tree: ast.Module) -> ast.Module:
         for member in node.body:
             if isinstance(member, ast.FunctionDef) and member.name == "_dispatch":
                 return ast.Module(body=member.body, type_ignores=[])
-    raise AssertionError(
-        "Dispatcher._dispatch is gone; this test reads it to find what is routed"
-    )
+    raise AssertionError("Dispatcher._dispatch is gone; this test reads it to find what is routed")
 
 
 def _routed_methods() -> set:
@@ -396,7 +394,7 @@ def _forwarding_helpers(source: str) -> dict:
     helpers = {}
     for match in re.finditer(r"\bfn\s+([a-z_][a-z0-9_]*)\s*\(", source):
         end = _group_end(source, match.end() - 1, "(", ")")
-        parameters = _arguments(source[match.end():end - 1], angles=True)
+        parameters = _arguments(source[match.end() : end - 1], angles=True)
         for index, parameter in enumerate(parameters):
             if re.search(r"\bmethod\s*:\s*&str\b", parameter):
                 helpers[match.group(1)] = index
@@ -434,18 +432,16 @@ def _rust_host_methods() -> set:
     for name, position in _forwarding_helpers(main).items():
         for match in re.finditer(rf"(?<!fn )\b{name}\s*\(", main):
             end = _group_end(main, match.end() - 1, "(", ")")
-            arguments = _arguments(main[match.end():end - 1])
+            arguments = _arguments(main[match.end() : end - 1])
             literal = position < len(arguments) and re.fullmatch(r'"([^"]*)"', arguments[position])
             assert literal, (
                 f"{name}() is handed a method this test cannot read, so the method it "
-                f"names would go unchecked: {arguments[position:position + 1]}"
+                f"names would go unchecked: {arguments[position : position + 1]}"
             )
             methods.add(literal.group(1))
 
     routed = _routed_methods()
-    for prefix in re.findall(
-        r'\.(?:call|request)\(\s*&format!\(\s*"([a-z][a-z0-9_.]*)\{\}"', main
-    ):
+    for prefix in re.findall(r'\.(?:call|request)\(\s*&format!\(\s*"([a-z][a-z0-9_.]*)\{\}"', main):
         family = {method for method in routed if method.startswith(prefix)}
         assert family, f"the host builds method names under {prefix!r}, which routes nothing"
         methods |= family
@@ -476,7 +472,7 @@ def _rust_commands() -> dict:
         r"#\[tauri::command\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-z_][a-z0-9_]*)\s*\(", main
     ):
         end = _group_end(main, match.end() - 1, "(", ")")
-        commands[match.group(1)] = _parameter_names(main[match.end():end - 1])
+        commands[match.group(1)] = _parameter_names(main[match.end() : end - 1])
 
     for match in re.finditer(r"macro_rules!\s+([a-z_][a-z0-9_]*)\s*\{", main):
         macro = match.group(1)
@@ -487,11 +483,11 @@ def _rust_commands() -> dict:
         expanded = re.findall(rf"\b{macro}!\s*\(\s*([a-z_][a-z0-9_]*)", main)
         if not expanded:
             continue
-        body = main[match.end():_group_end(main, match.end() - 1, "{", "}") - 1]
+        body = main[match.end() : _group_end(main, match.end() - 1, "{", "}") - 1]
         signature = re.search(r"#\[tauri::command\][^{]*?\bfn\s+(\$\w+)\s*\(", body)
         assert signature, f"{macro}! expands commands, and this test cannot read how"
         end = _group_end(body, signature.end() - 1, "(", ")")
-        parameters = _parameter_names(body[signature.end():end - 1])
+        parameters = _parameter_names(body[signature.end() : end - 1])
         for name in expanded:
             commands[name] = parameters
 
@@ -530,7 +526,7 @@ def _window_commands() -> dict:
         if after >= len(source) or source[after] != "(":
             continue
         end = _group_end(source, after, "(", ")")
-        arguments = _arguments(source[after + 1:end - 1])
+        arguments = _arguments(source[after + 1 : end - 1])
         literal = re.fullmatch(r'"([a-z_][a-z0-9_]*)"', arguments[0])
         assert literal, f"bridge.ts calls command() with {arguments[0]!r}, not a command name"
         keys = None
@@ -567,8 +563,8 @@ def test_every_method_the_host_names_is_one_the_dispatcher_routes():
         "the Rust host names sidecar methods the dispatcher does not route: " + ", ".join(unknown)
     )
     unreached = sorted(routed - named)
-    assert not unreached, (
-        "the dispatcher routes methods the Rust host never names: " + ", ".join(unreached)
+    assert not unreached, "the dispatcher routes methods the Rust host never names: " + ", ".join(
+        unreached
     )
 
 
@@ -586,14 +582,13 @@ def test_the_window_calls_only_commands_the_host_registers():
     called = set(_window_commands())
 
     unknown = sorted(called - registered)
-    assert not unknown, (
-        "bridge.ts calls commands main.rs does not register: " + ", ".join(unknown)
-    )
+    assert not unknown, "bridge.ts calls commands main.rs does not register: " + ", ".join(unknown)
     unused = sorted(registered - called)
     assert unused == sorted(UNCALLED_BY_THE_WINDOW), (
         "the commands no window code calls have changed; they are now "
         + ", ".join(unused)
-        + " and the recorded reasons are for " + ", ".join(sorted(UNCALLED_BY_THE_WINDOW))
+        + " and the recorded reasons are for "
+        + ", ".join(sorted(UNCALLED_BY_THE_WINDOW))
     )
 
 
@@ -615,9 +610,7 @@ def test_the_window_names_every_argument_the_command_reads():
             continue
         wanted, given = declared[name], sent[name] or set()
         if wanted != given:
-            mismatched.append(
-                f"{name}: sends {sorted(given)}, reads {sorted(wanted)}"
-            )
+            mismatched.append(f"{name}: sends {sorted(given)}, reads {sorted(wanted)}")
     assert not mismatched, "the window and the command disagree about arguments:\n  " + "\n  ".join(
         mismatched
     )
@@ -629,13 +622,11 @@ def test_every_routed_method_is_documented_and_nothing_else_is():
 
     undocumented = sorted(routed - documented)
     assert not undocumented, (
-        "the dispatcher routes methods the IPC contract does not list: "
-        + ", ".join(undocumented)
+        "the dispatcher routes methods the IPC contract does not list: " + ", ".join(undocumented)
     )
     invented = sorted(documented - routed)
     assert not invented, (
-        "the IPC contract lists methods the dispatcher does not route: "
-        + ", ".join(invented)
+        "the IPC contract lists methods the dispatcher does not route: " + ", ".join(invented)
     )
 
 
@@ -684,9 +675,172 @@ def test_every_handler_the_budget_excuses_is_one_the_dispatcher_routes():
     routed = _routed_methods()
     stale = sorted(set(rpc_module.BLOCKING_HANDLERS) - routed)
     assert not stale, (
-        "the blocking table excuses methods the dispatcher does not route: "
-        + ", ".join(stale)
+        "the blocking table excuses methods the dispatcher does not route: " + ", ".join(stale)
     )
+
+
+def _contract_row(method: str) -> str:
+    """The one table row naming *method* in either its command or IPC cell."""
+    for line in _read(_CONTRACT).splitlines():
+        if not line.startswith("|") or line.startswith("| ---"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) >= 4 and (method in _METHOD.findall(cells[1]) or cells[0] == method):
+            return line
+    raise AssertionError(f"{method} has no row in the IPC contract")
+
+
+def _dispatch_branch(tree: ast.Module, method: str) -> ast.If:
+    """The direct `if method == "x"` branch, read rather than inferred."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if (
+            isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == "method"
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == method
+        ):
+            return node
+    raise AssertionError(f"the dispatcher has no direct branch for {method}")
+
+
+def _validated_parameter_fields(branch: ast.If) -> set:
+    """Names in the branch's `validate_params(params, fields, required)` call.
+
+    A local `fields` dictionary is followed only when it is assigned a literal
+    directly in this branch.  A schema assembled conditionally is not a fixed
+    set this guard can claim to know.
+    """
+    fields_node = None
+    for node in ast.walk(branch):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "validate_params"
+            and len(node.args) >= 2
+        ):
+            continue
+        fields_node = node.args[1]
+        break
+    if fields_node is None:
+        raise AssertionError("this handler has no readable validate_params call")
+    if isinstance(fields_node, ast.Name):
+        assignments = [
+            node
+            for node in ast.walk(branch)
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Dict)
+            and any(
+                isinstance(target, ast.Name) and target.id == fields_node.id
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+        ]
+        if len(assignments) != 1:
+            raise AssertionError("this handler's fields schema is not one local literal")
+        fields_node = assignments[0].value
+    if not isinstance(fields_node, ast.Dict):
+        raise AssertionError("this handler has no literal validate_params fields")
+    return {
+        key.value
+        for key in fields_node.keys
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+
+
+def _documented_parameter_names(method: str) -> set:
+    """Explicit parameter spellings in the table's parameter cell.
+
+    This checks the fields that can be named without guessing: required names,
+    `name in ...` choices, and `name (optional...)`.  Defaults and explanations
+    remain prose; the targeted field tests below hold the full set for the
+    methods whose optional fields are easiest to omit.
+    """
+    row = _contract_row(method)
+    parameters = [cell.strip() for cell in row.strip("|").split("|")][2]
+    names = set(
+        re.findall(
+            r"(?:^|[,;]|\band)\s*([a-z][a-z0-9_]*)\s*(?=\s*(?:[<(]|in\b|optional\b|$))", parameters
+        )
+    )
+    names |= set(re.findall(r";\s*([a-z][a-z0-9_]*)\s+(?=optional|in\b)", parameters))
+    names |= set(re.findall(r"\b([a-z][a-z0-9_]*)\s*(?:<=|>=|<|>|\d+\.\.)", parameters))
+    return names
+
+
+def test_optional_fields_new_to_the_contract_are_documented_and_validated():
+    """The easy-to-miss option fields stay in both the schema and the table."""
+    with open(_RPC, encoding="utf-8") as handle:
+        body = _routing_body(ast.parse(handle.read()))
+    for method, expected in (
+        ("app.open_link", {"target"}),
+        ("history.list", {"query", "offset", "limit", "kind", "sort"}),
+        ("update.cache_asset", {"path", "name", "signature"}),
+        ("transfers.prepare_paste", {"entry_id", "confirmed", "as_archive"}),
+    ):
+        fields = _validated_parameter_fields(_dispatch_branch(body, method))
+        assert fields == expected, (method, fields)
+        documented = _documented_parameter_names(method)
+        assert expected <= documented, (method, sorted(expected - documented))
+
+
+def test_update_fields_named_by_the_host_are_documented_and_validated():
+    """The cache signature and paste archive choice cross two string boundaries."""
+    with open(_RPC, encoding="utf-8") as handle:
+        body = _routing_body(ast.parse(handle.read()))
+    main = _host_sources()["main.rs"]
+    for method, command, expected in (
+        ("update.cache_asset", "keep_downloaded_installer", {"path", "name", "signature"}),
+        ("transfers.prepare_paste", "prepare_paste_entry", {"entry_id", "confirmed", "as_archive"}),
+    ):
+        fields = _validated_parameter_fields(_dispatch_branch(body, method))
+        assert fields == expected, (method, fields)
+        documented = _documented_parameter_names(method)
+        assert expected <= documented, (method, sorted(expected - documented))
+        match = re.search(rf"\bfn\s+{command}\s*\(", main)
+        assert match, f"main.rs has no {command} function"
+        # These functions return from a guard before the call, so scan to the
+        # next command rather than only their first brace-delimited block.
+        next_command = main.find("#[tauri::command]", match.end())
+        function_body = main[match.start() : next_command if next_command >= 0 else len(main)]
+        call = re.search(rf'\.call\(\s*"{re.escape(method)}"\s*,\s*json!', function_body)
+        assert call, f"main.rs does not call {method} from {command}"
+        group_end = _group_end(function_body, call.end(), "{", "}")
+        keys = set(re.findall(r'"([a-z][a-z0-9_]*)"\s*:', function_body[call.end() : group_end]))
+        assert keys == expected, (command, keys, expected)
+
+    assert "sort" in _documented_parameter_names("quick_paste_list")
+    assert "sponsor" in _contract_row("app.open_link")
+
+
+def test_status_and_update_result_fields_are_documented():
+    for method, fields in (
+        (
+            "app.status",
+            {
+                "device_name",
+                "device_id",
+                "language",
+                "sync_state",
+                "runtime_error",
+                "clipboard_capture_error",
+                "warnings",
+            },
+        ),
+        ("history.list", {"counts", "has_history", "kind", "sort"}),
+        ("update.check", {"error", "reason", "detail"}),
+        ("update.status", {"verified", "signature"}),
+    ):
+        row = _contract_row(method)
+        result = [cell.strip() for cell in row.strip("|").split("|")][3]
+        missing = sorted(
+            field for field in fields if not re.search(rf"\b{re.escape(field)}\b", result)
+        )
+        assert not missing, f"{method} omits documented result fields: {', '.join(missing)}"
 
 
 def test_the_contract_no_longer_claims_to_be_incomplete():

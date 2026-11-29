@@ -25,17 +25,19 @@ vi.mock("../src/api/bridge", () => ({
 
 /** A clipboard row, with whatever a case asserts on. */
 function hit(overrides: Partial<HistoryItem> = {}): HistoryItem {
+  const id = overrides.id || "h1";
   return {
-    id: "h1", timestamp: 1, content_type: "TEXT", pinned: false,
+    id, timestamp: 1, content_type: "TEXT", pinned: false,
     preview: "会议纪要：周三下午三点", source_name: "Notes", source_app: "",
     source_title: "", paste_count: 0,
     ...overrides,
+    content_key: overrides.content_key ?? `fixture:${id}`,
   };
 }
 
-function listPage(items: HistoryItem[], total = items.length): HistoryPage {
+function listPage(items: HistoryItem[], total = items.length, offset = 0): HistoryPage {
   return {
-    session_id: "s", seq: 0, offset: 0, total, items,
+    session_id: "s", seq: 0, offset, total, items,
     has_history: items.length > 0,
   } as HistoryPage;
 }
@@ -139,7 +141,7 @@ describe("quick paste overlay", () => {
       hit({ id: "b", preview: "第二条" }),
     ]);
     try {
-      expect(bridge.quickPasteList).toHaveBeenCalledWith("", "all", 20, "newest");
+      expect(bridge.quickPasteList).toHaveBeenCalledWith("", "all", 50, "newest");
       expect(wrapper.findAll(".quick-paste-row")).toHaveLength(2);
       // The cursor starts on the first row and the list says so: Enter with
       // nothing pressed else is "take the newest clip".
@@ -150,6 +152,130 @@ describe("quick paste overlay", () => {
       // tells two clips with the same words apart.
       expect(wrapper.get(".quick-paste-meta").text()).toContain("文本");
       expect(wrapper.get(".quick-paste-meta").text()).toContain("Notes");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("shows adjacent copies once and pastes the row that remains visible", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "a", preview: "重复内容", content_key: "text:same" }),
+      hit({ id: "b", preview: "重复内容", content_key: "text:same", timestamp: 2 }),
+      hit({ id: "c", preview: "另一段内容", content_key: "text:other" }),
+      hit({ id: "d", preview: "重复内容", content_key: "text:same", timestamp: 3 }),
+    ]);
+    try {
+      expect(wrapper.findAll(".quick-paste-row").map(row => row.get(".quick-paste-text").text()))
+        .toEqual(["重复内容", "另一段内容", "重复内容"]);
+      await press("Enter");
+      expect(bridge.quickPasteChoose).toHaveBeenCalledWith("a", false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("merges a duplicate across a page boundary without changing raw pagination", async () => {
+    const first = [hit({ id: "a", preview: "重复内容", content_key: "text:same" })];
+    vi.mocked(bridge.quickPasteList)
+      .mockResolvedValueOnce(listPage(first, 3))
+      .mockResolvedValueOnce(listPage([
+        hit({ id: "b", preview: "重复内容", content_key: "text:same" }),
+        hit({ id: "c", preview: "最后一条", content_key: "text:last" }),
+      ], 3, 1));
+    const wrapper = await mountOverlay(first);
+    try {
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest", 1);
+      expect(wrapper.findAll(".quick-paste-row").map(row => row.get(".quick-paste-text").text()))
+        .toEqual(["重复内容", "最后一条"]);
+      expect(wrapper.find(".quick-paste-more").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("appends the next history page, dedupes it, and stops at the total", async () => {
+    const first = [hit({ id: "a", preview: "第一条" }), hit({ id: "b", preview: "第二条" })];
+    vi.mocked(bridge.quickPasteList)
+      .mockResolvedValueOnce(listPage(first, 4))
+      .mockResolvedValueOnce(listPage([
+        hit({ id: "b", preview: "第二条" }),
+        hit({ id: "c", preview: "第三条" }),
+        hit({ id: "d", preview: "第四条" }),
+      ], 4, 2));
+    const wrapper = await mountOverlay(first);
+    try {
+      expect(wrapper.get(".quick-paste-more button").text()).toBe(t("加载更多历史记录"));
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest", 2);
+      expect(wrapper.findAll(".quick-paste-row").map(row => row.get(".quick-paste-text").text()))
+        .toEqual(["第一条", "第二条", "第三条", "第四条"]);
+      expect(wrapper.find(".quick-paste-more").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("loads more when the list reaches the bottom", async () => {
+    vi.mocked(bridge.quickPasteList)
+      .mockResolvedValueOnce(listPage([hit({ id: "a" })], 2))
+      .mockResolvedValueOnce(listPage([hit({ id: "b" })], 2, 1));
+    const wrapper = await mountOverlay([hit({ id: "a" })]);
+    try {
+      const list = wrapper.get(".quick-paste-list").element as HTMLElement;
+      Object.defineProperty(list, "scrollHeight", { configurable: true, value: 400 });
+      Object.defineProperty(list, "clientHeight", { configurable: true, value: 200 });
+      list.scrollTop = 200;
+      await wrapper.get(".quick-paste-list").trigger("scroll");
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest", 1);
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(2);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("ignores a load-more answer that belongs to an older search", async () => {
+    vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage([hit({ id: "old" })], 3));
+    const wrapper = await mountOverlay([hit({ id: "old" })]);
+    try {
+      let settle: (page: HistoryPage) => void = () => {};
+      vi.mocked(bridge.quickPasteList).mockReturnValueOnce(new Promise<HistoryPage>(resolve => {
+        settle = resolve;
+      }));
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage([hit({ id: "fresh", preview: "新结果" })]));
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("新");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      settle(listPage([hit({ id: "stale", preview: "旧结果" })], 3, 1));
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row").map(row => row.get(".quick-paste-text").text()))
+        .toEqual(["新结果"]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps loaded rows when loading more fails and retries the same page", async () => {
+    vi.mocked(bridge.quickPasteList)
+      .mockResolvedValueOnce(listPage([hit({ id: "a" })], 2))
+      .mockRejectedValueOnce({ code: "RPC_FAILED", message: "连接已断开" })
+      .mockResolvedValueOnce(listPage([hit({ id: "b" })], 2, 1));
+    const wrapper = await mountOverlay([hit({ id: "a" })]);
+    try {
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(1);
+      expect(wrapper.get(".quick-paste-more [role='alert']").text()).toBe("连接已断开");
+      expect(wrapper.get(".quick-paste-more button").text()).toBe(t("重试"));
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest", 1);
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(2);
+      expect(wrapper.find(".quick-paste-more").exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }
@@ -240,7 +366,7 @@ describe("quick paste overlay", () => {
         .find(node => (node.text() || "").includes("收藏"))!;
       await favoriteChip.trigger("click");
       await flushPromises();
-      expect(bridge.quickPasteFavorites).toHaveBeenCalledWith("", 20);
+      expect(bridge.quickPasteFavorites).toHaveBeenCalledWith("", 50);
       expect(wrapper.get(".quick-paste-text").text()).toBe("常用地址");
       // The filter controls do not vanish in 收藏 mode: the library is still
       // narrowed by type, time and order on this side; only the source-device
@@ -287,7 +413,7 @@ describe("quick paste overlay", () => {
       expect(bridge.quickPasteList).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(30);
       await flushPromises();
-      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("会议", "all", 20, "newest");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("会议", "all", 50, "newest");
     } finally {
       wrapper.unmount();
     }
@@ -300,7 +426,7 @@ describe("quick paste overlay", () => {
       await flushPromises();
       // A chip is a decision rather than typing, so it has no pause to wait
       // out — and the id is the history page's own vocabulary.
-      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "image", 20, "newest");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "image", 50, "newest");
       expect(wrapper.findAll(".quick-paste-chip")[2].attributes("aria-pressed")).toBe("true");
     } finally {
       wrapper.unmount();
@@ -445,7 +571,7 @@ describe("quick paste overlay", () => {
       await flushPromises();
       await flushPromises();
       expect((wrapper.get('[aria-label="搜索剪贴板历史"]').element as HTMLInputElement).value).toBe("");
-      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 20, "newest");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest");
       expect(wrapper.findAll(".quick-paste-chip")[0].attributes("aria-pressed")).toBe("true");
     } finally {
       wrapper.unmount();
@@ -500,7 +626,8 @@ describe("quick paste overlay", () => {
     try {
       await flushPromises();
       await flushPromises();
-      expect(wrapper.get('[role="alert"]').text()).toBe("连接已断开");
+      expect(wrapper.get(".quick-paste-empty-title").text()).toBe(t("读取剪贴板历史失败"));
+      expect(wrapper.get(".quick-paste-error").text()).toBe("连接已断开");
       expect(wrapper.findAll(".quick-paste-row")).toHaveLength(0);
       // The failure keeps a retry: the list is the whole window, and the only
       // thing that can fix a failed read is another read.
@@ -543,12 +670,12 @@ describe("quick paste overlay", () => {
       await sortChip.trigger("click");
       await flushPromises();
       // "oldest" is a different read: the oldest rows of the history are what
-      // the choice is for, and they are not the tail of a 20-row page.
-      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 20, "oldest");
+      // the choice is for, and they are not the tail of the first page.
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "oldest");
       expect(wrapper.get(".quick-paste-sort").text()).toContain(t("最旧优先"));
       await wrapper.get(".quick-paste-sort").trigger("click");
       await flushPromises();
-      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 20, "newest");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest");
     } finally {
       wrapper.unmount();
     }
@@ -562,9 +689,9 @@ describe("quick paste overlay", () => {
     ]);
     try {
       expect(wrapper.findAll(".quick-paste-row")).toHaveLength(2);
-      // 今天 is a calendar question, and the host's page is twenty rows: the
-      // filter is client-side, so the page it filters has to be wide enough to
-      // contain the answer.  100 is the host's own cap.
+      // 今天 is a calendar question, and the filter is client-side: the first
+      // page it narrows is widened so it is more likely to contain the answer.
+      // 100 is the host's own cap.
       await wrapper.findAll(".quick-paste-time").find(node => node.text() === t("今天"))!.trigger("click");
       await flushPromises();
       await flushPromises();
@@ -592,6 +719,25 @@ describe("quick paste overlay", () => {
       await flushPromises();
       expect(wrapper.findAll(".quick-paste-row")).toHaveLength(1);
       expect(wrapper.get(".quick-paste-row").text()).toContain("笔记本的");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("offers more history when a filter empties only the loaded rows", async () => {
+    const timestamp = Date.now() / 1000 - 30 * 24 * 3600;
+    const first = Array.from({ length: 50 }, (_, index) => hit({
+      id: `old-${index}`, preview: `上个月的 ${index}`, timestamp,
+    }));
+    vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage(first, 51));
+    const wrapper = await mountOverlay(first);
+    try {
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage(first, 51));
+      await wrapper.findAll(".quick-paste-time").find(node => node.text() === t("今天"))!.trigger("click");
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.find(".quick-paste-empty").exists()).toBe(false);
+      expect(wrapper.get(".quick-paste-more button").text()).toBe(t("加载更多历史记录"));
     } finally {
       wrapper.unmount();
     }
@@ -805,6 +951,27 @@ describe("on-demand paste of a remote file", () => {
       await press("Enter");
       expect(bridge.preparePasteEntry).toHaveBeenLastCalledWith("file-1", true, false);
       expect(wrapper.find(".quick-paste-transfer").exists()).toBe(true);
+    } finally { wrapper.unmount(); }
+  });
+
+  it("lets the focused cancel button answer the large-file question", async () => {
+    vi.mocked(bridge.preparePasteEntry).mockRejectedValueOnce({
+      code: "PASTE_CONFIRM_REQUIRED", message: "large", retryable: false,
+    });
+    vi.mocked(bridge.quickPasteSettings).mockResolvedValue({ language: "zh-CN", auto_paste_enabled: true });
+    vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([remoteFile()]));
+    const wrapper = mount(QuickPaste, { attachTo: document.body });
+    try {
+      await flushPromises();
+      await flushPromises();
+      await press("Enter");
+      const cancel = wrapper.get(".quick-paste-confirm").findAll("button")
+        .find(node => node.text() === "取消")!;
+      await cancel.trigger("keydown", { key: "Enter" });
+      expect(bridge.preparePasteEntry).toHaveBeenCalledTimes(1);
+      await cancel.trigger("click");
+      expect(wrapper.find(".quick-paste-confirm").exists()).toBe(false);
+      expect(document.activeElement).toBe(wrapper.get('input[type="search"]').element);
     } finally { wrapper.unmount(); }
   });
 

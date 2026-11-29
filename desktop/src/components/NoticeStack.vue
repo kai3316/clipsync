@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { reactive, ref } from "vue";
 import { X } from "@lucide/vue";
 import { t } from "../i18n";
 import { createApplicationStore, type NoticeAction } from "../stores/application";
@@ -23,17 +24,25 @@ function focusLeft(id: number, event: FocusEvent) {
   props.store.resumeNotice(id);
 }
 
-/** Run a notice's button, and take the notice down first.
+/** Run a notice's answer, removing the notice only once it succeeds.
  *
- *  Closing before the call is deliberate: every button on the stack is an
- *  answer that ends the question, and one left behind waiting for a round trip
- *  invites a second click on an invitation that is already answered.  The store
- *  owns what the button does — it is the same command the conversation's own
- *  banner runs — so a failure still lands on the error band and still says why.
- */
+ *  A failed invitation stays under the pointer with its error and both answers,
+ *  so the reader can retry it rather than finding another invitation to chase.
+ *  The running lock also keeps a slow answer from being submitted twice. */
+const runningId = ref<number | null>(null);
+const actionErrors = reactive<Record<number, string>>({});
 async function runAction(id: number, action: NoticeAction) {
-  props.store.dismissNotice(id);
-  await action.run();
+  if (runningId.value !== null) return;
+  runningId.value = id;
+  delete actionErrors[id];
+  try {
+    await action.run();
+    props.store.dismissNotice(id);
+  } catch (reason: any) {
+    actionErrors[id] = reason?.message || t("操作失败");
+  } finally {
+    runningId.value = null;
+  }
 }
 
 /** The area an event belongs to, keyed by its name's first segment.  The table
@@ -164,12 +173,14 @@ function areaTitle(name: string): string {
       <div>
         <strong>{{ title(notice.title) }}</strong>
         <p class="small">{{ notice.message }}</p>
+        <p v-if="actionErrors[notice.id]" class="small notice-action-error" role="alert">{{ actionErrors[notice.id] }}</p>
         <!-- The answers, where the question appeared.  Only a request carries
              them, and a request is exactly the notice that must not expire: the
              stack's own clock is what `actions` replaces. -->
         <div v-if="notice.actions?.length" class="notice-actions">
           <button v-for="action in notice.actions" :key="action.label" type="button"
-            :class="{ primary: action.primary }" @click="runAction(notice.id, action)">{{ action.label }}</button>
+            :class="{ primary: action.primary }" :disabled="runningId !== null"
+            @click="runAction(notice.id, action)">{{ action.label }}</button>
         </div>
       </div>
       <button class="icon-button" :aria-label="t('关闭')" :title="t('关闭')" @click="props.store.dismissNotice(notice.id)">

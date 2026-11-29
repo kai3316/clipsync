@@ -120,10 +120,16 @@ def test_regenerating_retires_the_previous_code_and_says_so():
     # it can no longer pair anything.
     _tag, old_secret = decode_netpair_code(first["code"])
     assert netpair_topic(old_secret) not in service.channels()
-    assert service.handle_hello(
-        A_ID, netpair_device_tag(config.device_id), "A",
-        netpair_topic(old_secret), dh_pub=generate_keypair()[1],
-    )["accepted"] is False
+    assert (
+        service.handle_hello(
+            A_ID,
+            netpair_device_tag(config.device_id),
+            "A",
+            netpair_topic(old_secret),
+            dh_pub=generate_keypair()[1],
+        )["accepted"]
+        is False
+    )
 
 
 def test_an_expired_code_is_an_event_and_its_subscription_is_dropped():
@@ -159,6 +165,31 @@ def test_a_code_that_outlived_a_restart_is_still_offered_and_listened_on():
     assert netpair_topic(secret) in reopened.channels()
 
 
+def test_hello_retry_and_ack_can_remove_the_same_wait_concurrently(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    config, service, _saves = make_service(relay=FakeRelay(), netpair_secrets={"peer": "secret"})
+    service._hellos = {
+        "peer": {"role": "confirm", "secret": "secret", "deadline": time.time() + 60},
+        "pending:test": {"role": "enter", "secret": "other", "deadline": time.time() + 60},
+    }
+    monkeypatch.setattr(service, "_publish_hello", lambda *_args, **_kwargs: True)
+
+    def acknowledge():
+        for _ in range(200):
+            service._ack_hellos("peer")
+
+    def retry():
+        for _ in range(200):
+            service._tick_hellos(time.time(), True, True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(acknowledge), pool.submit(retry)]
+        for future in futures:
+            future.result(timeout=5)
+    assert service._hellos == {}
+
+
 # ------------------------------------------- 严重-5: hello retried, deadline, rollback
 
 
@@ -176,6 +207,19 @@ def test_entering_a_code_publishes_the_hello_at_qos_one_and_shows_a_deadline():
     waiting = service.status()["waiting"]
     assert waiting[0]["peer_id"] == netpair_device_tag(B_ID)
     assert waiting[0]["deadline"] == pytest.approx(time.time() + WAIT_TIMEOUT, abs=30)
+
+
+def test_hello_advertises_the_configured_clipboard_limit():
+    relay = FakeRelay()
+    config, service, _saves = make_service(relay=relay)
+    config.max_clipboard_sync_mb = 24
+    secret = generate_netpair_secret()
+
+    service.enter(generate_netpair_code(B_ID, secret))
+
+    hello = published_hellos(relay)[0][0]
+    assert hello._raw_payload["max_clip"] == 24 * 1024 * 1024
+    assert hello._raw_payload["device_name"] == config.device_name
 
 
 def test_a_waiting_hello_is_retransmitted_on_a_backoff():
@@ -571,9 +615,12 @@ def test_undecryptable_frames_during_a_lost_reply_window_are_not_a_mismatch():
 
     # The generator accepted B's hello: the reply is being retried, and B may
     # still be speaking under the code key.
-    assert service.handle_hello(
-        B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned
-    )["accepted"] is True
+    assert (
+        service.handle_hello(B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned)[
+            "accepted"
+        ]
+        is True
+    )
     for _ in range(6):
         assert service.note_undecryptable(topic, now=now + 1) is None
 

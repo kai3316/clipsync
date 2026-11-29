@@ -36,7 +36,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -160,6 +160,43 @@ def protocol_max_file_size() -> int:
     return MAX_TOTAL_CHUNKS * max(1, chunk)
 
 
+class _IncomingDiskReservations:
+    """Aggregate free-space accounting for one receive directory.
+
+    The owning manager holds its state lock across ``reserve`` and every
+    ``release``.  Keeping the arithmetic here lets nearby chat use the same
+    check-and-reserve mechanism without owning a second file-transfer manager.
+    """
+
+    def __init__(self) -> None:
+        self.reserved_bytes = 0
+
+    def has_room(self, directory: Path, size: int) -> bool:
+        if size <= 0:
+            return True
+        try:
+            free = shutil.disk_usage(directory).free
+        except OSError:
+            # The eventual write will surface a real disk error.  Still reserve
+            # the offer so a later successful query cannot overlook it.
+            return True
+        total = size + self.reserved_bytes
+        required = total + int(total * DISK_HEADROOM_RATIO)
+        return free >= required
+
+    def reserve(self, directory: Path, size: int) -> bool:
+        """Atomically check free space and account for *size* (lock held)."""
+        if size <= 0:
+            return True
+        if not self.has_room(directory, size):
+            return False
+        self.reserved_bytes += size
+        return True
+
+    def release(self, size: int) -> None:
+        self.reserved_bytes = max(0, self.reserved_bytes - max(0, size))
+
+
 class FileTooLargeError(Exception):
     """A send refused because the file exceeds a size limit, and why.
 
@@ -222,6 +259,7 @@ class _MissingChunks:
             for bit in range(8):
                 if byte & (1 << bit):
                     yield base + bit
+
 
 # Real-time rate estimation: the transfer panel shows a live speed + ETA for
 # in-flight rows.  Both come from a short window of (monotonic_ts, bytes)
@@ -382,13 +420,6 @@ class FileTransferManager:
 
     CHUNK_SIZE = CHUNK_SIZE
 
-    # How many recently reported transfer ids `_fire_complete_once` remembers.
-    # The set only exists to close a race between two threads looking at one
-    # transfer, which lasts milliseconds; a few hundred ids is generous, and the
-    # bound is what keeps a long-running process from accumulating one per
-    # transfer it ever finished.
-    _NOTIFIED_MEMORY = 512
-
     def __init__(
         self,
         device_id: str,
@@ -441,14 +472,10 @@ class FileTransferManager:
         # how many binary chunks have arrived.  See `speed_test_chunk`.
         self._speed_receives: dict[str, dict[str, int]] = {}
         self._lock = threading.Lock()
-        # Transfers whose terminal callback has already gone out.  The guarded
-        # case is one the ledger can no longer answer: the finalizing thread
-        # removes a transfer before it reports the outcome, so a second caller
-        # arriving in that gap has no dict entry to consult (see
-        # `_fire_complete_once`).  Bounded, like the transfers dict: an id is
-        # only in here while some other thread could still be racing for it.
-        self._notified: OrderedDict[str, None] = OrderedDict()
-        self._notified_lock = threading.Lock()
+        # Accepted incoming bytes that have not reached a terminal state yet.
+        # The free-space check and this reservation are made under the same
+        # lock, so concurrent accepts cannot each spend the same free bytes.
+        self._disk_reservations = _IncomingDiskReservations()
         # ---- UI callbacks ----
         self._on_transfer_progress: Callable[[str, float], None] | None = None
         self._on_transfer_complete: Callable[[str, bool, bool, str], None] | None = None
@@ -541,9 +568,7 @@ class FileTransferManager:
         """
         self._incoming_filter = callback
 
-    def set_on_clip_file_accepted(
-        self, callback: Callable[[str, str, str], None] | None
-    ) -> None:
+    def set_on_clip_file_accepted(self, callback: Callable[[str, str, str], None] | None) -> None:
         """*callback(transfer_id, entry, sender)* -- an inbound `clip_file`
         offer this side asked for has been accepted.
 
@@ -584,51 +609,6 @@ class FileTransferManager:
         """
         self._on_transfer_complete = callback
 
-    def _fire_complete_once(
-        self, transfer_id: str, success: bool, cancelled: bool, status: str
-    ) -> None:
-        """Invoke ``_on_transfer_complete`` at most once per transfer.
-
-        Both the cancel path and the send/receive thread can detect a terminal
-        state for the same transfer (e.g. ``cancel_transfer`` sets ``cancelled``
-        while the send loop is mid-chunk and wakes to the same flag).  Without
-        a once-guard the callback — and the notification / web push built on it
-        — would fire twice for one transfer.
-
-        A transfer this call cannot see is not automatically over: the finalizing
-        thread removes it up front (``_finish_now``) and reports the outcome once
-        its own side effects are done, so a concurrent caller arriving in that
-        gap must not report it a second time.  ``_complete_fired`` is still on
-        the dict the finalizer holds, and the finalizer is bound to call this
-        itself — so finding neither the dict entry nor the flag means nobody has
-        reported it and this caller may.
-        """
-        with self._lock:
-            transfer = self._transfers.get(transfer_id)
-            if transfer is not None:
-                if transfer.get("_complete_fired") or transfer.get("_complete_notified"):
-                    return
-                transfer["_complete_fired"] = True
-            else:
-                # The finalizer claims the ending with `_complete_fired` before
-                # it removes the entry, so a dict miss with the flag set is that
-                # same ending seen from the outside; a miss without it is a
-                # transfer that was never claimed here at all.
-                with self._notified_lock:
-                    if transfer_id in self._notified:
-                        return
-                    self._notified[transfer_id] = None
-                    self._notified.move_to_end(transfer_id)
-                    while len(self._notified) > self._NOTIFIED_MEMORY:
-                        # Only the recent past matters: a race is between two
-                        # threads looking at one transfer, and that window closes
-                        # in milliseconds.  Bounded so a long-running process
-                        # cannot accumulate an id per transfer it ever finished.
-                        self._notified.popitem(last=False)
-        if transfer is not None:
-            transfer["_complete_notified"] = True
-        self._notify_complete(transfer_id, success, cancelled, status)
-
     def _notify_complete(
         self, transfer_id: str, success: bool, cancelled: bool, status: str
     ) -> None:
@@ -640,30 +620,48 @@ class FileTransferManager:
             except Exception:
                 logger.exception("transfer complete callback failed")
 
+    def _cleanup_incoming(self, transfer: dict) -> None:
+        """Release a terminal incoming transfer's handle and partial file."""
+        if transfer.get("type") != "incoming":
+            return
+        temp_fh = transfer.get("temp_fh")
+        if temp_fh is not None:
+            with contextlib.suppress(Exception):
+                temp_fh.close()
+            transfer["temp_fh"] = None
+        _safe_remove(self._temp_path(transfer.get("transfer_id", "")))
+
+    def _claim_terminal_locked(self, transfer_id: str, transfer: dict) -> bool:
+        """Own the one terminal report and return the incoming reservation.
+
+        The identity check matters: a late worker may still hold a dictionary
+        for an id that has since been reused.  Only the exact live record can
+        claim the ending.  The caller must hold ``_lock``.
+        """
+        if self._transfers.get(transfer_id) is not transfer:
+            return False
+        if transfer.get("_terminal_claimed"):
+            return False
+        transfer["_terminal_claimed"] = True
+        if transfer.get("type") == "incoming":
+            reserved = int(transfer.get("_reserved_bytes", 0) or 0)
+            self._disk_reservations.release(reserved)
+            transfer["_reserved_bytes"] = 0
+            # Cleanup is part of the claim and still under the lock, so a peer
+            # reusing this id cannot have its new .part removed by this ending.
+            self._cleanup_incoming(transfer)
+        self._transfers.pop(transfer_id, None)
+        return True
+
     def _finish_now(self, transfer_id: str, transfer: dict) -> bool:
-        """Claim a transfer's ending, if this caller is the one ending it.
+        """Atomically claim the ending, then release this transfer's resources.
 
-        Returns False when the transfer has already been ended -- cancelled,
-        failed, or finalized on another thread -- in which case every part of the
-        terminal sequence (the history row, the frame to the peer, the completion
-        callback) must be skipped rather than repeated.
-
-        This is a *claim*, not a report: it marks the transfer finished and takes
-        it out of the ledger, and the caller then does its side effects (deliver
-        the file, write the history row, answer the peer) and ends with
-        ``_fire_complete_once``.  Reporting here instead would announce the
-        completion before the file had been handed to the receiver.  Removing the
-        entry is what makes the claim atomic: a cancel can only recognize a live
-        transfer, so once this returns True the ending is this caller's.
+        History, wire frames and callbacks belong exclusively to the caller
+        that gets True.  Every other terminal path must use this claim before
+        any of those side effects; a late cancel/worker result does nothing.
         """
         with self._lock:
-            if self._transfers.get(transfer_id) is not transfer:
-                return False
-            if transfer.get("_complete_fired"):
-                return False
-            transfer["_complete_fired"] = True
-            self._transfers.pop(transfer_id, None)
-        return True
+            return self._claim_terminal_locked(transfer_id, transfer)
 
     def set_on_file_received(self, callback: Callable[[str, str, str], None]) -> None:
         """*callback(transfer_id, saved_path, file_name)* -- called after a file is
@@ -769,26 +767,23 @@ class FileTransferManager:
                 count += 1
         return count
 
-    def _disk_has_room(self, size: int) -> bool:
-        """True when the receive volume can hold *size* bytes plus headroom.
+    @property
+    def _reserved_incoming_bytes(self) -> int:
+        return self._disk_reservations.reserved_bytes
 
-        Checked at accept time, not at offer time: the volume's free space is a
-        fact about now, and a transfer that has not been accepted yet has spent
-        nothing.  A volume too full to hold the file is refused -- writing it
-        would fail partway through and, worse, can starve the history store of
-        the disk it needs to persist (see H1).
+    def _disk_has_room_locked(self, size: int) -> bool:
+        """Check free space including all accepted incoming reservations.
+
+        The caller holds ``_lock`` and reserves the bytes before releasing it;
+        checking without reserving would let concurrent accepts spend the same
+        free space.  Existing per-file size limits are checked before this path.
         """
-        if size <= 0:
-            return True
-        try:
-            free = shutil.disk_usage(self._output_dir).free
-        except OSError:
-            # If the volume cannot be queried, err toward accepting: the write
-            # will surface a real error and be reported as error_disk, which is
-            # the same honest outcome without inventing a failure mode.
-            return True
-        required = size + int(size * DISK_HEADROOM_RATIO)
-        return free >= required
+        return self._disk_reservations.has_room(self._output_dir, size)
+
+    def _disk_has_room(self, size: int) -> bool:
+        """True when the receive volume can hold *size* plus reserved headroom."""
+        with self._lock:
+            return self._disk_has_room_locked(size)
 
     def take_received_info(self, transfer_id: str) -> tuple[str, str, str, str, str]:
         """Pop ``(kind, sender_device_id, sha256, signature, entry)`` for a received transfer.
@@ -921,13 +916,13 @@ class FileTransferManager:
         if file_size > protocol_limit:
             raise FileTooLargeError(
                 f"{file_name}: {file_size} bytes exceeds the protocol ceiling "
-                f"of {protocol_limit // (1024 ** 2)} MB"
+                f"of {protocol_limit // (1024**2)} MB"
             )
         if kind in ("file", "clip_file"):
             policy_limit = self.max_file_bytes()
             if file_size > policy_limit:
                 raise FileTooLargeError(
-                    f"{file_name}: {file_size} bytes exceeds the {policy_limit // (1024 ** 2)} MB "
+                    f"{file_name}: {file_size} bytes exceeds the {policy_limit // (1024**2)} MB "
                     "file size limit"
                 )
         mime_type = _guess_mime_type(file_name)
@@ -1031,16 +1026,20 @@ class FileTransferManager:
 
             transfer["state"] = "receiving"
             temp_path = self._temp_path(transfer_id)
-            if not self._disk_has_room(transfer.get("file_size", 0) or 0):
+            size = transfer.get("file_size", 0) or 0
+            if not self._disk_reservations.reserve(self._output_dir, size):
                 accepted_ok = False
                 logger.error(
                     "Refusing transfer %s: not enough free space on %s for %d bytes",
                     transfer_id[:8],
                     self._output_dir,
-                    transfer.get("file_size", 0),
+                    size,
                 )
-                self._transfers.pop(transfer_id, None)
+                self._claim_terminal_locked(transfer_id, transfer)
             else:
+                # Reserve under the same lock as the check.  An open failure
+                # claims the terminal state below and returns the reservation.
+                transfer["_reserved_bytes"] = size
                 try:
                     transfer["temp_fh"] = open(str(temp_path), "wb")  # noqa: SIM115
                 except OSError as exc:
@@ -1050,7 +1049,7 @@ class FileTransferManager:
                         transfer_id[:8],
                         exc,
                     )
-                    self._transfers.pop(transfer_id, None)
+                    self._claim_terminal_locked(transfer_id, transfer)
 
         if not accepted_ok:
             # Failure handling runs OUTSIDE the manager lock: _add_to_history
@@ -1064,8 +1063,7 @@ class FileTransferManager:
             )
             # Surface the failure locally so the receiver isn't left with
             # a silent rejection (the sender just gets a file_reject).
-            if self._on_transfer_complete is not None:
-                self._on_transfer_complete(transfer_id, False, False, "error_disk")
+            self._notify_complete(transfer_id, False, False, "error_disk")
             return
 
         self._send_as_frame(
@@ -1090,18 +1088,12 @@ class FileTransferManager:
             if transfer is None:
                 return False
             transfer["cancelled"] = True
+            if not self._claim_terminal_locked(transfer_id, transfer):
+                return False
 
-        # Clean up temp file for incoming transfers
-        if transfer.get("type") == "incoming":
-            temp_fh = transfer.get("temp_fh")
-            if temp_fh is not None:
-                with contextlib.suppress(Exception):
-                    temp_fh.close()
-            temp_path = self._temp_path(transfer_id)
-            if temp_path.exists():
-                with contextlib.suppress(OSError):
-                    temp_path.unlink()
-
+        # The claim owns cleanup, history and the terminal callback.  A
+        # finalizer that was already moving the file will fail its claim and
+        # suppress its late result instead of adding a second ending.
         # Notify peer -- but only if the transfer actually started.  An
         # outgoing transfer that was never acked already ended with the
         # file_request, so there is nothing to cancel on the peer's side.
@@ -1116,17 +1108,8 @@ class FileTransferManager:
                     broadcast_fn,
                 )
 
-        # Once-guard: fire the terminal callback BEFORE removing the transfer —
-        # _fire_complete_once no-ops when the transfer is already gone, so the
-        # cancel path must call it while the transfer is still registered
-        # (mirrors fail_peer_transfers). The send thread may already have fired
-        # it, or may fire it a moment later when it wakes; never double-notify.
-        self._fire_complete_once(transfer_id, False, True, "cancelled")
-
-        with self._lock:
-            self._transfers.pop(transfer_id, None)
-
         self._add_to_history(transfer, False, status="cancelled")
+        self._notify_complete(transfer_id, False, True, "cancelled")
         logger.info("Transfer %s cancelled by user", transfer_id[:8])
         return True
 
@@ -1141,12 +1124,8 @@ class FileTransferManager:
             pending = transfer.get("state") == "pending" if transfer else False
             if not transfer or transfer.get("type") != "incoming" or not pending:
                 return
-            self._transfers.pop(transfer_id)
-
-        if transfer and transfer.get("temp_fh") is not None:
-            with contextlib.suppress(Exception):
-                transfer["temp_fh"].close()
-            _safe_remove(self._temp_path(transfer_id))
+            if not self._claim_terminal_locked(transfer_id, transfer):
+                return
 
         self._send_as_frame(
             {"msg_type": "file_reject", "transfer_id": transfer_id},
@@ -1175,7 +1154,7 @@ class FileTransferManager:
 
         Each matching transfer is recorded in history as failed, removed from
         the active set, and its completion callback fired at most once (via
-        :meth:`_fire_complete_once`).  The sender thread polls for a removed
+        :meth:`_notify_complete`).  The sender thread polls for a removed
         transfer and returns on its next wake-up, so it stops on its own.
         """
         with self._lock:
@@ -1190,14 +1169,10 @@ class FileTransferManager:
                 if transfer is None:
                     continue
                 transfer["_last_activity"] = time.time()
-            # Do the locking work OUTSIDE the lock above: _add_to_history and
-            # _fire_complete_once each acquire the lock themselves, and
-            # threading.Lock is not re-entrant.  Fire while the transfer is
-            # still registered so the once-guard can stamp _complete_fired.
+                if not self._claim_terminal_locked(tid, transfer):
+                    continue
             self._add_to_history(transfer, False, status="peer_offline")
-            self._fire_complete_once(tid, False, False, "peer_offline")
-            with self._lock:
-                self._transfers.pop(tid, None)
+            self._notify_complete(tid, False, False, "peer_offline")
             logger.info(
                 "Failed pending transfer %s to offline peer %s",
                 tid[:8],
@@ -1449,9 +1424,7 @@ class FileTransferManager:
         # handed to the prompt below, so the transfers snapshot the page draws
         # and the notification the reader gets cannot disagree about the route.
         relay = chunk_size != self.CHUNK_SIZE
-        total_chunks = (
-            max((file_size + chunk_size - 1) // chunk_size, 1) if file_size > 0 else 1
-        )
+        total_chunks = max((file_size + chunk_size - 1) // chunk_size, 1) if file_size > 0 else 1
         # Refuse the cut before registering anything: `total_chunks` is derived
         # from two numbers the sender controls, and every structure built from
         # it (the missing-chunk bitmap below, the retransmit rounds that walk
@@ -1464,9 +1437,7 @@ class FileTransferManager:
                 chunk_size,
                 MAX_TOTAL_CHUNKS,
             )
-            self._send_as_frame(
-                {"msg_type": "file_reject", "transfer_id": transfer_id}, send_fn
-            )
+            self._send_as_frame({"msg_type": "file_reject", "transfer_id": transfer_id}, send_fn)
             return
 
         # A `clip_file` offer the runtime is waiting for gets one more check
@@ -1511,7 +1482,7 @@ class FileTransferManager:
                     "Rejecting transfer %s: %d bytes over the %d MB file size limit",
                     transfer_id[:8],
                     file_size,
-                    policy_limit // (1024 ** 2),
+                    policy_limit // (1024**2),
                 )
                 self._send_as_frame(
                     {
@@ -1593,6 +1564,7 @@ class FileTransferManager:
                 "relay": relay,
                 "received_chunks": 0,
                 "received_bytes": 0,
+                "_reserved_bytes": 0,
                 "temp_fh": None,
                 "state": "pending",
                 "start_time": now,
@@ -1691,9 +1663,7 @@ class FileTransferManager:
             # chat layer gives an attachment it was not expecting.  No prompt is
             # raised because the reader has already said, in the settings, that
             # files on this network do not need one.
-            logger.info(
-                "Auto-accepting %s transfer %s (open to all)", kind, transfer_id[:8]
-            )
+            logger.info("Auto-accepting %s transfer %s (open to all)", kind, transfer_id[:8])
             self.accept_transfer(transfer_id, send_fn)
         elif self._on_transfer_request is not None:
             self._on_transfer_request(
@@ -1710,7 +1680,8 @@ class FileTransferManager:
             logger.warning(
                 "Refusing %s transfer %s: file_open_to_all is off and no prompt is "
                 "registered to ask about it",
-                kind, transfer_id[:8],
+                kind,
+                transfer_id[:8],
             )
             self.reject_transfer(transfer_id, send_fn)
 
@@ -1758,6 +1729,24 @@ class FileTransferManager:
             # Receiver-side pause: drop chunk; sender will retransmit on resume
             if transfer.get("paused"):
                 return
+            total = transfer.get("total_chunks", 0)
+            if (
+                isinstance(total_chunks, bool)
+                or not isinstance(total_chunks, int)
+                or total_chunks != total
+                or chunk_index >= total
+            ):
+                logger.warning(
+                    "Chunk index/count %d/%d out of range for transfer %s (total %d)",
+                    chunk_index,
+                    total_chunks,
+                    transfer_id[:8],
+                    total,
+                )
+                return
+            chunk_size = int(transfer.get("chunk_size") or self.CHUNK_SIZE)
+            offset = chunk_index * chunk_size
+            expected_length = min(chunk_size, max(0, transfer["file_size"] - offset))
 
         # Binary frame path (no base64 overhead) — preferred for new clients
         raw_data = payload.get("_raw_data")
@@ -1772,57 +1761,78 @@ class FileTransferManager:
                     "Invalid base64 in chunk %d for transfer %s", chunk_index, transfer_id[:8]
                 )
                 return
+        if not isinstance(chunk_data, (bytes, bytearray)):
+            logger.warning("Invalid chunk data for transfer %s", transfer_id[:8])
+            return
+
+        # The offer fixes both the cut and the total. Validate the exact expected
+        # length before seeking so a malformed frame cannot extend the partial
+        # file beyond its reservation.
+        if len(chunk_data) != expected_length:
+            logger.warning(
+                "Invalid chunk length %d for transfer %s chunk %d (expected %d)",
+                len(chunk_data),
+                transfer_id[:8],
+                chunk_index,
+                expected_length,
+            )
+            if not self._finish_now(transfer_id, transfer):
+                return
+            self._add_to_history(transfer, False, status="error_size_mismatch")
+            self._send_as_frame(
+                {
+                    "msg_type": "file_complete",
+                    "transfer_id": transfer_id,
+                    "status": "error_size_mismatch",
+                },
+                send_fn,
+            )
+            self._notify_complete(transfer_id, False, False, "error_size_mismatch")
+            return
 
         with self._lock:
-            # Re-acquire -- transfer may have been removed while we were decoding
-            transfer = self._transfers.get(transfer_id)
-            if transfer is None:
+            # Re-acquire -- transfer may have been removed while we were decoding.
+            # The identity check also prevents a late chunk for an old transfer
+            # from being written into a new one that reused the same id.
+            if self._transfers.get(transfer_id) is not transfer:
                 return
             state = transfer.get("state")
             if state not in ("receiving", "awaiting_retransmit"):
                 return
 
-            total = transfer.get("total_chunks", total_chunks)
-            if chunk_index >= total:
-                logger.warning(
-                    "Chunk index %d out of range for transfer %s (total %d)",
-                    chunk_index,
-                    transfer_id[:8],
-                    total,
-                )
-                return
-
             # Stream each chunk to the temp file as it arrives, keeping only a
             # sparse set of still-missing indices in memory (no whole-file RAM).
             missing = transfer["chunks"]
+            if chunk_index not in missing:
+                logger.debug("Duplicate chunk %d for transfer %s", chunk_index, transfer_id[:8])
+                return
             temp_fh = transfer.get("temp_fh")
-            if chunk_index in missing:
-                if temp_fh is not None and not temp_fh.closed:
-                    try:
-                        # This transfer's chunk size, from its own offer: the index identifies a
-                        # chunk, not a byte offset, so the offset is index * the size they were
-                        # cut at.
-                        offset = chunk_index * int(transfer.get("chunk_size") or self.CHUNK_SIZE)
-                        temp_fh.seek(offset)
-                        temp_fh.write(chunk_data)
-                        missing.discard(chunk_index)
-                        transfer["received_bytes"] += len(chunk_data)
-                        self._record_rate_sample(transfer, transfer["received_bytes"])
-                    except (OSError, ValueError) as exc:
-                        # Keep the chunk marked missing so it is re-requested.
-                        logger.error(
-                            "Failed writing chunk %d for transfer %s: %s",
-                            chunk_index,
-                            transfer_id[:8],
-                            exc,
-                        )
-                else:
-                    logger.warning(
-                        "No open temp file for chunk %d of transfer %s",
+            if temp_fh is not None and not temp_fh.closed:
+                try:
+                    # This transfer's chunk size, from its own offer: the index identifies a
+                    # chunk, not a byte offset, so the offset is index * the size they were
+                    # cut at.
+                    temp_fh.seek(offset)
+                    if temp_fh.write(chunk_data) != len(chunk_data):
+                        raise OSError("short chunk write")
+                    missing.discard(chunk_index)
+                    transfer["received_bytes"] += len(chunk_data)
+                    self._record_rate_sample(transfer, transfer["received_bytes"])
+                except (OSError, ValueError) as exc:
+                    # Keep the chunk marked missing so it is re-requested.
+                    logger.error(
+                        "Failed writing chunk %d for transfer %s: %s",
                         chunk_index,
                         transfer_id[:8],
+                        exc,
                     )
-                transfer["received_chunks"] = total - len(missing)
+            else:
+                logger.warning(
+                    "No open temp file for chunk %d of transfer %s",
+                    chunk_index,
+                    transfer_id[:8],
+                )
+            transfer["received_chunks"] = total - len(missing)
 
             transfer["_last_activity"] = time.time()
             progress = transfer["received_chunks"] / max(total, 1)
@@ -1978,14 +1988,14 @@ class FileTransferManager:
                 },
                 send_fn,
             )
-            self._fire_complete_once(transfer_id, False, False, "error_internal")
+            self._notify_complete(transfer_id, False, False, "error_internal")
             return
 
         # Guard against concurrent finalization from _handle_file_chunk and
         # _retransmit_wait racing on the same transfer.
         with self._lock:
             fresh = self._transfers.get(transfer_id)
-            if fresh is None:
+            if fresh is not transfer:
                 return
             if fresh.get("_finalizing"):
                 return
@@ -2007,7 +2017,7 @@ class FileTransferManager:
                 # _ack_rounds untouched.
                 with self._lock:
                     fresh = self._transfers.get(transfer_id)
-                    if fresh is None:
+                    if fresh is not transfer:
                         return
                     is_paused = bool(fresh.get("paused"))
                     if is_paused:
@@ -2030,11 +2040,8 @@ class FileTransferManager:
                         ack_round,
                         transfer_id[:8],
                     )
-                    temp_fh.close()
-                    transfer["temp_fh"] = None
-                    _safe_remove(temp_path)
-                    with self._lock:
-                        self._transfers.pop(transfer_id, None)
+                    if not self._finish_now(transfer_id, transfer):
+                        return
                     # Record the failure so it shows up in the transfers history.
                     self._add_to_history(transfer, False, status="error_missing_chunks")
                     self._send_as_frame(
@@ -2045,10 +2052,7 @@ class FileTransferManager:
                         },
                         send_fn,
                     )
-                    if self._on_transfer_complete:
-                        self._on_transfer_complete(
-                            transfer_id, False, False, "error_missing_chunks"
-                        )
+                    self._notify_complete(transfer_id, False, False, "error_missing_chunks")
                     return
 
                 logger.info(
@@ -2079,7 +2083,7 @@ class FileTransferManager:
                 # Clear the finalizing guard so the retry thread can re-finalize.
                 with self._lock:
                     fresh = self._transfers.get(transfer_id)
-                    if fresh is not None:
+                    if fresh is transfer:
                         fresh["_finalizing"] = False
                 return  # retry thread will re-call _finalize_received_file
 
@@ -2102,7 +2106,6 @@ class FileTransferManager:
                     actual_size,
                     received_bytes,
                 )
-                _safe_remove(temp_path)
                 if not self._finish_now(transfer_id, transfer):
                     return
                 # Record the failure so it shows up in the transfers history.
@@ -2115,7 +2118,7 @@ class FileTransferManager:
                     },
                     send_fn,
                 )
-                self._fire_complete_once(transfer_id, False, False, "error_size_mismatch")
+                self._notify_complete(transfer_id, False, False, "error_size_mismatch")
                 return
 
             # Move to final destination, avoiding name collisions.
@@ -2124,7 +2127,6 @@ class FileTransferManager:
                 logger.error(
                     "Path traversal blocked for transfer %s: %s", transfer_id[:8], file_name
                 )
-                _safe_remove(temp_path)
                 if not self._finish_now(transfer_id, transfer):
                     return
                 # Record the failure so it shows up in the transfers history.
@@ -2137,7 +2139,7 @@ class FileTransferManager:
                     },
                     send_fn,
                 )
-                self._fire_complete_once(transfer_id, False, False, "error_security")
+                self._notify_complete(transfer_id, False, False, "error_security")
                 return
             # The file goes into place BEFORE the ending is claimed, and that
             # order is the fix for a silent loss: `_finish_now` pops the transfer
@@ -2176,8 +2178,7 @@ class FileTransferManager:
                 # duplicate report this avoids -- but this side does not announce
                 # a second outcome for it.
                 logger.info(
-                    "Transfer %s was reported by a cancel while it was landing; "
-                    "the file is at %s",
+                    "Transfer %s was reported by a cancel while it was landing; the file is at %s",
                     transfer_id[:8],
                     _mask_path(str(dest_path)),
                 )
@@ -2216,14 +2217,10 @@ class FileTransferManager:
                     str(transfer.get("entry") or ""),
                 )
                 self._on_file_received(transfer_id, saved, file_name)
-            self._fire_complete_once(transfer_id, True, False, "success")
+            self._notify_complete(transfer_id, True, False, "success")
 
         except (OSError, ValueError) as exc:
             logger.error("I/O error finalizing transfer %s: %s", transfer_id[:8], exc)
-            if temp_fh is not None and not temp_fh.closed:
-                with contextlib.suppress(Exception):
-                    temp_fh.close()
-            _safe_remove(temp_path)
             # An I/O error here is usually the cancel path having closed this
             # temp file and deleted the .part under us.  In that case the
             # transfer is already over and already reported: this must not add a
@@ -2236,7 +2233,7 @@ class FileTransferManager:
                 {"msg_type": "file_complete", "transfer_id": transfer_id, "status": "error_disk"},
                 send_fn,
             )
-            self._fire_complete_once(transfer_id, False, False, "error_disk")
+            self._notify_complete(transfer_id, False, False, "error_disk")
 
     def _retransmit_wait(self, transfer_id: str, total_chunks: int) -> None:
         """Wait for retransmitted chunks, then re-trigger finalization.
@@ -2315,9 +2312,11 @@ class FileTransferManager:
         transfer_id = payload.get("transfer_id", "")
 
         with self._lock:
-            transfer = self._transfers.pop(transfer_id, None)
+            transfer = self._transfers.get(transfer_id)
+            if transfer is None or not self._claim_terminal_locked(transfer_id, transfer):
+                return
 
-        if transfer is not None and transfer.get("type") == "outgoing":
+        if transfer.get("type") == "outgoing":
             logger.info(
                 "File transfer %s rejected by peer (%s)",
                 transfer_id[:8],
@@ -2326,32 +2325,18 @@ class FileTransferManager:
             # Record the failure so it shows up in the transfers history
             # (the web panel offers Retry on failed outgoing rows).
             self._add_to_history(transfer, False, status="rejected")
-            if self._on_transfer_complete is not None:
-                self._on_transfer_complete(transfer_id, False, False, "rejected")
+            self._notify_complete(transfer_id, False, False, "rejected")
 
     def _handle_file_complete(self, payload: dict, send_fn: Callable[[bytes], None]) -> None:
         transfer_id = payload.get("transfer_id", "")
         status = payload.get("status", "unknown")
 
         with self._lock:
-            transfer = self._transfers.pop(transfer_id, None)
+            transfer = self._transfers.get(transfer_id)
+            if transfer is None or not self._claim_terminal_locked(transfer_id, transfer):
+                return
 
-        if transfer is not None and transfer.get("type") == "incoming":
-            # Receiver side: a remote cancellation/failure must not leak the
-            # open temp handle or the .part file (previously only outgoing
-            # transfers were cleaned up, so a sender-cancel left the file on
-            # disk — and on Windows the open handle even blocks deletion).
-            temp_fh = transfer.get("temp_fh")
-            if temp_fh is not None:
-                with contextlib.suppress(Exception):
-                    temp_fh.close()
-            _safe_remove(self._temp_path(transfer_id))
-            # Reported as a terminal outcome like any other.  A transfer that
-            # ended because the *sender* said so used to disappear in silence:
-            # the panel row stayed until the stale sweep, and a paste waiting on
-            # this file waited out its stall timer for an answer that had already
-            # arrived.  The transfer is removed, so the once-guard still reports
-            # it at most once.
+        if transfer.get("type") == "incoming":
             cancelled = status == "cancelled"
             failure = "cancelled" if cancelled else (status or "peer_offline")
             logger.info(
@@ -2360,9 +2345,10 @@ class FileTransferManager:
                 _mask_file_name(transfer.get("file_name", "?")),
                 failure,
             )
-            self._fire_complete_once(transfer_id, False, cancelled, failure)
+            self._add_to_history(transfer, False, status=failure)
+            self._notify_complete(transfer_id, False, cancelled, failure)
 
-        if transfer is not None and transfer.get("type") == "outgoing":
+        if transfer.get("type") == "outgoing":
             success = status == "success"
             cancelled = status == "cancelled"
             self._add_to_history(transfer, success, status=status)
@@ -2373,8 +2359,7 @@ class FileTransferManager:
                 _mask_file_name(transfer.get("file_name", "?")),
                 status,
             )
-            if self._on_transfer_complete is not None:
-                self._on_transfer_complete(transfer_id, success, cancelled, status)
+            self._notify_complete(transfer_id, success, cancelled, status)
 
     def _handle_file_chunk_ack(self, payload: dict, send_fn: Callable[[bytes], None]) -> None:
         """Sender: receiver reports missing chunks → retransmit them."""
@@ -2555,13 +2540,14 @@ class FileTransferManager:
                             "Transfer %s cancelled mid-send",
                             transfer_id[:8],
                         )
-                        # Fire the terminal callback OUTSIDE the lock:
-                        # _fire_complete_once re-acquires self._lock, and
-                        # threading.Lock is not re-entrant -- calling it while
-                        # the lock above is still held would self-deadlock the
-                        # whole transfer manager.  The once-guard still stops a
-                        # concurrent cancel_transfer() from double-firing.
-                        self._fire_complete_once(transfer_id, False, True, "cancelled")
+                        with self._lock:
+                            transfer = self._transfers.get(transfer_id)
+                            claimed = transfer is not None and self._claim_terminal_locked(
+                                transfer_id, transfer
+                            )
+                        if claimed:
+                            self._add_to_history(transfer, False, status="cancelled")
+                            self._notify_complete(transfer_id, False, True, "cancelled")
                         return
 
                     _send_one_chunk(fh, chunk_index, total_chunks, seek=False)
@@ -2624,15 +2610,14 @@ class FileTransferManager:
                 file_name,
                 exc,
             )
-            # Fire while the transfer is still registered so the once-guard
-            # can stamp _complete_fired; a concurrent fail_peer_transfers() or
-            # cancel_transfer() that already fired it will be skipped here.
-            self._fire_complete_once(transfer_id, False, False, "error_internal")
+            # Claim before reporting: a concurrent cancel/peer completion may
+            # already own the ending, in which case this late error is silent.
             with self._lock:
-                failed = self._transfers.pop(transfer_id, None)
-            if failed is not None:
-                # Record the failure so it shows up in the transfers history.
+                failed = self._transfers.get(transfer_id)
+                claimed = failed is not None and self._claim_terminal_locked(transfer_id, failed)
+            if claimed:
                 self._add_to_history(failed, False, status="error_internal")
+                self._notify_complete(transfer_id, False, False, "error_internal")
             return
 
         logger.info(
@@ -2721,8 +2706,9 @@ class FileTransferManager:
             time.sleep(0.5)
 
         with self._lock:
-            stale = self._transfers.pop(transfer_id, None)
-        if stale is not None:
+            stale = self._transfers.get(transfer_id)
+            claimed = stale is not None and self._claim_terminal_locked(transfer_id, stale)
+        if claimed:
             logger.warning(
                 "File transfer %s timed out waiting for FILE_COMPLETE",
                 transfer_id[:8],
@@ -2732,8 +2718,7 @@ class FileTransferManager:
             # This is a timeout, not a dropped connection -- report it with
             # the timeout reason so the UI shows "timed out" instead of
             # claiming the peer went offline.
-            if self._on_transfer_complete is not None:
-                self._on_transfer_complete(transfer_id, False, False, "error_timeout")
+            self._notify_complete(transfer_id, False, False, "error_timeout")
 
     # ------------------------------------------------------------------
     # Query
@@ -2825,8 +2810,7 @@ class FileTransferManager:
             return [
                 entry
                 for entry in self._history
-                if entry.get("kind") not in UI_HIDDEN_KINDS
-                and entry.get("visible") is not False
+                if entry.get("kind") not in UI_HIDDEN_KINDS and entry.get("visible") is not False
             ]
 
     def clear_history(self) -> None:
@@ -3107,9 +3091,7 @@ class FileTransferManager:
             if done:
                 del self._speed_receives[transfer_id]
         if done:
-            self._send_as_frame(
-                {"msg_type": "speed_test_result", "test_id": transfer_id}, send_fn
-            )
+            self._send_as_frame({"msg_type": "speed_test_result", "test_id": transfer_id}, send_fn)
         return True
 
     def handle_speed_test_data(self, payload: dict, send_fn: Callable[[bytes], None]):
@@ -3170,14 +3152,9 @@ class FileTransferManager:
 
         for tid in stale_ids:
             with self._lock:
-                transfer = self._transfers.pop(tid, None)
-            if transfer is None:
-                continue
-
-            if transfer.get("temp_fh") is not None:
-                with contextlib.suppress(Exception):
-                    transfer["temp_fh"].close()
-            _safe_remove(self._temp_path(tid))
+                transfer = self._transfers.get(tid)
+                if transfer is None or not self._claim_terminal_locked(tid, transfer):
+                    continue
 
             logger.info(
                 "Cleaned up stale transfer %s (%s)",
@@ -3187,5 +3164,4 @@ class FileTransferManager:
             # Record the failure so it shows up in the transfers history
             # instead of vanishing silently from the Active list.
             self._add_to_history(transfer, False, status="error_timeout")
-            if self._on_transfer_complete is not None:
-                self._on_transfer_complete(tid, False, False, "error_timeout")
+            self._notify_complete(tid, False, False, "error_timeout")

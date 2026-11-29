@@ -11,7 +11,9 @@ import json
 import os
 import struct
 import sys
+import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,8 +34,10 @@ from internal.protocol.codec import (
 )
 from internal.security.pairing import PairingManager
 from internal.sync.nearby_chat import (
+    CHAT_MAX_FILE_CHUNKS,
     CHAT_MAX_FILE_SIZE,
     ChatFileTooLargeError,
+    ChatFileTooManyChunksError,
     ChatManager,
 )
 from internal.transport.connection import PeerConnection, TransportManager
@@ -269,6 +273,7 @@ class TestTextMessaging:
         assert sess_b["last_preview"].startswith("hello nearby")
         self.pair.b.mark_session_read(self.sid)
         assert self.pair.b.get_sessions()[0]["unread"] == 0
+
     def test_deleting_a_message_is_local_and_clears_its_unread(self):
         """Deleting a row takes it out of this machine's copy and nothing else.
 
@@ -285,7 +290,9 @@ class TestTextMessaging:
         assert self.pair.b.get_sessions()[0]["unread"] == 1
 
         assert self.pair.b.delete_message(self.sid, entry["entry_id"]) is True
-        assert not any(e["entry_id"] == entry["entry_id"] for e in self.pair.b.get_messages(self.sid))
+        assert not any(
+            e["entry_id"] == entry["entry_id"] for e in self.pair.b.get_messages(self.sid)
+        )
         # The badge follows the row out: a count pointing at a row nobody can
         # see is a count nobody can clear.
         assert self.pair.b.get_sessions()[0]["unread"] == 0
@@ -430,6 +437,47 @@ class TestFileTransfer:
         assert received["saved_path"] != str(self.dir_b / "source.bin")
         assert open(self.dir_b / "source.bin", "rb").read() == b"precious"  # noqa: SIM115
 
+    def test_offer_with_too_many_chunks_is_rejected_before_tracking(self):
+        tid = "e" * 32
+        assert (
+            self.pair.b.handle_message(
+                "chat_file_offer",
+                {
+                    "session_id": self.sid,
+                    "transfer_id": tid,
+                    "file_name": "too-many-chunks.bin",
+                    "file_size": CHAT_MAX_FILE_CHUNKS + 1,
+                    "chunk_size": 1,
+                    "mime": "",
+                },
+                DEV_A,
+                FP_A,
+                self.pair.send_from_b,
+            )
+            is False
+        )
+        assert tid not in self.pair.b._receives
+        assert not any(e["transfer_id"] == tid for e in self.pair.b.get_messages(self.sid))
+        rejects = [
+            getattr(decode_message(frame), "_raw_payload", {}) or {}
+            for frame in self.pair.frames_b_to_a
+        ]
+        assert any(
+            row.get("msg_type") == "chat_file_reject" and row.get("transfer_id") == tid
+            for row in rejects
+        )
+
+    def test_sender_refuses_a_chunk_count_above_the_budget(self):
+        src = self._make_source(CHAT_MAX_FILE_CHUNKS + 1)
+
+        def tiny_chunks(data):
+            return self.pair.send_from_a(data)
+
+        tiny_chunks.chunk_size = 1
+        with pytest.raises(ChatFileTooManyChunksError):
+            self.pair.a.send_file(self.sid, str(src), tiny_chunks)
+        assert not any(e.get("kind") == "file" for e in self.pair.a.get_messages(self.sid))
+
     def test_offer_that_cannot_be_received_rejects_back_to_the_sender(self):
         """The one path that still answers an offer with a refusal.
 
@@ -457,6 +505,295 @@ class TestFileTransfer:
                 == "declined"
             ),
         ), "the sender was never told the offer could not be received"
+
+
+class TestIncomingDiskReservations:
+    def _manager(self, tmp_path):
+        mgr = ChatManager("self", "Self", receive_dir=str(tmp_path))
+        mgr.handle_message(
+            "chat_invite",
+            {"session_id": "f" * 16, "from_name": "Peer", "fingerprint_short": "A1"},
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+        mgr.set_open_to_all(False)
+        return mgr, mgr.get_sessions()[0]["session_id"]
+
+    def _offer(self, mgr, sid, tid, size, chunk_size=64):
+        assert mgr.handle_message(
+            "chat_file_offer",
+            {
+                "session_id": sid,
+                "transfer_id": tid,
+                "file_name": "received.bin",
+                "file_size": size,
+                "chunk_size": chunk_size,
+                "mime": "",
+            },
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+
+    def test_offer_above_the_protocol_limit_is_refused_before_reserving(self, tmp_path):
+        mgr, sid = self._manager(tmp_path)
+        tid = "a" * 32
+        try:
+            assert (
+                mgr.handle_message(
+                    "chat_file_offer",
+                    {
+                        "session_id": sid,
+                        "transfer_id": tid,
+                        "file_name": "too-large.bin",
+                        "file_size": CHAT_MAX_FILE_SIZE + 1,
+                        "chunk_size": ChatManager.CHUNK_SIZE,
+                        "mime": "",
+                    },
+                    "peer-a",
+                    "A1",
+                    lambda data: True,
+                )
+                is False
+            )
+            assert tid not in mgr._receives
+            assert mgr._reserved_incoming_bytes == 0
+            assert not list(tmp_path.glob(".chat*.part"))
+        finally:
+            mgr.shutdown()
+
+    def test_two_gib_offer_is_refused_before_opening_without_free_space(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, sid = self._manager(tmp_path)
+        tid = "a" * 32
+        size = CHAT_MAX_FILE_SIZE
+        self._offer(mgr, sid, tid, size, ChatManager.CHUNK_SIZE)
+        monkeypatch.setattr(
+            "internal.sync.file_transfer.shutil.disk_usage",
+            lambda path: SimpleNamespace(free=size + size // 10 - 1),
+        )
+        try:
+            assert mgr.accept_file(sid, tid, lambda data: True) is False
+            assert tid not in mgr._receives
+            assert not list(tmp_path.glob(".chat*.part"))
+            assert mgr._reserved_incoming_bytes == 0
+        finally:
+            mgr.shutdown()
+
+    def test_reservation_is_aggregate_and_cancel_returns_it(self, tmp_path, monkeypatch):
+        mgr, sid = self._manager(tmp_path)
+        monkeypatch.setattr(
+            "internal.sync.file_transfer.shutil.disk_usage",
+            lambda path: SimpleNamespace(free=1000),
+        )
+        try:
+            for tid in ("a" * 32, "b" * 32):
+                self._offer(mgr, sid, tid, 600)
+            assert mgr.accept_file(sid, "a" * 32, lambda data: True) is True
+            assert mgr._reserved_incoming_bytes == 600
+            assert mgr.accept_file(sid, "b" * 32, lambda data: True) is False
+            assert "b" * 32 not in mgr._receives
+            assert mgr._reserved_incoming_bytes == 600
+            assert mgr.cancel_file(sid, "a" * 32) is True
+            assert mgr._reserved_incoming_bytes == 0
+            self._offer(mgr, sid, "b" * 32, 600)
+            assert mgr.accept_file(sid, "b" * 32, lambda data: True) is True
+            assert mgr._reserved_incoming_bytes == 600
+            assert mgr.cancel_file(sid, "b" * 32) is True
+            assert mgr._reserved_incoming_bytes == 0
+        finally:
+            mgr.shutdown()
+
+    @pytest.mark.parametrize("failure", ["open", "accept_send"])
+    def test_accept_failure_returns_the_reservation(self, tmp_path, monkeypatch, failure):
+        mgr, sid = self._manager(tmp_path)
+        tid = "a" * 32
+        self._offer(mgr, sid, tid, 600)
+        monkeypatch.setattr(
+            "internal.sync.file_transfer.shutil.disk_usage",
+            lambda path: SimpleNamespace(free=1000),
+        )
+        if failure == "open":
+            real_open = open
+
+            def refuse_partial(path, *args, **kwargs):
+                if Path(path).name == f".chat{tid}.part":
+                    raise OSError("disk refused the partial")
+                return real_open(path, *args, **kwargs)
+
+            monkeypatch.setattr("builtins.open", refuse_partial)
+            send_fn = lambda data: True  # noqa: E731
+        else:
+            send_fn = lambda data: False  # noqa: E731
+        try:
+            assert mgr.accept_file(sid, tid, send_fn) is False
+            assert tid not in mgr._receives
+            assert mgr._reserved_incoming_bytes == 0
+            assert not list(tmp_path.glob(".chat*.part"))
+        finally:
+            mgr.shutdown()
+
+    def test_retransmit_does_not_double_count_and_success_releases_reservation(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, sid = self._manager(tmp_path)
+        tid = "a" * 32
+        self._offer(mgr, sid, tid, 8, chunk_size=4)
+        monkeypatch.setattr(
+            "internal.sync.file_transfer.shutil.disk_usage",
+            lambda path: SimpleNamespace(free=100),
+        )
+        try:
+            assert mgr.accept_file(sid, tid, lambda data: True) is True
+            assert mgr._reserved_incoming_bytes == 8
+            chunk = {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": 2,
+                "_raw_data": b"data",
+            }
+            assert mgr.handle_binary_chunk(chunk, "peer-a", lambda data: True) is True
+            assert mgr.handle_binary_chunk(chunk, "peer-a", lambda data: True) is True
+            state = mgr._receives[tid]
+            assert state["received_bytes"] == 4
+            assert mgr._reserved_incoming_bytes == 8
+            assert (
+                mgr.handle_binary_chunk(
+                    dict(chunk, chunk_index=1, _raw_data=b"more"),
+                    "peer-a",
+                    lambda data: True,
+                )
+                is True
+            )
+            assert tid not in mgr._receives
+            assert mgr._reserved_incoming_bytes == 0
+            assert (tmp_path / "received.bin").read_bytes() == b"datamore"
+        finally:
+            mgr.shutdown()
+
+    def test_full_chat_size_limit_remains_supported(self, tmp_path, monkeypatch):
+        mgr, sid = self._manager(tmp_path)
+        tid = "a" * 32
+        size = CHAT_MAX_FILE_SIZE
+        self._offer(mgr, sid, tid, size, ChatManager.CHUNK_SIZE)
+        monkeypatch.setattr(
+            "internal.sync.file_transfer.shutil.disk_usage",
+            lambda path: SimpleNamespace(free=size + size // 10),
+        )
+        try:
+            assert mgr.accept_file(sid, tid, lambda data: True) is True
+            assert mgr._reserved_incoming_bytes == size
+            assert mgr._receives[tid]["temp_path"].stat().st_size == 0
+            assert mgr.cancel_file(sid, tid) is True
+            assert mgr._reserved_incoming_bytes == 0
+        finally:
+            mgr.shutdown()
+
+
+class TestIncomingChunkValidation:
+    def _receiver(self, tmp_path):
+        mgr = ChatManager("self", "Self", receive_dir=str(tmp_path))
+        mgr.handle_message(
+            "chat_invite",
+            {"session_id": "f" * 16, "from_name": "Peer", "fingerprint_short": "A1"},
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+        sid = mgr.get_sessions()[0]["session_id"]
+        mgr.set_open_to_all(False)
+        tid = "a" * 32
+        assert mgr.handle_message(
+            "chat_file_offer",
+            {
+                "session_id": sid,
+                "transfer_id": tid,
+                "file_name": "received.bin",
+                "file_size": 8,
+                "chunk_size": 4,
+                "mime": "",
+            },
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+        assert mgr.accept_file(sid, tid, lambda data: True) is True
+        return mgr, sid, tid
+
+    @pytest.mark.parametrize(
+        ("total", "data"),
+        [(2, b"12345"), (2, b"123"), (3, b"1234")],
+        ids=["oversized", "short", "wrong-total"],
+    )
+    def test_bad_chunk_is_not_written_or_removed_from_missing(self, tmp_path, total, data):
+        mgr, _sid, tid = self._receiver(tmp_path)
+        try:
+            assert (
+                mgr.handle_binary_chunk(
+                    {
+                        "transfer_id": tid,
+                        "chunk_index": 0,
+                        "total_chunks": total,
+                        "_raw_data": data,
+                    },
+                    "peer-a",
+                    lambda data: True,
+                )
+                is True
+            )
+            state = mgr._receives[tid]
+            state["fh"].flush()
+            assert state["temp_path"].stat().st_size == 0
+            assert state["received_bytes"] == 0
+            assert state["chunks_remaining"] == {0, 1}
+            assert mgr._reserved_incoming_bytes == 8
+            for index, payload in enumerate((b"data", b"more")):
+                assert (
+                    mgr.handle_binary_chunk(
+                        {
+                            "transfer_id": tid,
+                            "chunk_index": index,
+                            "total_chunks": 2,
+                            "_raw_data": payload,
+                        },
+                        "peer-a",
+                        lambda data: True,
+                    )
+                    is True
+                )
+            assert (tmp_path / "received.bin").read_bytes() == b"datamore"
+            assert mgr._reserved_incoming_bytes == 0
+        finally:
+            mgr.shutdown()
+
+    def test_duplicate_chunk_cannot_rewrite_received_bytes(self, tmp_path):
+        mgr, _sid, tid = self._receiver(tmp_path)
+        try:
+            chunk = {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": 2,
+                "_raw_data": b"data",
+            }
+            assert mgr.handle_binary_chunk(chunk, "peer-a", lambda data: True) is True
+            assert (
+                mgr.handle_binary_chunk(dict(chunk, _raw_data=b"EVIL"), "peer-a", lambda data: True)
+                is True
+            )
+            assert (
+                mgr.handle_binary_chunk(
+                    dict(chunk, chunk_index=1, _raw_data=b"more"),
+                    "peer-a",
+                    lambda data: True,
+                )
+                is True
+            )
+            assert (tmp_path / "received.bin").read_bytes() == b"datamore"
+            assert mgr._reserved_incoming_bytes == 0
+        finally:
+            mgr.shutdown()
 
 
 class TestInternetRelayFileTransfers:
@@ -701,6 +1038,9 @@ class TestInternetRelayFileTransfers:
         tid = self.pair.a.send_file(self.sid, str(src), self.pair.send_from_a)
         assert tid
         assert self._offer_chunk_size() == ChatManager.CHUNK_SIZE
+        assert _wait_until(lambda: (self._a_entry(tid) or {}).get("status") == "done"), (
+            "the sender never finished and released the source file"
+        )
 
     def test_bogus_chunk_size_in_offer_falls_back_to_default(self):
         # A corrupted/attacker-advertised chunk_size must not be trusted for
@@ -735,6 +1075,8 @@ class TestInternetRelayFileTransfers:
         assert recv is not None
         assert recv["chunk_size"] == ChatManager.CHUNK_SIZE
         assert recv["total_chunks"] == math.ceil(1024 / ChatManager.CHUNK_SIZE)
+        assert self.pair.b.cancel_file(self.sid, "f" * 32) is True
+        assert self.pair.b._reserved_incoming_bytes == 0
         # Zero / negative / oversized values are treated the same way.  Each
         # iteration needs a FRESH transfer_id: a second offer for an id already
         # in _receives is rejected as a duplicate, which would make this loop
@@ -750,13 +1092,12 @@ class TestInternetRelayFileTransfers:
                 )
                 is True
             )
-            recv2 = self.pair.b._receives.pop(tid, None)
+            recv2 = self.pair.b._receives.get(tid)
             assert recv2 is not None and recv2["chunk_size"] == ChatManager.CHUNK_SIZE
-            # The offer was auto-accepted, so the receive holds an open temp
-            # handle; close it rather than dropping the state on the floor (on
-            # Windows the directory cleanup would fail with it still open).
-            if recv2.get("fh") is not None:
-                recv2["fh"].close()
+            # Cancel through the terminal owner so its handle, partial and disk
+            # reservation are all released.
+            assert self.pair.b.cancel_file(self.sid, tid) is True
+            assert self.pair.b._reserved_incoming_bytes == 0
 
 
 class TestDisconnectAndSnapshots:
@@ -792,6 +1133,7 @@ class TestDisconnectAndSnapshots:
         be in the order the page draws it, or the reader would open somewhere
         in the middle of it.
         """
+
         def texts(limit=0):
             return [e.get("text") for e in self.pair.b.get_messages(self.sid, limit=limit)]
 
@@ -1044,6 +1386,211 @@ class TestStalledTransferSweep:
         finally:
             mgr.shutdown()
             tmp.cleanup()
+
+
+class TestTransferTerminalOwnership:
+    def _manager(self, tmp_path):
+        mgr = ChatManager("self", "Self", receive_dir=str(tmp_path))
+        mgr.handle_message(
+            "chat_invite",
+            {"session_id": "f" * 16, "from_name": "Peer", "fingerprint_short": "A1"},
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+        mgr.set_open_to_all(False)
+        return mgr, mgr.get_sessions()[0]["session_id"]
+
+    def _offer(self, mgr, sid, tid="a" * 32, size=100):
+        assert mgr.handle_message(
+            "chat_file_offer",
+            {
+                "session_id": sid,
+                "transfer_id": tid,
+                "file_name": "received.bin",
+                "file_size": size,
+                "chunk_size": 64,
+                "mime": "",
+            },
+            "peer-a",
+            "A1",
+            lambda data: True,
+        )
+
+    def test_late_read_error_cannot_overwrite_user_cancel(self, tmp_path, monkeypatch):
+        mgr, sid = self._manager(tmp_path)
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"payload")
+        done = []
+        worker_done = threading.Event()
+        open_entered = threading.Event()
+        release_open = threading.Event()
+        real_open = open
+        real_sender = mgr._file_sender
+
+        def tracked_sender(transfer_id):
+            try:
+                real_sender(transfer_id)
+            finally:
+                worker_done.set()
+
+        def blocked_source_open(path, *args, **kwargs):
+            if Path(path) == source:
+                open_entered.set()
+                assert release_open.wait(5), "test did not release the source read"
+                raise OSError("source disappeared after cancellation")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", blocked_source_open)
+        mgr._file_sender = tracked_sender
+        mgr.set_on_file_done(lambda *args: done.append(args))
+        try:
+            tid = mgr.send_file(sid, str(source), lambda data: True)
+            assert tid
+            assert mgr.handle_message(
+                "chat_file_accept",
+                {"session_id": sid, "transfer_id": tid},
+                "peer-a",
+                "A1",
+                lambda data: True,
+            )
+            assert open_entered.wait(5), "the sender never reached the source read"
+            assert mgr.cancel_file(sid, tid) is True
+            release_open.set()
+            assert worker_done.wait(5), "the late worker never finished"
+            assert [(args[1], args[4]) for args in done] == [(tid, "cancelled")]
+            entry = next(e for e in mgr.get_messages(sid) if e["transfer_id"] == tid)
+            assert entry["status"] == "cancelled"
+            assert tid not in mgr._sends
+        finally:
+            release_open.set()
+            mgr.shutdown()
+
+    def test_finalize_claim_suppresses_a_concurrent_cancel(self, tmp_path, monkeypatch):
+        mgr, sid = self._manager(tmp_path)
+        tid = "b" * 32
+        self._offer(mgr, sid, tid, size=4)
+        assert mgr.accept_file(sid, tid, lambda data: True) is True
+        done = []
+        mgr.set_on_file_done(lambda *args: done.append(args))
+        replace_entered = threading.Event()
+        release_replace = threading.Event()
+        cancel_started = threading.Event()
+        cancel_results = []
+        real_replace = Path.replace
+        temp_path = mgr._receives[tid]["temp_path"]
+        errors = []
+
+        def blocked_replace(path, target):
+            if path == temp_path:
+                replace_entered.set()
+                assert release_replace.wait(5), "test did not release finalization"
+            return real_replace(path, target)
+
+        def receive():
+            try:
+                mgr.handle_binary_chunk(
+                    {
+                        "transfer_id": tid,
+                        "chunk_index": 0,
+                        "total_chunks": 1,
+                        "_raw_data": b"data",
+                    },
+                    "peer-a",
+                    lambda data: True,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        monkeypatch.setattr(Path, "replace", blocked_replace)
+        thread = threading.Thread(target=receive)
+        thread.start()
+        cancel_thread = None
+        try:
+            assert replace_entered.wait(5), "finalization never reached the rename"
+
+            def cancel():
+                cancel_started.set()
+                cancel_results.append(mgr.cancel_file(sid, tid))
+
+            cancel_thread = threading.Thread(target=cancel)
+            cancel_thread.start()
+            assert cancel_started.wait(5), "cancel never started"
+        finally:
+            release_replace.set()
+            thread.join(5)
+            if cancel_thread is not None:
+                cancel_thread.join(5)
+            mgr.shutdown()
+        assert not thread.is_alive() and not errors
+        assert not cancel_thread.is_alive()
+        assert cancel_results == [False]
+        assert [(args[1], args[2], args[4]) for args in done] == [(tid, True, "success")]
+        assert (tmp_path / "received.bin").read_bytes() == b"data"
+        assert not temp_path.exists()
+
+    @pytest.mark.parametrize("ending", ["cancel", "stale", "shutdown"])
+    def test_receive_endings_remove_only_owned_partials(self, tmp_path, ending):
+        mgr, sid = self._manager(tmp_path)
+        tid = "c" * 32
+        self._offer(mgr, sid, tid)
+        assert mgr.accept_file(sid, tid, lambda data: True) is True
+        assert mgr._reserved_incoming_bytes == 100
+        assert mgr.handle_binary_chunk(
+            {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": 2,
+                "_raw_data": b"x",
+            },
+            "peer-a",
+            lambda data: True,
+        )
+        temp_path = mgr._receives[tid]["temp_path"]
+        canary = tmp_path / ".chatunrelated.part"
+        canary.write_bytes(b"not ours")
+        done = []
+        mgr.set_on_file_done(lambda *args: done.append(args))
+        try:
+            if ending == "cancel":
+                assert mgr.cancel_file(sid, tid) is True
+            elif ending == "stale":
+                mgr._receives[tid]["last_progress_mono"] = time.monotonic() - (
+                    ChatManager.TRANSFER_STALL_TIMEOUT + 10
+                )
+                with mgr._lock:
+                    expired = mgr._expire_stale_transfers([])
+                assert expired == [(sid, tid, "error_timeout")]
+            else:
+                mgr.shutdown()
+            assert tid not in mgr._receives
+            assert not temp_path.exists()
+            assert mgr._reserved_incoming_bytes == 0
+            assert canary.read_bytes() == b"not ours"
+            # Late wire traffic and worker failures have no terminal owner.
+            mgr.handle_binary_chunk(
+                {
+                    "transfer_id": tid,
+                    "chunk_index": 1,
+                    "total_chunks": 2,
+                    "_raw_data": b"y",
+                },
+                "peer-a",
+                lambda data: True,
+            )
+            mgr.handle_message(
+                "chat_file_complete",
+                {"session_id": sid, "transfer_id": tid, "status": "sent"},
+                "peer-a",
+                "A1",
+                lambda data: True,
+            )
+            if ending == "cancel":
+                assert [(args[1], args[4]) for args in done] == [(tid, "cancelled")]
+            else:
+                assert done == []
+        finally:
+            mgr.shutdown()
 
 
 class TestTextRateBudget:
@@ -1390,21 +1937,21 @@ class TestNearbyChatE2E:
         a, b = rig.a, rig.b
         for round_number in range(12):
             a.transport.disconnect_peer(DEV_B)
-            assert _deadline(
-                lambda: DEV_B not in a.transport.get_connected_peers(), timeout=5
-            ), f"A never let go of B on round {round_number}"
+            assert _deadline(lambda: DEV_B not in a.transport.get_connected_peers(), timeout=5), (
+                f"A never let go of B on round {round_number}"
+            )
             # B is the side that has to accept the next handshake, so B is the
             # side whose view of the old connection has to be gone first.
-            assert _deadline(
-                lambda: DEV_A not in b.transport.get_connected_peers(), timeout=5
-            ), f"B never let go of A on round {round_number}"
+            assert _deadline(lambda: DEV_A not in b.transport.get_connected_peers(), timeout=5), (
+                f"B never let go of A on round {round_number}"
+            )
             a.transport.connect_to_peer(DEV_B, NAME_B, "127.0.0.1", b.port)
-            assert _deadline(
-                lambda: DEV_B in a.transport.get_connected_peers(), timeout=10
-            ), f"A never reconnected on round {round_number}"
-            assert _deadline(
-                lambda: DEV_A in b.transport.get_connected_peers(), timeout=10
-            ), f"B never saw A again on round {round_number}"
+            assert _deadline(lambda: DEV_B in a.transport.get_connected_peers(), timeout=10), (
+                f"A never reconnected on round {round_number}"
+            )
+            assert _deadline(lambda: DEV_A in b.transport.get_connected_peers(), timeout=10), (
+                f"B never saw A again on round {round_number}"
+            )
 
     def test_chat_invite_text_file_roundtrip_over_tls(self, rig):
         a, b = rig.a, rig.b

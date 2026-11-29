@@ -132,6 +132,94 @@ test("the narrow window stacks instead of scrolling sideways", async ({ page }) 
   expect(failures).toEqual([]);
 });
 
+test("the quick-paste panel loads older history in pages", async ({ page }) => {
+  const failures: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && !message.location().url.includes("favicon.ico")) {
+      failures.push(message.text());
+    }
+  });
+  page.on("pageerror", (error) => failures.push(error.message));
+  await page.addInitScript(installPreviewHost, { ...fixtures, preview_history_count: 120 });
+  await page.setViewportSize({ width: 760, height: 520 });
+  await page.goto("/quick-paste.html");
+  await expect(page.locator(".quick-paste-row")).toHaveCount(50);
+  await expect(page.locator(".quick-paste-row--selected .quick-paste-row__action")).toBeVisible();
+  const more = page.getByRole("button", { name: T("加载更多历史记录", "Load more history"), exact: true });
+  await expect(more).toBeVisible();
+  await more.click();
+  await expect(page.locator(".quick-paste-row")).toHaveCount(100);
+  await page.locator(".quick-paste-list").evaluate((list) => { list.scrollTop = list.scrollHeight; });
+  await expect(page.locator(".quick-paste-row")).toHaveCount(120);
+  await expect(more).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0);
+  expect(failures).toEqual([]);
+});
+
+test("the quick-paste panel hides only adjacent duplicate content", async ({ page }) => {
+  await page.addInitScript(installPreviewHost, {
+    ...fixtures, preview_history_count: 4, preview_repeat_adjacent: true,
+  });
+  await page.goto("/quick-paste.html");
+  await expect(page.locator(".quick-paste-row")).toHaveCount(3);
+  await expect(page.locator(".quick-paste-text").nth(0)).toHaveText(
+    "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC",
+  );
+  await expect(page.locator(".quick-paste-text").nth(2)).toHaveText(
+    "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC",
+  );
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => {
+    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { entryId?: string } }> }).__PREVIEW_CALLS__;
+    return calls.find((call) => call.cmd === "quick_paste_choose")?.args.entryId;
+  })).toBe("h-1");
+});
+
+test("the main history hides only adjacent duplicate content", async ({ page }) => {
+  await page.addInitScript(installPreviewHost, {
+    ...fixtures, preview_history_count: 4, preview_repeat_adjacent: true,
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
+  await expect(page.locator(".history-row")).toHaveCount(3);
+  const repeated = "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC";
+  await expect(page.locator(".history-content p").nth(0)).toHaveText(repeated);
+  await expect(page.locator(".history-content p").nth(2)).toHaveText(repeated);
+  await expect(page.locator(".pagination")).toContainText("1–4 / 4");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => {
+    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { entryId?: string } }> }).__PREVIEW_CALLS__;
+    return calls.find((call) => call.cmd === "copy_history")?.args.entryId;
+  })).toBe("h-1");
+});
+
+test("the quick-paste panel stays readable in a narrow window and explains an empty search", async ({ page }) => {
+  const failures: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && !message.location().url.includes("favicon.ico")) {
+      failures.push(message.text());
+    }
+  });
+  page.on("pageerror", (error) => failures.push(error.message));
+  await page.addInitScript(installPreviewHost, { ...fixtures, preview_history_count: 12 });
+  await page.setViewportSize({ width: 480, height: 520 });
+  await page.goto("/quick-paste.html");
+  await expect(page.locator(".quick-paste-row")).toHaveCount(12);
+  await expect(page.locator(".quick-paste-footer")).toBeVisible();
+  await expect(page.locator(".quick-paste-filters")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0);
+  const footer = await page.locator(".quick-paste-footer").boundingBox();
+  expect(footer).not.toBeNull();
+  expect(footer!.y + footer!.height).toBeLessThanOrEqual(520);
+
+  await page.getByRole("searchbox").fill("a query that matches nothing");
+  await expect(page.locator(".quick-paste-row")).toHaveCount(0);
+  await expect(page.locator(".quick-paste-empty-icon")).toBeVisible();
+  await expect(page.locator(".quick-paste-empty-title")).toContainText("a query that matches nothing");
+  expect(failures).toEqual([]);
+});
+
 /** A conversation with a backlog, which is the only state the chat pane's own
  *  height is exercised in.
  *
@@ -149,7 +237,7 @@ test("the narrow window stacks instead of scrolling sideways", async ({ page }) 
  */
 test("a conversation with a backlog keeps its composer in the window", async ({ page }) => {
   const failures = await open(page, 1280);
-  await page.getByRole("button", { name: "附近聊天", exact: true }).click();
+  await page.getByRole("button", { name: T("附近聊天", "Nearby Chat"), exact: true }).click();
   await expect(page.locator(".chat-composer")).toBeVisible();
   const desk = await page.evaluate(() => {
     const list = document.querySelector(".chat-messages") as HTMLElement;
@@ -199,15 +287,17 @@ test("a conversation with a backlog keeps its composer in the window", async ({ 
  */
 test("an invitation shows its band above an empty conversation", async ({ page }) => {
   const failures = await open(page, 1280);
-  await page.getByRole("button", { name: "附近聊天", exact: true }).click();
-  await page.locator(".chat-session", { hasText: "办公室的那台旧笔记本" }).click();
+  await page.getByRole("button", { name: T("附近聊天", "Nearby Chat"), exact: true }).click();
+  await page.locator(".chat-session", {
+    hasText: T("办公室的那台旧笔记本", "The old office laptop (bought mid-2019)"),
+  }).click();
   const band = page.locator(".chat-invite");
   await expect(band).toBeVisible();
-  await expect(band).toContainText("邀请你聊天");
-  await expect(band.getByRole("button", { name: "接受" })).toBeVisible();
-  await expect(band.getByRole("button", { name: "拒绝" })).toBeVisible();
+  await expect(band).toContainText(T("邀请你聊天", "invites you to chat"));
+  await expect(band.getByRole("button", { name: T("接受", "Accept") })).toBeVisible();
+  await expect(band.getByRole("button", { name: T("拒绝", "Decline") })).toBeVisible();
   await expect(page.locator(".chat-composer")).toHaveCount(0);
-  await expect(page.locator(".chat-messages")).toContainText("还没有消息");
+  await expect(page.locator(".chat-messages")).toContainText(T("还没有消息", "No messages yet"));
   const where = await page.evaluate(() => {
     const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
     const head = box(".chat-conversation > .chat-heading");
@@ -258,7 +348,7 @@ test("an invitation shows its band above an empty conversation", async ({ page }
 test("a device being retried says how far along it is", async ({ page }) => {
   const failures = await open(page, 1280);
   await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
-  const retrying = page.locator(".device-row", { hasText: "家里的台式机" }).first();
+  const retrying = page.locator(".device-row", { hasText: T("家里的台式机", "Home desktop") }).first();
   const chip = retrying.locator(".channel").first();
   await expect(chip).toHaveAttribute("title", T("重连中 3/10", "Reconnecting 3/10"));
   await expect(chip).toHaveText(T("连接中", "Connecting"));
@@ -317,36 +407,32 @@ test("the transfers page grades its speed and counts its history", async ({ page
   await page.screenshot({ path: "test-results/page-transfers-summary.png" });
 });
 
-/** The age on an activity row, which has to read across rather than down.
+/** Every history timestamp reads across rather than down.
  *
- * A feed row's last two cells are its mark and its age, and the mark is only on
- * the rows that have one — a tick for the clip last copied, a pin for a pinned
- * one.  A `v-if` with no `v-else` leaves no box behind, so on every row with
- * neither, the age was the next child in line and the grid handed it the mark's
- * 14px column: one character wide, standing on end.  Nothing about that is
- * visible to a unit test — the row's markup is correct, the stylesheet is
- * correct, and it is the grid's auto-placement that puts them together wrong —
- * so it is measured here, on every row, rather than trusted to stay put.
+ * The overview no longer carries a second copy of the clipboard feed; timestamps
+ * belong to the history rows now.  They sit in their own grid track beside clips
+ * of different heights, so a missing or misplaced track can still squeeze one
+ * into a character-wide column.  Measure every rendered row rather than trusting
+ * the markup and stylesheet to agree on that placement.
  */
-test("every activity row's age reads across, not down", async ({ page }) => {
+test("every history timestamp reads across, not down", async ({ page }) => {
   const failures = await open(page, 1280);
-  const ages = await page.evaluate(() =>
-    [...document.querySelectorAll(".overview-feed-age")].map((age) => {
-      const box = age.getBoundingClientRect();
+  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
+  await expect(page.locator(".history-row").first()).toBeVisible();
+  const times = await page.evaluate(() =>
+    [...document.querySelectorAll(".history-row time")].map((time) => {
+      const box = time.getBoundingClientRect();
       return {
-        text: (age.textContent || "").trim(),
+        text: (time.textContent || "").trim(),
         width: Math.round(box.width),
         height: Math.round(box.height),
       };
     }),
   );
-  // The fixture's feed holds six rows, and they do not all carry a mark.
-  expect(ages.length).toBeGreaterThan(1);
-  for (const age of ages) {
-    // One line. A stacked age — the failure — is two, and a 13px line is ~20.
-    expect(age.height, age.text).toBeLessThan(30);
-    // The width of the whole age, not of one character of it.
-    expect(age.width, age.text).toBeGreaterThan(20);
+  expect(times.length).toBeGreaterThan(1);
+  for (const time of times) {
+    expect(time.height, time.text).toBeLessThan(30);
+    expect(time.width, time.text).toBeGreaterThan(20);
   }
   expect(failures).toEqual([]);
 });
@@ -398,6 +484,46 @@ test("the removed-device row fits a narrow window and keeps its own hairline", a
  * column measurement because the column is deliberately uncapped; a test asserting the reverted
  * rule back into existence would be arguing with a decision the user asked for.
  */
+
+
+test("the clipboard sync limit loads, saves decimals and clamps its lower bound", async ({ page }) => {
+  const failures = await open(page, 1280, 900);
+  await page.getByRole("button", { name: T("设置", "Settings"), exact: true }).click();
+  await page.getByRole("button", { name: T("同步", "Sync"), exact: true }).click();
+  const input = page.getByRole("spinbutton", {
+    name: T("剪贴板同步大小上限", "Clipboard sync size limit"),
+    exact: true,
+  });
+  await expect(input).toHaveValue("10");
+  await expect(input).toHaveAttribute("min", "1");
+  await expect(input).toHaveAttribute("max", "64");
+  const savedLimit = () => page.evaluate(() => {
+    const calls = (window as unknown as {
+      __PREVIEW_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }>;
+    }).__PREVIEW_CALLS__;
+    const values = calls.filter((call) => call.cmd === "update_settings").at(-1)?.args.values as
+      | Record<string, unknown>
+      | undefined;
+    return values?.max_clipboard_sync_mb;
+  });
+
+  const save = page.locator(".settings-save button[type='submit']");
+  await input.fill("24.5");
+  await save.click();
+  await expect(input).toHaveValue("24.5");
+  await expect.poll(savedLimit).toBe(24.5);
+
+  await input.fill("0");
+  await save.click();
+  await expect(input).toHaveValue("1");
+  await expect.poll(savedLimit).toBe(1);
+
+  await page.getByRole("button", { name: T("常规", "General"), exact: true }).click();
+  await page.getByRole("textbox", { name: T("设备名称", "Device name"), exact: true }).fill("");
+  await expect(save).toBeDisabled();
+  await expect(page.getByRole("alert").filter({ hasText: T("设备名称不能留空。", "The device name cannot be empty.") })).toBeVisible();
+  expect(failures).toEqual([]);
+});
 
 
 /** The settings card is the size of the form in it, not the size of the window.
@@ -500,81 +626,79 @@ test("the device sync switch sits with the state it belongs to", async ({ page }
       return n ? n.getBoundingClientRect() : null;
     };
     const chips = box(".device-channels");
-    const sync = box(".device-sync");
+    const sync = box(".device-sync-group");
     const actions = box(".row-actions");
-    const note = box(".device-note");
+    const note = box(".device-identity .note");
     if (!chips || !sync) return null;
     return {
       sameLine: Math.abs(sync.top - chips.top) < 30,
-      // The switch's right edge against the buttons', which is the row's own right edge.
+      // Both direction switches form one group against the row's right edge.
       rightAligned: actions ? Math.abs(sync.right - actions.right) < 20 : true,
-      // And it is no longer below the note field.
-      aboveNote: note ? sync.bottom <= note.top + 2 : true,
+      belowIdentity: note ? sync.top >= note.bottom - 2 : true,
     };
   });
   expect(where).not.toBeNull();
-  expect(where!.sameLine, "the switch is not on the chip's line").toBe(true);
-  expect(where!.rightAligned, "the switch is not against the row's right edge").toBe(true);
-  expect(where!.aboveNote, "the switch is still below the note field").toBe(true);
+  expect(where!.sameLine, "the switches are not on the chip's line").toBe(true);
+  expect(where!.rightAligned, "the switches are not against the row's right edge").toBe(true);
+  expect(where!.belowIdentity, "the switches are not below the device identity").toBe(true);
   expect(failures).toEqual([]);
 });
 
 
-/** A device row's "test connection" report costs one short line, and collides with nothing.
+/** A device row's "test connection" report is one bounded chip on its status line.
  *
- * Measured before: **50px** added to a 153px row for 18px of text -- the grid's 14px row
- * gap, the row's 16px padding above and below, and the line.  The report keeps its row (the
- * alternative rendered through the sync switch) and the padding that made it expensive is
- * trimmed, which brings it to 43px.
- *
- * The collision check is the part worth keeping.  It compares the report's band against the
- * chips, the switch and the note field -- the things that share its columns -- rather than
- * against one neighbour, because the earlier version of this measurement passed a layout
- * whose text ran through the switch.
+ * The action moved into 更多操作, and its answer moved from a full-width band into
+ * the channel list.  The chip must stay on one line, remain inside that list, and
+ * collide with neither the direction switches nor the row's note and actions.
  */
-test("the connection-test report is one bounded line that collides with nothing", async ({ page }) => {
+test("the connection-test report is one bounded chip that collides with nothing", async ({ page }) => {
   const problems: string[] = [];
   for (const [w, h] of [[1707, 960], [1280, 900]] as [number, number][]) {
     const failures = await open(page, w, h);
     await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
-    await page.waitForTimeout(150);
-    const before = await page.evaluate(
-      () => Math.round((document.querySelector(".device-row") as HTMLElement).getBoundingClientRect().height),
-    );
-    await page.locator(`[aria-label="${T("测试连接", "Test connection")}"]`).first().click();
-    await page.waitForTimeout(250);
+    const row = page.locator(".device-row").first();
+    await expect(row).toBeVisible();
+    const before = await row.evaluate((element) => Math.round(element.getBoundingClientRect().height));
+    await row.getByRole("button", { name: T("更多操作", "More actions"), exact: true }).click();
+    await page.getByRole("menuitem", { name: T("测试连接", "Test connection"), exact: true }).click();
+    await expect(row.locator(".channel--probe")).toBeVisible();
 
-    const seen = await page.evaluate(() => {
-      const row = document.querySelector(".device-row") as HTMLElement;
+    const seen = await row.evaluate((element) => {
       const band = (sel: string) => {
-        const n = row.querySelector(sel) as HTMLElement | null;
+        const n = element.querySelector(sel) as HTMLElement | null;
         if (!n) return null;
         const r = n.getBoundingClientRect();
-        return { t: r.top, b: r.bottom, h: r.height };
+        return { l: r.left, r: r.right, t: r.top, b: r.bottom, h: r.height };
       };
-      const probe = band(".device-probe");
+      const probe = band(".channel--probe");
+      const channels = band(".device-channels");
       const collisions: string[] = [];
       if (probe) {
         for (const [name, sel] of [
-          ["chips", ".device-channels"],
-          ["switch", ".device-sync"],
-          ["note field", ".device-note"],
+          ["switches", ".device-sync-group"],
+          ["note field", ".device-identity .note"],
+          ["actions", ".row-actions"],
         ] as [string, string][]) {
           const other = band(sel);
-          // They share the row's width, so overlapping bands is the collision.
-          if (other && probe.t < other.b && other.t < probe.b) collisions.push(name);
+          if (other && probe.l < other.r && other.l < probe.r && probe.t < other.b && other.t < probe.b) {
+            collisions.push(name);
+          }
         }
       }
       return {
-        height: Math.round(row.getBoundingClientRect().height),
+        height: Math.round(element.getBoundingClientRect().height),
         probeHeight: probe ? Math.round(probe.h) : 0,
-        text: (row.querySelector(".device-probe")?.textContent || "").trim(),
+        insideChannels: !!probe && !!channels && probe.l >= channels.l && probe.r <= channels.r + 1,
+        whiteSpace: getComputedStyle(element.querySelector(".channel--probe")!).whiteSpace,
+        text: (element.querySelector(".channel--probe")?.textContent || "").trim(),
         collisions,
       };
     });
 
     expect(seen.text, `${w}px: the report is not shown`).not.toBe("");
-    expect(seen.probeHeight, `${w}px: the report is not laid out`).toBeGreaterThan(8);
+    expect(seen.probeHeight, `${w}px: the report is not one line`).toBeLessThan(30);
+    expect(seen.insideChannels, `${w}px: the report leaves its status line`).toBe(true);
+    expect(seen.whiteSpace).toBe("nowrap");
     if (seen.collisions.length) problems.push(`${w}px: overlaps ${seen.collisions.join(", ")}`);
     const delta = seen.height - before;
     if (delta > 46) problems.push(`${w}px: the row grew ${delta}px for a one-line report`);
@@ -695,10 +819,9 @@ test("the favourites card fills its window and its sidebar does not", async ({ p
  * "my files are encrypted".  Both states are asserted: a note that appears in only one of them is
  * a note about the other.
  *
- * Three things had to be right before anything rendered, and each was wrong first: `password_set`
- * lives inside `get_settings.settings` rather than on the envelope; the section is behind the
- * **安全** card, which is itself under the **数据** group, and only the open group is rendered;
- * and the group and the card share a label, so `exact` is what keeps them apart.
+ * `password_set` lives inside `get_settings.settings` rather than on the envelope.
+ * The rail now exposes every card in one click: 数据 is only the label over its
+ * group, while 安全 is the button that opens the card.
  */
 test("the security card says what is and is not encrypted", async ({ page }) => {
   const settingsWith = (passwordSet: boolean) => {
@@ -711,11 +834,7 @@ test("the security card says what is and is not encrypted", async ({ page }) => 
   const openSecurity = async (passwordSet: boolean) => {
     await open(page, 1280, 900, settingsWith(passwordSet));
     await page.getByRole("button", { name: T("设置", "Settings"), exact: true }).click();
-    await page.waitForTimeout(250);
-    await page.getByRole("button", { name: T("数据", "Data"), exact: true }).click();
-    await page.waitForTimeout(150);
     await page.getByRole("button", { name: T("安全", "Security"), exact: true }).click();
-    await page.waitForTimeout(200);
     return page.locator("#settings-security");
   };
 
@@ -723,17 +842,23 @@ test("the security card says what is and is not encrypted", async ({ page }) => 
     "本机文件已加密：剪贴板历史与设备私钥用该密码存放。",
     "The files on this machine are encrypted",
   );
-  const warningNote = T("注意：未设置密码时", "Note: with no password set");
+  const warningTitle = T("本机文件未加密", "Files on this machine are not encrypted");
+  const warningDetail = T(
+    "没有设置加密密码时，密钥由公开的设备指纹派生",
+    "Without a password the key is derived from the device fingerprint",
+  );
 
-  // No password: the warning, and not the reassurance.
+  // No password: the warning and its reason, and not the reassurance.
   let card = await openSecurity(false);
-  await expect(card.getByText(warningNote)).toBeVisible();
+  await expect(card.getByText(warningTitle, { exact: true })).toBeVisible();
+  await expect(card.getByText(warningDetail)).toBeVisible();
   await expect(card.getByText(encryptedNote)).toHaveCount(0);
 
   // A password: the reassurance, and not the warning.
   card = await openSecurity(true);
   await expect(card.getByText(encryptedNote)).toBeVisible();
-  await expect(card.getByText(warningNote)).toHaveCount(0);
+  await expect(card.getByText(warningTitle, { exact: true })).toHaveCount(0);
+  await expect(card.getByText(warningDetail)).toHaveCount(0);
 });
 
 
@@ -777,13 +902,11 @@ test("a dialog's buttons are not flush against the field above them", async ({ p
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
 
-  // 发送网址, which shares the cause.
-  const urlButton = page
-    .locator(`.device-row button[aria-label='${T("发送网址", "Send URL")}']`)
-    .first();
-  expect(await urlButton.count(), "no device row offers 发送网址").toBeGreaterThan(0);
-  await urlButton.click();
-  await page.waitForTimeout(250);
+  // 发送网址, which shares the cause and now lives in the row's action menu.
+  const device = page.locator(".device-row").first();
+  await device.getByRole("button", { name: T("更多操作", "More actions"), exact: true }).click();
+  await page.getByRole("menuitem", { name: T("发送网址", "Send URL"), exact: true }).click();
+  await expect(page.locator("dialog[aria-labelledby='send-url-title']")).toBeVisible();
   const sent = await gapFor("dialog[aria-labelledby='send-url-title']");
   expect(sent, "the send-url dialog did not open, or has no actions row").not.toBeNull();
   expect(sent!.above).toBe("label");

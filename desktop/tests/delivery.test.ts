@@ -28,8 +28,11 @@ describe("relay delivery receipts", () => {
     expect(chatReceipt(null, messages)).toBeNull();
   });
 
-  it("counts a queued send once however often the ledger repeats it", () => {
+  it("counts queued and sent rows once until a receipt settles them", () => {
     const store = createDeliveryStore(() => true);
+    expect(store.apply({ peer_id: "a", msg_id: "m1", status: "sent" })).toEqual(
+      { peerId: "a", msgId: "m1", status: "sent" });
+    expect(store.pending("a")).toBe(1);
     expect(store.apply({ peer_id: "a", msg_id: "m1", status: "queued" })).toEqual(
       { peerId: "a", msgId: "m1", status: "queued" });
     // The ledger re-broadcasts a status on every retry; counting each one would
@@ -37,10 +40,11 @@ describe("relay delivery receipts", () => {
     store.apply({ peer_id: "a", msg_id: "m1", status: "queued" });
     expect(store.pending("a")).toBe(1);
     store.apply({ peer_id: "a", msg_id: "m1", status: "sent" });
-    expect(store.pending("a")).toBe(0);
+    expect(store.pending("a")).toBe(1);
     store.apply({ peer_id: "a", msg_id: "m1", status: "delivered" });
     expect(store.lastStatus("a")).toBe("delivered");
     expect(store.state.messages.m1).toBe("delivered");
+    expect(store.pending("a")).toBe(0);
   });
 
   it("ignores an event it cannot key or place", () => {
@@ -85,6 +89,105 @@ describe("relay delivery receipts", () => {
     // would walk the badge and the bubble backwards.
     expect(store.lastStatus("a")).toBe("delivered");
     expect(store.pending("a")).toBe(0);
+  });
+
+  it("does not let an older event undo a newer snapshot", async () => {
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockResolvedValue({
+      pending: 0,
+      seq: 10,
+      items: [{ msg_id: "m1", status: "delivered" }],
+    });
+    const store = createDeliveryStore(() => true);
+    expect(await store.load("a")).toBe(true);
+    expect(store.apply({ peer_id: "a", msg_id: "m1", status: "queued" }, 9)).toBeNull();
+    expect(store.lastStatus("a")).toBe("delivered");
+    expect(store.state.messages.m1).toBe("delivered");
+    expect(store.pending("a")).toBe(0);
+  });
+
+  it("ignores out-of-order events already covered by a newer transition", async () => {
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockResolvedValue({
+      pending: 1,
+      seq: 10,
+      items: [{ msg_id: "m1", status: "queued" }],
+    });
+    const store = createDeliveryStore(() => true);
+    expect(await store.load("a")).toBe(true);
+    expect(store.apply({ peer_id: "a", msg_id: "m1", status: "delivered" }, 9)).toBeNull();
+    expect(store.pending("a")).toBe(1);
+    expect(store.apply({ peer_id: "a", msg_id: "m1", status: "delivered" }, 11)).toEqual(
+      { peerId: "a", msgId: "m1", status: "delivered" });
+    expect(store.pending("a")).toBe(0);
+    expect(store.apply({ peer_id: "a", msg_id: "m1", status: "queued" }, 10)).toBeNull();
+    expect(store.lastStatus("a")).toBe("delivered");
+  });
+
+  it("does not revive a forgotten peer when an older request settles", async () => {
+    let resolve!: (value: { pending: number; items: Record<string, unknown>[] }) => void;
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockImplementation(
+      () => new Promise((done) => { resolve = done; }));
+    const store = createDeliveryStore(() => true);
+    const loading = store.load("a");
+    store.forget("a");
+    resolve({ pending: 1, items: [{ msg_id: "old", status: "queued" }] });
+    expect(await loading).toBe(false);
+    expect(store.peer("a")).toBeNull();
+    expect(store.state.messages.old).toBeUndefined();
+  });
+
+  it("does not revive reset or disposed state from an older request", async () => {
+    let resolve!: (value: { pending: number; items: Record<string, unknown>[] }) => void;
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockImplementation(
+      () => new Promise((done) => { resolve = done; }));
+    const store = createDeliveryStore(() => true);
+    const loading = store.load("a");
+    store.reset();
+    resolve({ pending: 1, items: [{ msg_id: "old", status: "queued" }] });
+    expect(await loading).toBe(false);
+    expect(store.peer("a")).toBeNull();
+    expect(store.state.messages.old).toBeUndefined();
+
+    const afterReset = store.load("a");
+    store.dispose();
+    resolve({ pending: 1, items: [{ msg_id: "older", status: "queued" }] });
+    expect(await afterReset).toBe(false);
+    expect(store.state).toEqual({ messages: {}, peers: {} });
+  });
+
+  it("keeps a newer request in flight when an older request settles", async () => {
+    const resolvers: Array<(value: { pending: number; items: Record<string, unknown>[] }) => void> = [];
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockImplementation(
+      () => new Promise((done) => { resolvers.push(done); }));
+    const store = createDeliveryStore(() => true);
+    const older = store.load("a");
+    store.forget("a");
+    const newer = store.load("a");
+    resolvers[0]({ pending: 0, items: [{ msg_id: "old", status: "delivered" }] });
+    expect(await older).toBe(false);
+    // If the older finally deleted the newer request's marker, this would start
+    // a third request instead of being refused.
+    expect(await store.load("a")).toBe(false);
+    expect(bridge.relayDeliveryStatus).toHaveBeenCalledTimes(2);
+    resolvers[1]({ pending: 0, items: [{ msg_id: "new", status: "delivered" }] });
+    expect(await newer).toBe(true);
+    expect(store.state.messages).toEqual({ new: "delivered" });
+  });
+
+  it("does not apply an older request's failure to a newer peer state", async () => {
+    const resolvers: Array<(reason: Error) => void> = [];
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockImplementation(
+      () => new Promise((_done, fail) => { resolvers.push(fail); }));
+    const store = createDeliveryStore(() => true);
+    const older = store.load("a");
+    store.reset();
+    const newer = store.load("a");
+    resolvers[0](new Error("old request failed"));
+    expect(await older).toBe(false);
+    // The replacement is still loading, so neither failure has been committed.
+    expect(store.peer("a")).toBeNull();
+    resolvers[1](new Error("new request failed"));
+    expect(await newer).toBe(false);
+    expect(store.peer("a")?.loadFailed).toBe(true);
   });
 
   it("hides the line when this host cannot report delivery at all", async () => {

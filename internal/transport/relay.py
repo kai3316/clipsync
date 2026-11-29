@@ -50,6 +50,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from internal.security.encryption import _hkdf_expand, decrypt, encrypt
 
@@ -102,9 +103,7 @@ def frame_limit_for(max_payload: int) -> int:
     same derivation as :data:`MAX_RELAY_FRAME`, for a relay whose limit is not
     this build's default: see ``Config.relay_max_message_bytes``.
     """
-    return (
-        max(64, int(max_payload)) - PUBLISH_OVERHEAD_BYTES - ENVELOPE_SHELL_BYTES
-    ) * 3 // 4 - 16
+    return (max(64, int(max_payload)) - PUBLISH_OVERHEAD_BYTES - ENVELOPE_SHELL_BYTES) * 3 // 4 - 16
 
 
 # Derived rather than written down, so the two cannot drift apart.
@@ -403,9 +402,7 @@ def netpair_session_key(secret: str, shared: bytes, password: str = "") -> bytes
         keying = keying + b"\x00" + password.encode("utf-8")
     prk = hmac.new(b"clipsync-netpair-dh-salt", keying, hashlib.sha256).digest()
     # One block, spelt as one block — see netpair_static_key.
-    return hmac.new(
-        prk, b"clipsync-netpair-dh-key" + b"\x01", hashlib.sha256
-    ).digest()[:32]
+    return hmac.new(prk, b"clipsync-netpair-dh-key" + b"\x01", hashlib.sha256).digest()[:32]
 
 
 def netpair_passphrase_error(pw: str) -> str | None:
@@ -441,9 +438,7 @@ def _timestamp_mac(key: bytes, ts: float) -> str:
     have a recorded frame accepted as new.  Older builds ignore the extra
     field, and envelopes from older builds carry no ``mac`` and keep working.
     """
-    return hmac.new(
-        key, b"relay-ts" + repr(float(ts)).encode("ascii"), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(key, b"relay-ts" + repr(float(ts)).encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def pack_envelope(
@@ -537,6 +532,26 @@ def open_envelope(blob: bytes, key: bytes, now: float) -> bytes | None:
     return open_envelope_ex(blob, key, now)[0]
 
 
+def _parse_relay_url(endpoint: str) -> tuple[str, str, int, str] | None:
+    try:
+        parsed = urlsplit(endpoint)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not scheme or not host:
+            return None
+        if scheme in ("mqtt", "tcp"):
+            default_port = 1883
+        elif scheme in ("mqtts", "tls", "ssl"):
+            default_port = 8883
+        else:
+            default_port = 8884
+        port = parsed.port or default_port
+        path = "/" + parsed.path.lstrip("/") if parsed.path else "/mqtt"
+        return scheme, host, port, path
+    except (TypeError, ValueError):
+        return None
+
+
 def probe_relay_endpoint(endpoint: str, timeout: float = 4.0) -> dict:
     """Probe one relay broker endpoint with a TCP (+TLS) handshake.
 
@@ -545,26 +560,11 @@ def probe_relay_endpoint(endpoint: str, timeout: float = 4.0) -> dict:
     disturb an active relay session.  Returns:
     ``{"endpoint", "ok", "latency_ms", "detail"}`` and never raises.
     """
-    try:
-        scheme, _, rest = endpoint.partition("://")
-        host_port, _, _path = rest.partition("/")
-        host, _, port = host_port.partition(":")
-        # Scheme-aware default port, matching _parse_endpoint: native MQTT
-        # plaintext defaults to 1883, native MQTT+TLS to 8883, WebSocket keeps
-        # the historical 8884.
-        s = scheme.lower()
-        if s in ("mqtt", "tcp"):
-            default_port = 1883
-        elif s in ("mqtts", "tls", "ssl"):
-            default_port = 8883
-        else:
-            default_port = 8884
-        port = int(port or default_port)
-    except Exception:
+    parsed = _parse_relay_url(endpoint)
+    if parsed is None:
         return {"endpoint": endpoint, "ok": False, "latency_ms": None, "detail": "invalid endpoint"}
-    if not host:
-        return {"endpoint": endpoint, "ok": False, "latency_ms": None, "detail": "invalid endpoint"}
-    use_tls = scheme.lower() in ("wss", "ssl", "tls", "mqtts")
+    scheme, host, port, _path = parsed
+    use_tls = scheme in ("wss", "ssl", "tls", "mqtts")
     started = time.time()
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -605,7 +605,10 @@ def probe_relay_endpoints(brokers, timeout: float = 4.0, join_timeout: float = 6
         except Exception:  # probe_relay_endpoint promises not to raise
             logger.debug("relay probe crashed for %s", endpoint, exc_info=True)
             row = {
-                "endpoint": endpoint, "ok": False, "latency_ms": None, "detail": "probe failed",
+                "endpoint": endpoint,
+                "ok": False,
+                "latency_ms": None,
+                "detail": "probe failed",
             }
         with lock:
             results.append(row)
@@ -622,14 +625,15 @@ def probe_relay_endpoints(brokers, timeout: float = 4.0, join_timeout: float = 6
 
 
 class _MirrorConnection:
-    """Publish-only connection to one non-primary broker.
+    """Subscribed pub/sub connection to one non-primary broker.
 
     MQTT brokers do not federate, so two paired devices that fail over onto
     different brokers never see each other's frames.  These mirrors keep every
-    *other* broker open for publishing only, so a frame is sent to all of them
-    and reaches the peer wherever it happens to be connected.  A mirror never
-    subscribes — receiving stays on the primary client, leaving the dedup /
-    online-tracking / netpair handshake paths untouched.
+    *other* broker open for both publishing and receiving, so a frame reaches a
+    peer whose primary is elsewhere and this device can receive on a broker its
+    primary is not using.  Every mirror routes through the transport's shared
+    message handler, including authentication, replay dedup and netpair
+    handshakes.
     """
 
     def __init__(self, transport, index: int, endpoint: str):
@@ -638,6 +642,8 @@ class _MirrorConnection:
         self._endpoint = endpoint
         self._client = None
         self._connected = False
+        self._subscribed: set[str] = set()
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wakeup = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f"relay-mirror-{index}", daemon=True)
@@ -653,26 +659,57 @@ class _MirrorConnection:
 
     # ------------------------------------------------------------ public --
     def start(self) -> None:
-        self._thread.start()
+        if not self._stop.is_set():
+            self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._wakeup.set()
         self._teardown()
-        if self._thread is not None:
+        if self._thread.ident is not None:
             self._thread.join(timeout=STOP_JOIN_TIMEOUT)
 
     # -------------------------------------------------------------- loop --
+    def refresh_channels(self) -> None:
+        """Apply channel additions/removals to this mirror's subscriptions."""
+        with self._lock:
+            client = self._client
+            if client is None or not self._connected:
+                return
+            channels = self._transport._safe_channels()
+            for topic in channels:
+                if topic in self._subscribed:
+                    continue
+                try:
+                    client.subscribe(topic, qos=SUBSCRIBE_QOS)
+                    self._subscribed.add(topic)
+                except Exception:
+                    logger.debug("mirror subscribe %s failed", topic, exc_info=True)
+            for topic in list(self._subscribed):
+                if topic in channels:
+                    continue
+                try:
+                    client.unsubscribe(topic)
+                except Exception:
+                    logger.debug("mirror unsubscribe %s failed", topic, exc_info=True)
+                self._subscribed.discard(topic)
+
     def _run(self) -> None:
         attempt = 0
         while not self._stop.is_set():
             if self._connect_once():
-                attempt = 0
+                served_from = time.monotonic()
                 self._wait_until_lost()
+                if time.monotonic() - served_from >= MIN_USABLE_SESSION:
+                    attempt = 0
+                else:
+                    attempt += 1
             else:
-                delay = BACKOFF_SEQUENCE[min(attempt, len(BACKOFF_SEQUENCE) - 1)]
                 attempt += 1
-                self._sleep_backoff(delay)
+            if self._stop.is_set():
+                break
+            delay = BACKOFF_SEQUENCE[min(attempt, len(BACKOFF_SEQUENCE) - 1)]
+            self._sleep_backoff(delay)
         self._teardown()
 
     def _sleep_backoff(self, delay: float) -> None:
@@ -700,18 +737,33 @@ class _MirrorConnection:
             return False
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
-        self._client = client
-        self._connected = False
+        client.on_message = self._transport._on_message
+        with self._lock:
+            stopped = self._stop.is_set()
+            if not stopped:
+                self._client = client
+                self._connected = False
+                self._subscribed.clear()
+        if stopped:
+            self._retire(client)
+            return False
         try:
             # TLS/transport comes from the scheme-aware factory; only the
             # WebSocket path is transport-specific and set per-endpoint.
             if _endpoint_scheme(self._endpoint) in ("ws", "wss"):
                 client.ws_set_options(path=path)
             client.connect(host, port, keepalive=45)
-            client.loop_start()
+            with self._lock:
+                if self._stop.is_set() or self._client is not client:
+                    retired = True
+                else:
+                    retired = False
+                    client.loop_start()
+            if retired:
+                self._retire(client)
+                return False
         except Exception:
-            if self._client is client:
-                self._client = None
+            self._retire(client)
             return False
         deadline = time.time() + CONNECT_TIMEOUT
         while time.time() < deadline:
@@ -730,10 +782,23 @@ class _MirrorConnection:
             self._wakeup.clear()
         self._teardown()
 
+    def _retire(self, client) -> None:
+        with self._lock:
+            if self._client is client:
+                self._client = None
+                self._connected = False
+                self._subscribed.clear()
+        try:
+            client.loop_stop()
+            client.disconnect()
+        except Exception:
+            logger.debug("relay mirror cleanup failed", exc_info=True)
+
     def _teardown(self) -> None:
-        client = self._client
-        self._client = None
-        self._connected = False
+        with self._lock:
+            client, self._client = self._client, None
+            self._connected = False
+            self._subscribed.clear()
         if client is not None:
             try:
                 client.loop_stop()
@@ -747,9 +812,19 @@ class _MirrorConnection:
             ok = int(reason_code) == 0
         except Exception:
             ok = str(reason_code) in ("0", "Success")
-        if not ok or client is not self._client:
+        if not ok:
             return  # refused, or a retired client's late CONNACK
-        self._connected = True
+        with self._lock:
+            if client is not self._client or self._stop.is_set():
+                return
+            channels = self._transport._safe_channels()
+            for topic in channels:
+                try:
+                    client.subscribe(topic, qos=SUBSCRIBE_QOS)
+                except Exception:
+                    logger.debug("mirror subscribe %s failed", topic, exc_info=True)
+            self._subscribed = set(channels)
+            self._connected = True
 
     def _on_disconnect(self, client, userdata, *args):
         if client is self._client:
@@ -806,9 +881,7 @@ class RelayTransport:
         # module has always used; a configured value moves the envelope check
         # here and, through :func:`frame_limit_for`, the chunk size chat
         # derives from it (``ChatManager.relay_chunk_for``).
-        self._max_frame = frame_limit_for(
-            MAX_RELAY_PAYLOAD if max_payload is None else max_payload
-        )
+        self._max_frame = frame_limit_for(MAX_RELAY_PAYLOAD if max_payload is None else max_payload)
         self._free_brokers = [b for b in brokers if isinstance(b, str) and b]
         self._private_brokers = [b for b in (private_brokers or []) if isinstance(b, str) and b]
         # Private endpoints first: a self-hosted broker is the preferred
@@ -834,8 +907,8 @@ class RelayTransport:
         self._seen: OrderedDict[str, float] = OrderedDict()
         self._connected_on_broker: int | None = None
         self._state = STATE_OFF
-        # index -> publish-only connection to every broker the primary is NOT
-        # currently on (see _MirrorConnection / _sync_mirrors).
+        # index -> subscribed pub/sub connection to every broker the primary is
+        # NOT currently on (see _MirrorConnection / _sync_mirrors).
         self._mirror_clients: dict[int, object] = {}
 
     # ------------------------------------------------------------- state --
@@ -975,40 +1048,44 @@ class RelayTransport:
         """
         with self._lock:
             client = self._client
-        if client is None:
+            mirrors = list(self._mirror_clients.values())
+        if client is None and not mirrors:
             return
         channels = self._safe_channels()
-        for topic, _key in channels.items():
-            if topic in self._subscribed:
-                continue
-            try:
-                client.subscribe(topic, qos=SUBSCRIBE_QOS)
-                # _on_connect reassigns self._subscribed under the lock, so
-                # guard the mutation to avoid a lost update on a reconnect race.
+        if client is not None:
+            for topic, _key in channels.items():
+                if topic in self._subscribed:
+                    continue
+                try:
+                    client.subscribe(topic, qos=SUBSCRIBE_QOS)
+                    # _on_connect reassigns self._subscribed under the lock, so
+                    # guard the mutation to avoid a lost update on a reconnect race.
+                    with self._lock:
+                        self._subscribed.add(topic)
+                except Exception:
+                    logger.debug("subscribe %s failed", topic, exc_info=True)
+            for topic in list(self._subscribed):
+                if topic in channels:
+                    continue
+                try:
+                    client.unsubscribe(topic)
+                except Exception:
+                    logger.debug("unsubscribe %s failed", topic, exc_info=True)
                 with self._lock:
-                    self._subscribed.add(topic)
-            except Exception:
-                logger.debug("subscribe %s failed", topic, exc_info=True)
-        for topic in list(self._subscribed):
-            if topic in channels:
-                continue
-            try:
-                client.unsubscribe(topic)
-            except Exception:
-                logger.debug("unsubscribe %s failed", topic, exc_info=True)
-            with self._lock:
-                self._subscribed.discard(topic)
+                    self._subscribed.discard(topic)
+        for conn in mirrors:
+            conn.refresh_channels()
 
     def publish(self, frame_bytes: bytes, topic: str, key: bytes, qos: int = 0) -> bool:
         """Publish one encoded frame to ``topic`` on every connected broker.
 
         The primary client sends on the broker we are currently subscribed to;
-        the mirror clients send on all the *other* brokers, so the receiving
-        peer gets the frame whichever broker it landed on during its own
-        failover (MQTT brokers don't federate).  Returns True if *any*
-        connected client accepted the frame — a peer reachable only through a
-        mirror counts as delivered (the offline-queue path only applies when
-        nothing at all is connected).
+        the mirror clients send on all the *other* brokers, where this transport
+        and its peers subscribe too, so a frame can arrive even when their
+        primary is on a different broker (MQTT brokers don't federate).  Returns
+        True if *any* connected client accepted the frame for broker delivery.
+        That is broker admission, not proof of peer receipt; the delivery ledger
+        waits for the peer's acknowledgement before settling a clipboard row.
 
         ``qos`` is the MQTT delivery level.  File chunks ride the relay at
         QoS 1 so a best-effort public broker redelivers a dropped packet
@@ -1132,25 +1209,11 @@ class RelayTransport:
         # all brokers failing permanently is signalled by the owner via stop()
 
     def _parse_endpoint(self, endpoint: str) -> tuple[str, int, str] | None:
-        try:
-            scheme = _endpoint_scheme(endpoint)
-            rest = endpoint.split("://", 1)[1]
-            host_port, _, path = rest.partition("/")
-            host, _, port = host_port.partition(":")
-            if not host:
-                return None
-            # Scheme-aware default ports (only when the URL omits one):
-            # native MQTT plaintext defaults to 1883, native MQTT+TLS to 8883,
-            # WebSocket keeps the historical 8884.
-            if scheme in ("mqtt", "tcp"):
-                default_port = 1883
-            elif scheme in ("mqtts", "tls", "ssl"):
-                default_port = 8883
-            else:
-                default_port = 8884
-            return host, int(port or default_port), "/" + path.lstrip("/") if path else "/mqtt"
-        except Exception:
+        parsed = _parse_relay_url(endpoint)
+        if parsed is None:
             return None
+        _scheme, host, port, path = parsed
+        return host, port, path
 
     def _new_client(self, endpoint: str):
         """Build a scheme-appropriate paho client for ``endpoint``.
@@ -1176,6 +1239,17 @@ class RelayTransport:
         ):
             client.username_pw_set(self._username, self._password)
         return client
+
+    def _retire_client(self, client) -> None:
+        """Drop *client* if it is still current, then release its network loop."""
+        with self._lock:
+            if self._client is client:
+                self._client = None
+        try:
+            client.loop_stop()
+            client.disconnect()
+        except Exception:
+            logger.debug("relay client cleanup failed", exc_info=True)
 
     def _connect_one(self, index: int, stop: threading.Event | None = None) -> bool:
         if stop is None:
@@ -1221,14 +1295,22 @@ class RelayTransport:
             if _endpoint_scheme(endpoint) in ("ws", "wss"):
                 client.ws_set_options(path=path)
             client.connect(host, port, keepalive=45)
-            client.loop_start()
+            # connect() may outlive stop()'s bounded join.  Recheck while holding
+            # the same lock stop()/restart() use to replace _client, and start the
+            # loop before releasing it; otherwise stop could run between the check
+            # and loop_start(), leaving the retired client's network thread alive.
+            with self._lock:
+                if self._client is client and not stop.is_set():
+                    client.loop_start()
+                else:
+                    self._retire_client(client)
+                    return False
         except TimeoutError:
             # A broker that never accepts (offline / firewalled / wrong port)
             # hits the socket timeout — a routine condition, so log a one-liner
             # instead of a full traceback.
             logger.warning("relay connect to %s:%s timed out", host, port)
-            with self._lock:
-                self._client = None
+            self._retire_client(client)
             return False
         except OSError as exc:
             # Same for refused/reset/unreachable — expected when the endpoint
@@ -1236,13 +1318,11 @@ class RelayTransport:
             logger.warning(
                 "relay connect to %s:%s failed (%s: %s)", host, port, type(exc).__name__, exc
             )
-            with self._lock:
-                self._client = None
+            self._retire_client(client)
             return False
         except Exception:
             logger.warning("relay connect to %s:%s failed", host, port, exc_info=True)
-            with self._lock:
-                self._client = None
+            self._retire_client(client)
             return False
         # paho's connect() returns before CONNACK; on_connect fires from the
         # network thread later.  Wait here so the retry loop doesn't treat
@@ -1422,8 +1502,8 @@ class RelayTransport:
         ``max(received_at, ts)``, not merely from receipt: a sender whose clock
         runs ahead is accepted for up to a window into the future, and a replay
         inside that extra span would otherwise outlive the hash that refuses it.
-        The cap is only the memory backstop after the expiry sweep.  Called
-        under the transport's lock because the receive callbacks share it.
+        The cap is only the memory backstop after the expiry sweep.  Cache mutation is
+        internally locked so concurrent callbacks cannot admit one ciphertext twice.
         """
         now = time.time()
         # Keyed on the ciphertext, not on the whole blob.  The blob carries
@@ -1462,13 +1542,12 @@ class RelayTransport:
         keys = self._decrypt_keys(msg.topic)
         if not keys:
             return
-        if self._remember_blob(bytes(msg.payload)):
-            return  # exact duplicate within the replay window
+        blob = bytes(msg.payload)
         frame = None
         reasons = []
         key_index = 0
         for index, key in enumerate(keys):
-            frame, why = open_envelope_ex(bytes(msg.payload), key, time.time())
+            frame, why = open_envelope_ex(blob, key, time.time())
             if frame is not None:
                 key_index = index
                 break
@@ -1487,6 +1566,12 @@ class RelayTransport:
                     self._on_undecryptable(msg.topic)
                 except Exception:
                     logger.debug("on_undecryptable callback failed", exc_info=True)
+            return
+        # Authentication must precede cache insertion: otherwise unauthenticated
+        # ciphertext can occupy the replay slot and suppress the genuine frame.
+        # _remember_blob's locked check-and-insert still routes exact duplicates
+        # only once when concurrent callbacks authenticate the same blob.
+        if self._remember_blob(blob):
             return
         try:
             self._on_frame(frame, msg.topic, key_index)

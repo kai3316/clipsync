@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { ArrowDownUp, RefreshCw, Search, Star, X } from "@lucide/vue";
+import {
+  AlertCircle, ArrowDownUp, ClipboardList, CornerDownLeft, Download, FileText, Folder,
+  FolderArchive, Image as ImageIcon, Link, ListFilter, LoaderCircle, Pin, RefreshCw,
+  Search, SearchX, Star, X,
+} from "@lucide/vue";
 import { bridge } from "../api/bridge";
 import type { FavoriteSummary, HistoryItem, HistoryPreview, QuickPasteChooseResult } from "../api/types";
 import { setLocale, t } from "../i18n";
@@ -12,8 +16,8 @@ import {
   pasteFailureText, pastePrepareErrorText, type PasteFetchProgress, type PasteFetchRun,
 } from "../lib/paste-transfer";
 import {
-  filterPasteRows, pasteDeviceChoices, type PasteDeviceChoice, type PasteDeviceFilter,
-  type PasteSort, type PasteTimeFilter,
+  collapseAdjacentDuplicates, filterPasteRows, pasteDeviceChoices, type PasteDeviceChoice,
+  type PasteDeviceFilter, type PasteSort, type PasteTimeFilter,
 } from "../lib/quick-paste-filters";
 import { applyAppearanceTheme } from "../lib/theme";
 
@@ -23,7 +27,7 @@ import { applyAppearanceTheme } from "../lib/theme";
  * A frameless window the host owns — label `quick-paste`, created once and
  * shown/hidden for each press — and the only thing on it is "take one of the
  * last clips and put it where the caret is".  That makes it a list with a
- * search box and a keyboard, not a second history page: it shows a page of rows,
+ * search box and a keyboard, not a second history page: it shows pages of rows,
  * never a row's own actions, and Enter is the whole of what it does.
  *
  * One kind of row can take longer than a keypress: a file that lives on another
@@ -44,14 +48,12 @@ import { applyAppearanceTheme } from "../lib/theme";
  * showing — see `onWindowFocus`.
  */
 
-/** How many rows the overlay asks for.  More than fits (the window is 480–560
- *  px high and a row is ~40 px), because a wheel or an arrow key should reveal
- *  rows already read rather than start a read per scroll; fewer than the
- *  history page's page size, because this is a palette and not a browse. */
-const LIMIT = 20;
-/** What it asks for while a time or device filter is on.  The host sends one
- *  page and the panel narrows it here, so the page has to be wide enough that
- *  "today" is more than the first few rows of it.  100 is the host's own cap. */
+/** How many rows the overlay asks for at a time.  More than fits (the window is
+ *  480–560 px high and a row is ~40 px), so ordinary scrolling reveals rows
+ *  already read; reaching the end asks for the next page. */
+const LIMIT = 50;
+/** What it asks for while a time or device filter is on.  The panel narrows the
+ *  loaded rows here, so the first page is wider; 100 is the host's own cap. */
 const FILTER_LIMIT = 100;
 
 /** How long the box waits after a keystroke.  The shell's search boxes wait
@@ -92,11 +94,12 @@ interface PasteJob {
 }
 
 const searchInput = ref<HTMLInputElement | null>(null);
+const confirmAction = ref<HTMLButtonElement | null>(null);
 const listEl = ref<HTMLElement | null>(null);
 const query = ref("");
 const kind = ref("all");
-/** The host's order.  It is passed to `quick_paste_list` because the list is one
- *  page: sorting a page that was already cut cannot show older rows. */
+/** The host's order.  It is passed to `quick_paste_list` because sorting only
+ *  the rows already loaded cannot show the oldest rows of the whole history. */
 const sort = ref<PasteSort>("newest");
 /** The two client-side filters: "today" is a calendar question and a device is
  *  a property of the rows, neither of which the history query takes. */
@@ -104,11 +107,15 @@ const timeFilter = ref<PasteTimeFilter>("all");
 const deviceFilter = ref<PasteDeviceFilter>("all");
 const rows = ref<HistoryItem[]>([]);
 const loading = ref(false);
+const nextOffset = ref(0);
+const hasMore = ref(false);
+const loadingMore = ref(false);
+const moreFailed = ref("");
 /** Why the list could not be read, in the host's words when it has any. */
 const failed = ref("");
 /** Image rows carry the same downscaled picture the history page shows: in the
  *  list as a thumbnail, and on the pointer as a larger hover card.  Keyed by
- *  entry id and fetched only for the visible page; a failed read leaves the kind
+ *  entry id and fetched only for loaded rows; a failed read leaves the kind
  *  glyph in place. */
 const rowPreviews = ref<Record<string, HistoryPreview>>({});
 const thumbPending = new Set<string>();
@@ -173,6 +180,7 @@ function cancelHover() {
   hoverItem.value = null;
 }
 function onRowEnter(item: HistoryItem, event: MouseEvent) {
+  clearTimeout(rowClickTimer);
   cancelHover();
   if (!isImageItem(item) || !thumbFor(item)) return;
   hoverPoint.value = { x: event.clientX, y: event.clientY };
@@ -183,6 +191,9 @@ function onRowEnter(item: HistoryItem, event: MouseEvent) {
 function onRowMove(event: MouseEvent) {
   if (!hoverItem.value) return;
   hoverPoint.value = { x: event.clientX, y: event.clientY };
+}
+function onRowLeave() {
+  cancelHover();
 }
 /** Why the last pick did not land: the clipboard holds the clip, the paste into
  *  the focused application did not.  The overlay stays up to say so. */
@@ -279,14 +290,16 @@ function favoriteKind(row: HistoryItem): string {
   return String(row.content_type || "").toUpperCase().startsWith("IMAGE") ? "image" : "text";
 }
 
-/** The rows on screen: the host's page, narrowed by the client filters.
- *  Everything below (cursor, Enter, double click, empty state) reads this and
- *  not `rows`, so the row under the cursor is always the row that is drawn.
+/** The rows on screen: the host's loaded rows, narrowed by the client filters,
+ *  then adjacent copies of one clip shown once.  Everything below (cursor,
+ *  Enter, double click, empty state) reads this and not `rows`, so the row under
+ *  the cursor is always the row that is drawn.  Pagination still counts the raw
+ *  host rows, including the duplicates hidden here.
  *
  *  The filters stay available in 收藏 mode too — the buttons disappearing was
  *  a jarring mode switch and left a reader unable to narrow the library.  A
  *  favourite has no source device, so that one filter is the only thing the
- *  template hides there. */
+ *  template hides there.  Favourites keep intentional duplicate saves. */
 const visibleRows = computed(() => {
   if (favoritesMode.value) {
     let list = rows.value;
@@ -294,14 +307,14 @@ const visibleRows = computed(() => {
     list = filterPasteRows(list, { time: timeFilter.value, device: "all" });
     return sort.value === "oldest" ? [...list].reverse() : list;
   }
-  return filterPasteRows(rows.value, {
+  return collapseAdjacentDuplicates(filterPasteRows(rows.value, {
     time: timeFilter.value,
     device: deviceFilter.value,
-  });
+  }));
 });
 
-/** The host page the search asks for.  A filter gets a wider page because it is
- *  narrowing that page here; no filter gets the palette's usual twenty. */
+/** The host page the search asks for.  A filter gets a wider first page because
+ *  it narrows the loaded rows here; no filter gets the palette's usual fifty. */
 const fetchLimit = computed(() => (
   timeFilter.value !== "all" || deviceFilter.value !== "all" ? FILTER_LIMIT : LIMIT
 ));
@@ -316,8 +329,8 @@ const timeChips = computed<Array<{ id: PasteTimeFilter; label: string }>>(() => 
 ]);
 
 /** The device options the filter can offer.  A union of everything seen in this
- *  window's session, not just the page on screen: a page of twenty clips may or
- *  may not contain a row from the phone's Web push, and rebuilding the list from
+ *  window's session, not just the rows on screen: the first page may or may not
+ *  contain a row from the phone's Web push, and rebuilding the list from
  *  each page made the option appear and disappear between searches. */
 const deviceChoices = ref<PasteDeviceChoice[]>([{ id: "all", name: "", local: false }]);
 
@@ -347,22 +360,18 @@ function toggleSort() {
   void searchNow();
 }
 
-/** The row's kind as a glyph: the history page's chip glyphs, because they are
- *  the same five words and the eye has already learned them there. */
-function kindGlyph(row: HistoryItem): string {
-  if (isRemoteFolderRow(row)) return "📁";
+/** The row's kind as the same line icon everywhere in the shell. */
+function rowIcon(row: HistoryItem) {
+  if (isRemoteFolderRow(row)) return Folder;
   const kindName = String(row.content_type || "").toUpperCase();
-  if (kindName === "URL" || kindName === "LINK") return "🔗";
-  if (kindName === "FILE" || kindName === "FILE_REMOTE") return "📄";
-  if (kindName.startsWith("IMAGE")) return "🖼";
-  return "📝";
+  if (kindName === "URL" || kindName === "LINK") return Link;
+  if (kindName === "FILE" || kindName === "FILE_REMOTE") return FileText;
+  if (kindName.startsWith("IMAGE")) return ImageIcon;
+  return FileText;
 }
 
-/** What the row's second line says: its kind, where it came from, and when. */
-function rowMeta(row: HistoryItem): string {
-  const label = isRemoteFolderRow(row) ? t("文件夹") : typeLabel(row);
-  return [label, row.source_name, shortTime(row.timestamp)]
-    .filter(Boolean).join(" · ");
+function rowTypeLabel(row: HistoryItem): string {
+  return isRemoteFolderRow(row) ? t("文件夹") : typeLabel(row);
 }
 
 /** Nothing to show, said in the reader's own terms: a query that missed is not
@@ -386,6 +395,12 @@ const emptyHint = computed(() => (
       ? t("换个关键词或筛选条件试试。")
       : t("复制内容后，它会出现在这里。")
 ));
+const emptyIcon = computed(() => {
+  if (term.value) return SearchX;
+  if (favoritesMode.value) return Star;
+  if (kind.value !== "all" || filtersActive.value) return ListFilter;
+  return ClipboardList;
+});
 
 /* ── The transfer panel ───────────────────────────────────────────────── */
 
@@ -399,6 +414,9 @@ const transferTitle = computed(() => (job.value?.phase === "failed"
   : transferExtracting.value
     ? t("正在准备文件夹…")
     : t("正在从另一台设备取回文件…")));
+const transferIcon = computed(() => (
+  transferFailed.value ? AlertCircle : transferExtracting.value ? FolderArchive : Download
+));
 /** The row's name while the list has not answered yet, the transfer's own name
  *  once it has.  A paste of several files names the first and says how many. */
 const transferName = computed(() => {
@@ -429,33 +447,85 @@ const transferFailed = computed(() => job.value?.phase === "failed");
  *  an empty box is a read too (the newest rows), not "no query". */
 async function searchNow() {
   clearTimeout(timer);
+  timer = undefined;
   const mine = ++generation;
   loading.value = true;
+  loadingMore.value = false;
+  nextOffset.value = 0;
+  hasMore.value = false;
+  moreFailed.value = "";
   failed.value = "";
   pasteError.value = "";
   try {
     let items: HistoryItem[];
+    let total = 0;
     if (favoritesMode.value) {
       const page = await bridge.quickPasteFavorites(term.value, fetchLimit.value);
       if (mine !== generation) return;
       favoriteIds.clear();
       items = page.items.map(favoriteToRow);
+      total = page.total;
     } else {
       const page = await bridge.quickPasteList(term.value, kind.value, fetchLimit.value, sort.value);
       if (mine !== generation) return;
       items = page.items;
+      total = page.total;
       loadRowThumbs(items);
     }
     rows.value = items;
+    nextOffset.value = items.length;
+    hasMore.value = !favoritesMode.value && items.length > 0 && nextOffset.value < total;
     mergeDeviceChoices(items);
     selected.value = 0;
   } catch (error) {
     if (mine !== generation) return;
     rows.value = [];
+    nextOffset.value = 0;
+    hasMore.value = false;
     failed.value = errorMessage(error) || t("读取剪贴板历史失败");
   } finally {
     if (mine === generation) loading.value = false;
   }
+}
+
+/** Append the next history page without letting an older search paint over it. */
+async function loadMore() {
+  if (favoritesMode.value || loading.value || loadingMore.value || !hasMore.value || busy.value || job.value) return;
+  if (timer) {
+    void searchNow();
+    return;
+  }
+  const mine = generation;
+  const offset = nextOffset.value;
+  loadingMore.value = true;
+  moreFailed.value = "";
+  try {
+    const page = await bridge.quickPasteList(term.value, kind.value, fetchLimit.value, sort.value, offset);
+    if (mine !== generation) return;
+    const seen = new Set(rows.value.map(row => row.id));
+    const added: HistoryItem[] = [];
+    for (const item of page.items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      added.push(item);
+    }
+    rows.value = [...rows.value, ...added];
+    nextOffset.value = offset + page.items.length;
+    hasMore.value = page.items.length > 0 && nextOffset.value < page.total;
+    loadRowThumbs(added);
+    mergeDeviceChoices(added);
+  } catch (error) {
+    if (mine !== generation) return;
+    moreFailed.value = errorMessage(error) || t("读取剪贴板历史失败");
+  } finally {
+    if (mine === generation) loadingMore.value = false;
+  }
+}
+
+function onListScroll() {
+  const list = listEl.value;
+  if (!list || list.scrollTop + list.clientHeight < list.scrollHeight - 48) return;
+  void loadMore();
 }
 
 /** A word, not a keystroke: the box is typed into with an IME, and each
@@ -463,7 +533,10 @@ async function searchNow() {
  *  decision rather than typing, so it searches at once. */
 function scheduleSearch() {
   clearTimeout(timer);
-  timer = setTimeout(() => void searchNow(), DEBOUNCE_MS);
+  timer = setTimeout(() => {
+    timer = undefined;
+    void searchNow();
+  }, DEBOUNCE_MS);
 }
 
 function pickKind(id: string) {
@@ -473,8 +546,8 @@ function pickKind(id: string) {
   void searchNow();
 }
 
-/** The time chip a pointer picked.  Client-side, but the page under it may have
- *  to be re-read wider (see `fetchLimit`), and the caret belongs back in the
+/** The time chip a pointer picked.  Client-side, but the first page may have to
+ *  be re-read wider (see `fetchLimit`), and the caret belongs back in the
  *  box either way. */
 function pickTime(id: PasteTimeFilter) {
   if (busy.value || job.value) return;
@@ -501,8 +574,8 @@ function focusSearch() {
   void nextTick(() => searchInput.value?.focus());
 }
 
-/** Move the keyboard cursor, wrapping at both ends.  A palette with twenty rows
- *  is a list you cycle rather than a form you tab through. */
+/** Move the keyboard cursor, wrapping at both ends.  The palette is a list you
+ *  cycle rather than a form you tab through. */
 function move(delta: number) {
   const count = visibleRows.value.length;
   if (!count) return;
@@ -524,7 +597,10 @@ function pickOnClick(index: number, event?: MouseEvent) {
   cancelHover();
   clearTimeout(rowClickTimer);
   const archive = !!event?.shiftKey;
-  rowClickTimer = setTimeout(() => { void pick(index, false, archive); }, 180);
+  rowClickTimer = setTimeout(() => {
+    rowClickTimer = undefined;
+    void pick(index, false, archive);
+  }, 180);
 }
 
 /** Take the row at `index`.  A local clip is one host call — copy, hide, paste.
@@ -608,8 +684,10 @@ async function startFetch(item: HistoryItem, confirmed = false, asArchive = fals
 async function askConfirm(item: HistoryItem) {
   confirmRow.value = item;
   confirmSize.value = 0;
+  await nextTick(() => confirmAction.value?.focus());
   try {
     const preview = await bridge.previewHistoryEntry(item.id);
+    if (confirmRow.value !== item) return;
     const files = preview?.files || [];
     const total = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
     if (!files.some((file) => file.kind === "dir") && total > 0) confirmSize.value = total;
@@ -706,6 +784,7 @@ async function confirmLarge() {
 }
 function cancelConfirm() {
   confirmRow.value = null;
+  focusSearch();
 }
 
 /** Hide the overlay, and abandon any fetch it was following.
@@ -735,7 +814,7 @@ async function close(restoreMain = false) {
 function onKeydown(event: KeyboardEvent) {
   // An IME's Enter confirms a candidate and its arrows walk that candidate
   // list; none of those presses is meant for the overlay.
-  if (event.isComposing) return;
+  if (event.isComposing || event.keyCode === 229) return;
   // Esc hides the window in every state.  A close button that works but an Esc
   // that only half-works is the stuck-window report the overlay opened with.
   if (event.key === "Escape") {
@@ -748,6 +827,7 @@ function onKeydown(event: KeyboardEvent) {
     return;
   }
   if (confirmRow.value) {
+    if (event.target instanceof Element && event.target.closest("button")) return;
     if (event.key === "Enter") { event.preventDefault(); void confirmLarge(); }
     return;
   }
@@ -855,9 +935,9 @@ async function initialise() {
 
 watch(query, scheduleSearch);
 // A filter change re-arms the cursor at the top; crossing into/out of the
-// filtered mode also re-reads, because the page it narrows grows from 20 to 100
-// rows (see `fetchLimit`).  Between two filtered devices there is nothing to
-// re-read: the page is already the wider one.
+// filtered mode also re-reads, because the first page it narrows grows from 50
+// to 100 rows (see `fetchLimit`).  Between two filtered devices there is nothing
+// to re-read: the loaded pages are already the wider ones.
 watch([timeFilter, deviceFilter], () => { selected.value = 0; });
 watch(fetchLimit, () => { if (!busy.value && !job.value) void searchNow(); });
 // The rows decide which devices the filter can offer; a selected device that the
@@ -896,13 +976,16 @@ onUnmounted(() => {
 
 <template>
   <div class="quick-paste" :class="{ 'quick-paste--busy': busy, 'quick-paste--transfer': !!job }"
-    role="dialog" :aria-label="t('粘贴面板')" :aria-busy="busy || !!job">
+    role="dialog" :aria-label="t('粘贴面板')" :aria-busy="busy || loading || loadingMore || !!job">
     <!-- A remote file's paste is a fetch: the list becomes the panel that shows
          it, and the only ways out are cancel and, once it has failed, retry or
          close. -->
     <div v-if="job" class="quick-paste-transfer">
+      <span class="quick-paste-transfer-icon" :class="{ 'quick-paste-transfer-icon--error': transferFailed }" aria-hidden="true">
+        <component :is="transferIcon" :size="25" />
+      </span>
       <h2 class="quick-paste-transfer-title" role="status">
-        <RefreshCw v-if="!transferFailed" class="spinning" :size="17" aria-hidden="true" />
+        <RefreshCw v-if="!transferFailed" class="spinning" :size="15" aria-hidden="true" />
         {{ transferTitle }}
       </h2>
       <p class="quick-paste-transfer-name">{{ transferName }}</p>
@@ -934,6 +1017,7 @@ onUnmounted(() => {
     <!-- The sidecar's "this is large, ask first" question.  It is shown instead
          of the list because the row is already chosen; Esc steps back. -->
     <div v-else-if="confirmRow" class="quick-paste-transfer quick-paste-confirm">
+      <span class="quick-paste-transfer-icon" aria-hidden="true"><Download :size="25" /></span>
       <h2 class="quick-paste-transfer-title">{{ t("这个文件较大") }}</h2>
       <p class="quick-paste-transfer-name">{{ oneLine(previewLabel(confirmRow)) }}</p>
       <p v-if="confirmSize > 0" class="quick-paste-note">
@@ -941,7 +1025,7 @@ onUnmounted(() => {
       </p>
       <p v-else class="quick-paste-note">{{ t("粘贴前需要先从另一台设备传输，可能要用上一会儿。继续？") }}</p>
       <div class="quick-paste-transfer-actions">
-        <button class="primary" type="button" @click="confirmLarge">{{ t("继续取回") }}</button>
+        <button ref="confirmAction" class="primary" type="button" @click="confirmLarge">{{ t("继续取回") }}</button>
         <button type="button" @click="cancelConfirm">{{ t("取消") }}</button>
       </div>
       <p class="quick-paste-transfer-hint note">{{ t("Enter 继续 · Esc 关闭") }}</p>
@@ -952,7 +1036,8 @@ onUnmounted(() => {
         <Search :size="17" />
         <input ref="searchInput" v-model="query" type="search" autofocus
           :aria-label="t('搜索剪贴板历史')" :placeholder="t('搜索剪贴板历史…')"
-          aria-controls="quick-paste-list" :disabled="busy" />
+          aria-controls="quick-paste-list"
+          :aria-activedescendant="visibleRows.length ? `quick-paste-row-${selected}` : undefined" :disabled="busy" />
         <button v-if="query" type="button" class="search-clear" :aria-label="t('清除搜索')"
           :title="t('清除搜索')" @click.prevent="clearQuery"><X :size="14" /></button>
       </label>
@@ -977,8 +1062,8 @@ onUnmounted(() => {
       </div>
       <!-- The second row of controls: order, then how far back, then which
            machine.  Sort is the host's (see `quickPasteList`); the other two
-           narrow this page here, so their labels stay one word each and the
-           device list is a select rather than a row of chips that would grow
+           narrow the loaded rows here, so their labels stay one word each and
+           the device list is a select rather than a row of chips that would grow
            with every paired machine. -->
       <div class="quick-paste-filters">
         <button type="button" class="chip quick-paste-chip quick-paste-sort"
@@ -1008,29 +1093,40 @@ onUnmounted(() => {
            failure sits above it, because the clipboard already holds the clip and
            the row the reader chose is still there to try again.  The retry is a
            new read, which is the only thing that can fix the first kind. -->
-      <template v-if="failed">
-        <p class="quick-paste-note quick-paste-error" role="alert">{{ failed }}</p>
-        <div class="quick-paste-transfer-actions">
-          <button type="button" @click="searchNow">{{ t("重试") }}</button>
-        </div>
-      </template>
+      <div v-if="failed" class="quick-paste-empty quick-paste-empty--error" role="alert">
+        <span class="quick-paste-empty-icon" aria-hidden="true"><AlertCircle :size="27" /></span>
+        <p class="quick-paste-empty-title">{{ t("读取剪贴板历史失败") }}</p>
+        <p class="quick-paste-note quick-paste-error">{{ failed }}</p>
+        <button type="button" @click="searchNow"><RefreshCw :size="14" aria-hidden="true" />{{ t("重试") }}</button>
+      </div>
       <p v-else-if="pasteError" class="quick-paste-note quick-paste-error" role="alert">{{ pasteError }}</p>
-      <p v-if="busy" class="quick-paste-note" role="status">{{ t("正在粘贴…") }}</p>
-      <p v-else-if="loading" class="quick-paste-note" role="status">{{ t("正在搜索…") }}</p>
+      <p v-if="busy" class="quick-paste-note quick-paste-pasting" role="status">
+        <LoaderCircle class="spinning" :size="15" aria-hidden="true" />{{ t("正在粘贴…") }}
+      </p>
+      <p v-else-if="loading" class="quick-paste-loading" role="status">
+        <LoaderCircle class="spinning" :size="22" aria-hidden="true" />{{ t("正在搜索…") }}
+      </p>
       <ul v-if="!failed && visibleRows.length" id="quick-paste-list" ref="listEl" class="quick-paste-list"
-        role="listbox" :aria-label="t('剪贴板历史')">
+        role="listbox" :aria-label="t('剪贴板历史')" @scroll="onListScroll">
         <li v-for="(row, index) in visibleRows" :id="`quick-paste-row-${index}`" :key="row.id"
           class="quick-paste-row" :class="{ 'quick-paste-row--selected': index === selected, 'quick-paste-row--folder': isRemoteFolderRow(row) }"
           role="option" :aria-selected="index === selected"
           @mouseenter="selected = index; onRowEnter(row, $event)" @mousemove="onRowMove"
-          @mouseleave="cancelHover" @click="pickOnClick(index, $event)">
+          @mouseleave="onRowLeave" @click="pickOnClick(index, $event)">
           <span v-if="thumbFor(row)" class="quick-paste-glyph quick-paste-glyph--image">
             <img :src="thumbFor(row)" alt="" draggable="false" loading="lazy" />
           </span>
-          <span v-else class="quick-paste-glyph" aria-hidden="true">{{ kindGlyph(row) }}</span>
+          <span v-else class="quick-paste-glyph" aria-hidden="true">
+            <component :is="rowIcon(row)" :size="17" :stroke-width="1.8" />
+          </span>
           <span class="quick-paste-body">
             <span class="quick-paste-text">{{ oneLine(previewLabel(row)) }}</span>
-            <span class="quick-paste-meta">{{ rowMeta(row) }}</span>
+            <span class="quick-paste-meta">
+              <span class="quick-paste-type">{{ rowTypeLabel(row) }}</span>
+              <span v-if="row.pinned" class="quick-paste-pin" :title="t('已置顶')" role="img" :aria-label="t('已置顶')"><Pin :size="11" /></span>
+              <span v-if="row.source_name" class="quick-paste-source">{{ row.source_name }}</span>
+              <time class="quick-paste-time">{{ shortTime(row.timestamp) }}</time>
+            </span>
             <!-- A file still on the other machine: pasting it starts the fetch,
                  and the row says so before the key is pressed. -->
             <span v-if="isRemoteFileRow(row)" class="quick-paste-remote">
@@ -1039,19 +1135,30 @@ onUnmounted(() => {
                 : t("来自 {name} · 粘贴时取回", { name: remoteSource(row) }) }}
             </span>
           </span>
+          <span class="quick-paste-row__action" aria-hidden="true"><CornerDownLeft :size="15" /></span>
         </li>
       </ul>
-      <div v-if="!failed && !loading && !visibleRows.length" class="quick-paste-empty" role="status">
+      <div v-if="!failed && hasMore" class="quick-paste-more">
+        <button type="button" :disabled="loadingMore || busy" @mousedown.prevent @click="loadMore">
+          {{ loadingMore ? t("正在加载…") : moreFailed ? t("重试") : t("加载更多历史记录") }}
+        </button>
+        <span v-if="moreFailed" class="quick-paste-note quick-paste-error" role="alert">{{ moreFailed }}</span>
+      </div>
+      <div v-if="!failed && !loading && !hasMore && !visibleRows.length" class="quick-paste-empty" role="status">
+        <span class="quick-paste-empty-icon" aria-hidden="true"><component :is="emptyIcon" :size="27" /></span>
         <p class="quick-paste-empty-title">{{ emptyTitle }}</p>
         <p class="quick-paste-note">{{ emptyHint }}</p>
       </div>
       <footer class="quick-paste-footer">
-        <span>{{ t("↑↓ 选择") }}</span>
-        <span>{{ selectedIsFolder ? t("Enter 粘贴文件夹") : t("Enter 粘贴") }}</span>
-        <span v-if="selectedIsFolder">{{ t("Shift+Enter 压缩包") }}</span>
-        <span v-else>{{ t("Shift+Enter 纯文本粘贴") }}</span>
-        <span>{{ t("Esc 关闭") }}</span>
-        <span>{{ t("单击粘贴") }}</span>
+        <span class="quick-paste-footer__item">{{ t("↑↓ 选择") }}</span>
+        <span class="quick-paste-footer__item quick-paste-footer__item--primary">
+          {{ selectedIsFolder ? t("Enter 粘贴文件夹") : t("Enter 粘贴") }}
+        </span>
+        <span class="quick-paste-footer__item">
+          {{ selectedIsFolder ? t("Shift+Enter 压缩包") : t("Shift+Enter 纯文本粘贴") }}
+        </span>
+        <span class="quick-paste-footer__item">{{ t("Esc 关闭") }}</span>
+        <span class="quick-paste-footer__item quick-paste-footer__item--pointer">{{ t("单击粘贴") }}</span>
       </footer>
       <!-- The pointer's own card: follows it over an image row, so the row can
            be recognised without leaving the keyboard's list.  Pointer-events

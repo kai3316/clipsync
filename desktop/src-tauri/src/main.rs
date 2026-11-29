@@ -3449,8 +3449,15 @@ async fn quick_paste_list(
     kind: String,
     limit: u32,
     sort: Option<String>,
+    offset: u32,
 ) -> Result<Value, BridgeError> {
     authorize_quick_paste(&window)?;
+    if offset > 1_000_000 {
+        return Err(BridgeError::new(
+            "VALIDATION_ERROR",
+            "Invalid history offset",
+        ));
+    }
     let query: String = query.chars().take(512).collect();
     let kind = match kind.as_str() {
         "text" | "image" | "file" | "link" | "all" => kind,
@@ -3465,7 +3472,7 @@ async fn quick_paste_list(
         .await?
         .call(
             "history.list",
-            json!({"query": query, "offset": 0, "limit": limit, "kind": kind, "sort": sort}),
+            json!({"query": query, "offset": offset, "limit": limit, "kind": kind, "sort": sort}),
         )
         .await
 }

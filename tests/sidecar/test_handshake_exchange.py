@@ -22,6 +22,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from internal.security.handshake import (  # noqa: E402
+    HANDSHAKE_VERSION,
     PROOF_VERSION,
     decode_identity,
     encode_identity,
@@ -232,8 +233,8 @@ class TestTheVersionSurvivesTheExchange:
     def test_both_sides_learn_the_other_version(self, tmp_path):
         victim, peer = paired_pair(tmp_path)
         accepted, dialed = run_exchange(victim, peer)
-        assert accepted["peer_version"] == PROOF_VERSION
-        assert dialed["peer_version"] == PROOF_VERSION
+        assert accepted["peer_version"] == HANDSHAKE_VERSION
+        assert dialed["peer_version"] == HANDSHAKE_VERSION
 
     def test_a_frame_without_the_field_reads_as_version_zero(self, tmp_path):
         """An older build sends no version line at all, and that is version 0."""
@@ -263,7 +264,7 @@ class TestTheVersionSurvivesTheExchange:
         source = (
             Path(__file__).resolve().parents[2] / "internal" / "security" / "handshake.py"
         ).read_text(encoding="utf-8")
-        assert source.count("version=PROOF_VERSION") >= 3, (
+        assert source.count("version=HANDSHAKE_VERSION") >= 3, (
             "not every frame the exchange sends declares the version"
         )
 

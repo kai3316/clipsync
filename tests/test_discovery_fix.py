@@ -14,6 +14,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,15 +25,18 @@ from zeroconf.const import _TYPE_PTR  # noqa: E402
 from internal.transport import discovery as discovery_module  # noqa: E402
 from internal.transport.discovery import Discovery  # noqa: E402
 from tests.test_discovery import (  # noqa: E402
+    deliver,
     fast_addresses,
     goes_silent,
     outlives_the_stale_window,
+    pointer,
     rig,
     service,
     sighting,
 )
 
 # ── Test doubles ────────────────────────────────────────────────────────
+
 
 class FakeZeroconf:
     """Just enough of a ``Zeroconf`` to register, unregister and browse."""
@@ -104,14 +108,13 @@ def wire(monkeypatch):
     """
 
     def _wire(addresses=("192.168.1.5",)):
-        monkeypatch.setattr(
-            discovery_module, "get_all_local_addresses", lambda: list(addresses)
-        )
+        monkeypatch.setattr(discovery_module, "get_all_local_addresses", lambda: list(addresses))
         monkeypatch.setattr(
             discovery_module,
             "_get_local_address",
             lambda: addresses[0] if addresses else "127.0.0.1",
         )
+        monkeypatch.setattr(discovery_module, "_local_ipv6_endpoints", lambda: [])
         monkeypatch.setattr(discovery_module, "_adapter_kinds", lambda: {})
         monkeypatch.setattr(discovery_module, "_virtual_addresses", lambda: frozenset())
         monkeypatch.setattr(discovery_module, "_local_network_prefixes", lambda: {})
@@ -182,9 +185,10 @@ def test_a_round_that_answered_nobody_keeps_a_cached_peer_as_stale():
     subject._presence_round()
 
     assert lost == [], "a round that heard nobody reported a device it still lists"
-    assert subject._known_peers and subject._known_peers[
-        Discovery._hash_device_id("peer-2")
-    ]["stale"] is True
+    assert (
+        subject._known_peers
+        and subject._known_peers[Discovery._hash_device_id("peer-2")]["stale"] is True
+    )
     outlives_the_stale_window(subject)
     subject._presence_round()
     assert lost == [Discovery._hash_device_id("peer-2")]
@@ -287,6 +291,28 @@ def test_a_rebuild_that_does_not_help_waits_longer_next_time(monkeypatch):
     assert len(rebuilt) == 2
 
 
+def test_repeated_query_send_failures_rebuild_even_without_peer_evidence():
+    """A query that raises never reaches the network, so silence cannot prove a peer left."""
+    subject, _found, _lost, _answering = rig({})
+    rebuilt: list[str] = []
+    subject._restart_zeroconf = lambda reason="": rebuilt.append(reason)
+
+    def fail_to_ask(_outgoing):
+        raise OSError("bad adapter")
+
+    subject._zc.send = fail_to_ask
+    rounds = discovery_module.BROWSE_REBUILD_AFTER_EMPTY_ROUNDS
+    for _ in range(rounds - 1):
+        subject._presence_round()
+    assert rebuilt == [], "one failed send rebuilt the sockets"
+
+    subject._presence_round()
+    assert rebuilt == ["repeated mDNS query send failures"]
+    for _ in range(rounds):
+        subject._presence_round()
+    assert len(rebuilt) == 1, "a persistent failure bypassed the rebuild cooldown"
+
+
 def test_a_peer_answering_again_shortens_the_next_rebuild_wait():
     """The backoff is a failure streak, not a permanent slow-down."""
     subject, found, lost, answering = rig({"Kitchen-9f2a": "peer-2"})
@@ -324,9 +350,7 @@ def test_a_network_that_emptied_is_not_rebuilt_forever():
     with subject._heard_lock:
         subject._heard.clear()
     with subject._lock:
-        subject._last_peer_seen_at -= (
-            discovery_module.PEER_MEMORY_SECONDS + 3600.0
-        )
+        subject._last_peer_seen_at -= discovery_module.PEER_MEMORY_SECONDS + 3600.0
 
     for _ in range(discovery_module.BROWSE_REBUILD_AFTER_EMPTY_ROUNDS * 2):
         subject._presence_round()
@@ -395,15 +419,14 @@ def test_a_hidden_device_is_not_advertised_again_by_a_presence_round(monkeypatch
     subject = a_discovery(monkeypatch)
     subject._browser = FakeBrowser()
     subject._browse_since = discovery_module.time.monotonic()
-    subject._service_info = SimpleNamespace(
-        name="Desktop-4c1d._clipsync._tcp.local."
-    )
+    subject._service_info = SimpleNamespace(name="Desktop-4c1d._clipsync._tcp.local.")
 
     subject.stop_advertising()
     assert subject.is_advertising is False
     assert subject._advertise_wanted is False
 
     published: list[int] = []
+    publish = subject._publish
     subject._publish = lambda: published.append(1) or True
     for _ in range(discovery_module.DISCOVERY_STATE_EVERY_ROUNDS + 1):
         subject._presence_round()
@@ -412,6 +435,7 @@ def test_a_hidden_device_is_not_advertised_again_by_a_presence_round(monkeypatch
     assert subject.is_advertising is False
 
     # Showing it again is the user's call, and it works.
+    subject._publish = publish
     subject.start_advertising()
     assert subject.is_advertising is True
 
@@ -449,9 +473,7 @@ def test_a_network_change_does_not_re_enable_what_the_user_turned_off(monkeypatc
     fresh, _addresses = wire()
     subject = a_discovery(monkeypatch)
     subject._browser = FakeBrowser()
-    subject._service_info = SimpleNamespace(
-        name="Desktop-4c1d._clipsync._tcp.local."
-    )
+    subject._service_info = SimpleNamespace(name="Desktop-4c1d._clipsync._tcp.local.")
 
     subject.stop_advertising()
     subject.stop_browsing()
@@ -474,6 +496,268 @@ def test_a_network_change_resumes_the_halves_that_were_wanted(monkeypatch, wire)
     assert subject.is_advertising is True, "the rebuild left the device unadvertised"
     assert subject.is_browsing is True, "the rebuild left the browse closed"
     assert fresh, "no fresh Zeroconf instance was built"
+
+
+def start_thread(target):
+    """Run a worker and retain its exception for the asserting thread."""
+    errors = []
+
+    def run():
+        try:
+            target()
+        except BaseException as exc:  # pytest must see worker failures too
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+def finish_thread(thread, errors):
+    thread.join(5)
+    assert not thread.is_alive(), "discovery worker did not finish"
+    assert not errors, errors
+
+
+def blocking_registration(subject):
+    """Hold the first register_service() call at a deterministic event barrier."""
+    entered = threading.Event()
+    release = threading.Event()
+    attempts = []
+    original = subject._zc.register_service
+
+    def register(info, **kwargs):
+        attempts.append(info)
+        if len(attempts) == 1:
+            entered.set()
+            assert release.wait(5), "test did not release registration"
+        original(info, **kwargs)
+
+    subject._zc.register_service = register
+    return entered, release, attempts
+
+
+# ── Discovery lifecycle: late registrations and rebuilds ─────────────────
+
+
+def test_hide_during_blocking_registration_discards_the_late_service(monkeypatch, wire):
+    fast_addresses(monkeypatch)
+    subject = a_discovery(monkeypatch)
+    entered, release, attempts = blocking_registration(subject)
+    thread, errors = start_thread(subject.start_advertising)
+    try:
+        assert entered.wait(5), "registration never reached zeroconf"
+        subject.stop_advertising()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert len(attempts) == 1
+    assert subject._zc.unregistered == attempts, "the late registration stayed visible"
+    assert subject._advertise_wanted is False
+    assert subject.is_advertising is False
+    assert subject.is_registering is False
+
+
+def test_show_during_blocking_registration_retries_the_new_intent(monkeypatch, wire):
+    fast_addresses(monkeypatch)
+    subject = a_discovery(monkeypatch)
+    entered, release, attempts = blocking_registration(subject)
+    thread, errors = start_thread(subject.start_advertising)
+    try:
+        assert entered.wait(5), "registration never reached zeroconf"
+        subject.stop_advertising()
+        subject.start_advertising()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert len(attempts) == 2, "hide/show left the newest visible intent unregistered"
+    assert subject._zc.unregistered == [attempts[0]]
+    assert subject._service_info is attempts[1]
+    assert subject.is_advertising is True
+    assert subject.is_registering is False
+
+
+def test_rebuild_does_not_restore_intent_disabled_during_construction(monkeypatch, wire):
+    fast_addresses(monkeypatch)
+    fresh, _addresses = wire()
+    subject = a_discovery(monkeypatch)
+    old = subject._zc
+    subject._browser = FakeBrowser()
+    subject._service_info = SimpleNamespace(name="Desktop._clipsync._tcp.local.")
+    entered = threading.Event()
+    release = threading.Event()
+    factory = discovery_module.Zeroconf
+
+    def slow_factory():
+        zc = factory()
+        entered.set()
+        assert release.wait(5), "test did not release Zeroconf construction"
+        return zc
+
+    monkeypatch.setattr(discovery_module, "Zeroconf", slow_factory)
+    thread, errors = start_thread(lambda: subject._restart_zeroconf("a sleep/wake"))
+    try:
+        assert entered.wait(5), "rebuild never reached Zeroconf construction"
+        subject.stop_advertising()
+        subject.stop_browsing()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert old.closed is True
+    assert fresh[-1].registered == [], "rebuild re-exposed a hidden device"
+    assert fresh[-1].listeners == [], "rebuild re-opened a paused browse"
+    assert subject.is_advertising is False
+    assert subject.is_browsing is False
+
+
+def test_stop_during_rebuild_construction_closes_the_unused_sockets(monkeypatch, wire):
+    fast_addresses(monkeypatch)
+    fresh, _addresses = wire()
+    subject = a_discovery(monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    factory = discovery_module.Zeroconf
+
+    def slow_factory():
+        zc = factory()
+        entered.set()
+        assert release.wait(5), "test did not release Zeroconf construction"
+        return zc
+
+    monkeypatch.setattr(discovery_module, "Zeroconf", slow_factory)
+    thread, errors = start_thread(lambda: subject._restart_zeroconf("a sleep/wake"))
+    try:
+        assert entered.wait(5), "rebuild never reached Zeroconf construction"
+        subject.stop()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert subject._zc is None
+    assert fresh[-1].closed is True, "stop left the late replacement open"
+    assert fresh[-1].registered == []
+    assert fresh[-1].listeners == []
+
+
+def test_rebuild_honors_intent_enabled_during_construction(monkeypatch, wire):
+    fast_addresses(monkeypatch)
+    fresh, _addresses = wire()
+    subject = a_discovery(monkeypatch)
+    subject.stop_advertising()
+    subject.stop_browsing()
+    entered = threading.Event()
+    release = threading.Event()
+    factory = discovery_module.Zeroconf
+
+    def slow_factory():
+        zc = factory()
+        entered.set()
+        assert release.wait(5), "test did not release Zeroconf construction"
+        return zc
+
+    monkeypatch.setattr(discovery_module, "Zeroconf", slow_factory)
+    thread, errors = start_thread(lambda: subject._restart_zeroconf("an address change"))
+    try:
+        assert entered.wait(5), "rebuild never reached Zeroconf construction"
+        subject.start_advertising()
+        subject.start_browsing()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert len(fresh[-1].registered) == 1, "the new visible intent was lost"
+    assert len(fresh[-1].listeners) == 1, "the new browse intent was lost"
+    assert subject.is_advertising is True
+    assert subject.is_browsing is True
+
+
+def test_a_presence_round_cannot_apply_an_old_browse_snapshot(monkeypatch):
+    fast_addresses(monkeypatch)
+    subject = service()
+    asked = threading.Event()
+    release = threading.Event()
+
+    class BlockingSettle:
+        def wait(self, timeout):
+            if timeout == discovery_module.SCAN_SETTLE_SECONDS:
+                asked.set()
+                assert release.wait(5), "test did not release the settle window"
+            return False
+
+        def is_set(self):
+            return False
+
+    subject._zc = SimpleNamespace(send=lambda _message: None)
+    subject._browser = FakeBrowser()
+    subject._netmon_stop = BlockingSettle()
+    subject._answered_since = 123.0
+    subject._heard["Peer._clipsync._tcp.local."] = 456.0
+    handled = []
+    subject._handle_service_added = lambda *args, **kwargs: handled.append((args, kwargs))
+    thread, errors = start_thread(subject._presence_round)
+    try:
+        assert asked.wait(5), "presence round never reached its settle window"
+        with subject._lock:
+            subject._zc = object()
+            subject._browse_generation += 1
+            subject._answered_since = 789.0
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert handled == [], "an old browse refreshed peers after it was replaced"
+    assert subject._answered_since == 789.0, "an old round moved the new answer watermark"
+
+
+def test_a_sweep_cannot_lose_a_peer_that_answers_during_link_check():
+    subject, _found, lost, answering = rig({"Kitchen-9f2a": "peer-2"})
+    peer = Discovery._hash_device_id("peer-2")
+    subject._presence_round()
+    goes_silent(subject, answering)
+    with subject._lock:
+        subject._browse_since = discovery_module.time.monotonic() - (
+            discovery_module.PRESENCE_TIMEOUT_SECONDS + 1
+        )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_link_check(_pid):
+        entered.set()
+        assert release.wait(5), "test did not release the link check"
+        return False
+
+    subject.set_link_checker(slow_link_check)
+    thread, errors = start_thread(lambda: subject._sweep_presence(answered_round=True))
+    try:
+        assert entered.wait(5), "sweep never reached the link check"
+        with subject._heard_lock:
+            subject._heard["Kitchen-9f2a._clipsync._tcp.local."] = discovery_module.time.monotonic()
+    finally:
+        release.set()
+
+    finish_thread(thread, errors)
+    assert lost == [], "a stale silence snapshot overruled the fresh answer"
+    assert peer in subject._known_peers
+
+
+def test_presence_stamp_cache_is_bounded_and_refreshes_arrival_order(monkeypatch):
+    monkeypatch.setattr(discovery_module, "_MAX_HEARD_SERVICES", 3)
+    subject = service()
+    now = 1_000_000.0
+    for index in range(4):
+        deliver(subject, now, [pointer(f"Peer-{index}", now)])
+
+    assert len(subject._heard) == 3
+    assert "Peer-0" not in subject._heard
+    assert "Peer-3" in subject._heard
+
+    # A refresh moves Peer-1 to the newest end; Peer-2 is now the eviction.
+    deliver(subject, now + 1, [pointer("Peer-1", now + 1)])
+    deliver(subject, now + 2, [pointer("Peer-4", now + 2)])
+    assert set(subject._heard) == {"Peer-1", "Peer-3", "Peer-4"}
 
 
 def test_state_transitions_are_reported_to_the_callback(monkeypatch, wire):
@@ -641,10 +925,7 @@ def test_an_address_record_is_decoded_by_its_length():
 def test_a_link_local_ipv6_loses_to_a_global_one():
     """Both are dialable in principle; only one needs no scope id."""
     pick = discovery_module._pick_best_address
-    assert (
-        pick(["fe80::1", "2001:db8::5"], "192.168.1.5", frozenset(), 24)
-        == "2001:db8::5"
-    )
+    assert pick(["fe80::1", "2001:db8::5"], "192.168.1.5", frozenset(), 24) == "2001:db8::5"
 
 
 # ── 中-14: the browser cache, not "ever had a peer" ────────────────────
@@ -743,9 +1024,7 @@ def test_a_subnet_larger_than_24_picks_the_peer_on_that_subnet(monkeypatch):
     dialled the unreachable interface every time.  With the real netmask the
     second one is on-link and ranks first.
     """
-    monkeypatch.setattr(
-        discovery_module, "_local_network_prefixes", lambda: {"10.5.1.10": 16}
-    )
+    monkeypatch.setattr(discovery_module, "_local_network_prefixes", lambda: {"10.5.1.10": 16})
     monkeypatch.setattr(discovery_module, "_route_source", lambda _ip: "10.5.1.10")
 
     chosen = discovery_module._pick_best_address(["10.4.2.30", "10.5.9.20"], "10.5.1.10")
@@ -755,14 +1034,10 @@ def test_a_subnet_larger_than_24_picks_the_peer_on_that_subnet(monkeypatch):
 
 def test_a_24_network_still_matches_itself(monkeypatch):
     """The ordinary case, pinned: the real mask must not change it."""
-    monkeypatch.setattr(
-        discovery_module, "_local_network_prefixes", lambda: {"192.168.31.250": 24}
-    )
+    monkeypatch.setattr(discovery_module, "_local_network_prefixes", lambda: {"192.168.31.250": 24})
     monkeypatch.setattr(discovery_module, "_route_source", lambda _ip: None)
 
-    chosen = discovery_module._pick_best_address(
-        ["10.8.0.2", "192.168.31.238"], "192.168.31.250"
-    )
+    chosen = discovery_module._pick_best_address(["10.8.0.2", "192.168.31.238"], "192.168.31.250")
 
     assert chosen == "192.168.31.238"
 
@@ -788,9 +1063,7 @@ def test_a_peer_whose_platform_changed_is_reported_again(monkeypatch):
         *sighting({b"device_id_hash": hashed, b"app": b"tauri", b"os": b"darwin"})
     )
     subject._handle_service_added(
-        *sighting(
-            {b"device_id_hash": hashed, b"app": b"companion", b"os": b"windows"}
-        )
+        *sighting({b"device_id_hash": hashed, b"app": b"companion", b"os": b"windows"})
     )
 
     assert len(registered) == 2, "the platform change was read as no change"
@@ -808,9 +1081,7 @@ def test_tunnel_addresses_are_not_broadcast_while_a_wire_exists():
     the tunnel still advertises it, because the alternative is nothing.
     """
     kinds = {"192.168.1.5": "wifi", "10.8.0.7": "virtual"}
-    assert discovery_module._advertisable(
-        ["10.8.0.7", "192.168.1.5"], kinds
-    ) == ["192.168.1.5"]
+    assert discovery_module._advertisable(["10.8.0.7", "192.168.1.5"], kinds) == ["192.168.1.5"]
     assert discovery_module._advertisable(["10.8.0.7"], kinds) == ["10.8.0.7"]
 
 
@@ -823,7 +1094,6 @@ def test_the_rebuild_log_names_its_own_reason(monkeypatch, caplog):
 
     lines = [record.getMessage() for record in caplog.records]
     assert any(
-        "Rebuilt mDNS sockets after a browse that stopped hearing answers" in line
-        for line in lines
+        "Rebuilt mDNS sockets after a browse that stopped hearing answers" in line for line in lines
     ), lines
     assert not any("after a network change" in line for line in lines), lines

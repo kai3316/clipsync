@@ -174,6 +174,9 @@ export interface HistoryItem {
   timestamp: number;
   preview: string;
   content_type: string;
+  /** Stable identity of the copied content, used only to collapse adjacent
+   *  duplicate rows in the display.  It contains no payload or file path. */
+  content_key?: string;
   pinned: boolean;
   /** Name of the device the clip synced from — this one, a peer, or the phone. */
   source_name: string;

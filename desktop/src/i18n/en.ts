@@ -48,6 +48,8 @@ export const EN: Record<string, string> = {
   "无法写入本机剪贴板，同步的内容没有粘贴过来。":
     "Could not write to this machine's clipboard, so the synced content is not there to paste.",
   "剪贴板内容太大，本次同步已跳过。": "The clipboard was too large and this sync was skipped.",
+  "剪贴板未能同步到所有目标设备，请检查连接后重试。":
+    "The clipboard did not sync to every target device. Check the connections and try again.",
   "历史记录写入失败，本机磁盘可能已满。":
     "Writing to the history failed — this machine's disk may be full.",
   "配对请求没有发出去，请确认设备仍在同一网络。":
@@ -560,6 +562,7 @@ export const EN: Record<string, string> = {
   "查看详情": "View Details",
   "复制设备 ID": "Copy Device ID",
   "复制文件名": "Copy file name",
+  "复制消息": "Copy message",
   "复制文件路径": "Copy file path",
   "重命名": "Rename",
   "重命名设备": "Rename device",
@@ -616,6 +619,8 @@ export const EN: Record<string, string> = {
   "批量置顶": "Pin selected",
   "批量取消置顶": "Unpin selected",
   "合并推送到电脑": "Merge and push to desktop",
+  "正在合并…": "Merging…",
+  "正在合并 {count} 条…": "Merging {count} clips…",
   "已合并推送 {count} 条到本机剪贴板": "Merged and pushed {count} clips to this machine's clipboard",
   "没有可合并的记录": "Nothing to merge",
   "合并后内容过长，无法推送": "The merged clips are too long to push",
@@ -642,10 +647,10 @@ export const EN: Record<string, string> = {
   "请输入要推送的文本": "Enter the text to push",
   "文本会写入本机剪贴板；同步开启时会同时发送到所有设备。":
     "The text is written to this device's clipboard and, with sync on, sent to all devices.",
-  "已推送到本机剪贴板并同步到所有设备":
-    "Pushed to the local clipboard and synced to all devices",
-  "已推送到本机剪贴板（同步未开启，未广播）":
-    "Pushed to the local clipboard (sync is off, so it was not broadcast)",
+  "已推送到本机剪贴板并提交同步":
+    "Pushed to the local clipboard and submitted for sync",
+  "已推送到本机剪贴板（未同步到其他设备）":
+    "Pushed to the local clipboard (not synced to other devices)",
   "发送网址": "Send URL",
   "发送网址不可用": "Sending a URL is unavailable",
   "没有已连接的设备可以发送。": "No connected devices to send to.",
@@ -750,8 +755,10 @@ export const EN: Record<string, string> = {
   "（只能浏览）": " (browse only)",
   "该设备版本过旧，只能浏览，不能作为迁移来源": "That device runs an older version; its files can be browsed but not migrated from",
   "选择一个会话": "Choose a conversation",
+  "正在读取聊天…": "Loading conversations…",
   "或者点左边的设备，开始一段新对话。": "Or pick a device on the left to start a new one.",
   "暂无聊天会话": "No conversations",
+  "正在读取会话…": "Loading sessions…",
   // The three empty states that used to say 暂无 and stop: each now names what
   // the page is for and offers the one action that fills it.
   "去设备页": "Go to devices",
@@ -762,6 +769,7 @@ export const EN: Record<string, string> = {
   "把这个文件发给一台已配对的设备，收发的每一笔都会记在这里。":
     "Send a file to a paired device — every transfer in and out is recorded here.",
   "暂无消息": "No messages",
+  "正在读取消息…": "Loading messages…",
   "还没有消息": "No messages yet",
   "系统消息": "System message",
   "聊天消息": "Chat messages",
@@ -851,6 +859,8 @@ export const EN: Record<string, string> = {
   "打开文件": "Open file",
   "无法打开所在文件夹": "Could not open the containing folder",
   "无法读取传输状态": "Could not load transfer status",
+  "正在读取传输状态…": "Loading transfer status…",
+  "正在读取传输历史…": "Loading transfer history…",
   "暂无传输记录": "No transfers",
   "暂无进行中的传输": "No transfers in progress",
   "进行中的传输": "Transfers in progress",
@@ -897,8 +907,11 @@ export const EN: Record<string, string> = {
   // ── Favorites ────────────────────────────────────────────────────────
   "搜索收藏": "Search favorites",
   "刷新收藏": "Refresh favorites",
-  "正在读取收藏": "Loading favorites",
+  "正在读取收藏…": "Loading favorites…",
   "暂无收藏": "No favorites",
+  "没有符合当前筛选条件的收藏": "No favorites match the current filters",
+  "换个分组或清除筛选条件试试。": "Try another group or clear the filters.",
+  "清除筛选": "Clear filters",
   "收藏库暂不可用": "Favorites are unavailable",
   "收藏条目": "Favorites",
   // The page's two tabs: the library, and the editor opened out of it.
@@ -1704,6 +1717,8 @@ export const EN: Record<string, string> = {
   "搜索范围": "Search scope",
   "输入关键词，在剪贴板历史和收藏里一起找。": "Type a word to look through the clipboard history and the favorites.",
   "正在搜索…": "Searching…",
+  "正在加载…": "Loading…",
+  "加载更多历史记录": "Load more history",
   "搜索失败，请重试": "Search failed. Try again.",
   "没有找到“{query}”": 'Nothing found for "{query}"',
   "找到 {count} 条": "Found {count}",
@@ -1725,6 +1740,7 @@ export const EN: Record<string, string> = {
   // Field-level errors on the settings form: the box is marked and the sentence
   // sits under it, instead of the value being clamped into something the reader
   // did not type.  See U51/U52.
+  "设备名称不能留空。": "The device name cannot be empty.",
   "TCP 端口要填 1024–65535 之间的整数；1024 以下留给系统。":
     "The TCP port must be a whole number from 1024 to 65535; anything lower is reserved for the system.",
   "数据目录要填绝对路径（例如 D:/ClipSync）；留空则用默认位置。":
@@ -2064,6 +2080,9 @@ export const EN: Record<string, string> = {
   "非文件类单条大小上限": "Size limit per non-file clip",
   "单位 MB，0 表示不限制；只计算文本、图片、链接这类非文件内容。":
     "In MB; 0 means no limit. Only non-file content — text, images and links — counts toward it.",
+  "剪贴板同步大小上限": "Clipboard sync size limit",
+  "单位 MB，范围 1–64；超过 10 MB 会自动分块。此上限独立于采集上限；要同步大于 8 MB 的内容，还需同时提高“非文件类单条大小上限”。旧版设备最多接收 10 MB。":
+    "In MB, from 1 to 64; content over 10 MB is chunked automatically. This limit is separate from capture: to sync more than 8 MB, also raise “Size limit per non-file clip”. Older devices accept at most 10 MB.",
   "来源应用排除": "Excluded source applications",
   "来源应用排除列表": "Excluded source applications list",
   "每行一个子串": "One substring per line",

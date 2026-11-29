@@ -13,6 +13,7 @@
  * column, where a 310px placeholder would be a hole in a list of rows.
  */
 import type { Component } from "vue";
+import { LoaderCircle } from "@lucide/vue";
 
 withDefaults(defineProps<{
   icon?: Component;
@@ -22,6 +23,7 @@ withDefaults(defineProps<{
   action?: string;
   secondary?: string;
   disabled?: boolean;
+  loading?: boolean;
   size?: "page" | "inset";
 }>(), { size: "page" });
 
@@ -29,7 +31,12 @@ const emit = defineEmits<{ action: []; secondary: [] }>();
 </script>
 
 <template>
-  <div class="empty" :class="size === 'page' ? 'empty--page' : undefined">
+  <div v-if="loading" class="empty empty--loading" :class="size === 'page' ? 'empty--page' : undefined" role="status" aria-live="polite">
+    <LoaderCircle :size="size === 'page' ? 28 : 24" class="spinning" aria-hidden="true" />
+    <h2>{{ title }}</h2>
+    <p v-if="description" class="note">{{ description }}</p>
+  </div>
+  <div v-else class="empty" :class="size === 'page' ? 'empty--page' : undefined">
     <component :is="icon" v-if="icon" :size="size === 'page' ? 36 : 30" />
     <h2>{{ title }}</h2>
     <p v-if="description" class="note">{{ description }}</p>

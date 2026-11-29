@@ -529,9 +529,8 @@ def _pb_set_data_for_type(uti: bytes, data: bytes) -> bool:
                 ctypes.c_void_p,
                 ctypes.c_void_p,
             ]
-            objc.objc_msgSend.restype = ctypes.c_void_p
-            objc.objc_msgSend(pb, sel_set_data, ns_data, ns_uti)
-            return True
+            objc.objc_msgSend.restype = ctypes.c_bool
+            return bool(objc.objc_msgSend(pb, sel_set_data, ns_data, ns_uti))
         except Exception:
             logger.debug("_pb_set_data_for_type(%s) failed", uti, exc_info=True)
             return False
@@ -959,9 +958,9 @@ class _ClipboardReader(ClipboardReader):
                     "-e",
                     "repeat with f in (the clipboard as list)",
                     "-e",
-                    'try',
+                    "try",
                     "-e",
-                    'set out to out & (f as text) & linefeed',
+                    "set out to out & (f as text) & linefeed",
                     "-e",
                     "end try",
                     "-e",
@@ -1036,23 +1035,27 @@ class _ClipboardWriter(ClipboardWriter):
         # Each subprocess call replaces the entire clipboard, so write
         # the most important format (TEXT) last so it survives.
         _TEXT_LAST = {ContentType.TEXT: 1}  # noqa: N806
+        landed = True
+        supported = True
         for fmt_type, data in sorted(
             content.types.items(),
             key=lambda item: _TEXT_LAST.get(item[0], 0),
         ):
             if fmt_type == ContentType.TEXT:
-                self._set_text(data)
+                landed = self._set_text(data) and landed
             elif fmt_type == ContentType.HTML:
-                self._set_html(data)
+                landed = self._set_html(data) and landed
             elif fmt_type == ContentType.RTF:
-                self._set_rtf(data)
+                landed = self._set_rtf(data) and landed
             elif fmt_type == ContentType.IMAGE_PNG:
-                self._set_image(data, content.image_fmt)
+                landed = self._set_image(data, content.image_fmt) and landed
             elif fmt_type == ContentType.FILE:
-                self._set_files(data)
+                landed = self._set_files(data) and landed
             elif fmt_type == ContentType.URL:
-                self._set_url(data)
-        return True
+                landed = self._set_url(data) and landed
+            else:
+                supported = False
+        return landed and supported and bool(content.types)
 
     def _write_atomic(self, content: ClipboardContent) -> bool:
         """Write all formats atomically via ctypes NSPasteboard.
@@ -1067,6 +1070,7 @@ class _ClipboardWriter(ClipboardWriter):
 
         # Build list of (UTI, data) pairs with format conversion.
         write_ops = []
+        incomplete = False
         for fmt_type, data in content.types.items():
             if fmt_type == ContentType.TEXT:
                 write_ops.append((b"public.utf8-plain-text", data))
@@ -1087,6 +1091,7 @@ class _ClipboardWriter(ClipboardWriter):
                         write_ops.append((b"public.png", buf.getvalue()))
                     except Exception:
                         logger.debug("BMP→PNG conversion failed for atomic write")
+                        incomplete = True
                         continue
                 else:
                     write_ops.append((b"public.png", data))
@@ -1112,8 +1117,11 @@ class _ClipboardWriter(ClipboardWriter):
                     write_ops.append((b"public.file-url", encoded))
             elif fmt_type == ContentType.URL:
                 write_ops.append((b"public.url", data))
-            # IMAGE_EMF is Windows-only, skip.
+            else:
+                incomplete = True
 
+        if incomplete:
+            return False
         if not write_ops:
             return False
 
@@ -1121,22 +1129,29 @@ class _ClipboardWriter(ClipboardWriter):
             logger.debug("atomic write: clearContents failed, falling back")
             return False
 
+        written = True
         for uti, fmt_data in write_ops:
             logger.debug("Atomic write: %s (%d bytes)", uti, len(fmt_data))
-            _pb_set_data_for_type(uti, fmt_data)
+            written = _pb_set_data_for_type(uti, fmt_data) and written
+        if not written:
+            logger.debug("atomic write: one or more formats were refused")
+            return False
 
         logger.debug("Atomic multi-format write: %d format(s)", len(write_ops))
         return True
 
-    def _set_text(self, data: bytes):
+    def _set_text(self, data: bytes) -> bool:
         try:
             result = subprocess.run(["pbcopy"], input=data, timeout=2)
             if result.returncode != 0:
                 logger.warning("pbcopy returned non-zero exit code: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("pbcopy write failed", exc_info=True)
+            return False
 
-    def _set_html(self, data: bytes):
+    def _set_html(self, data: bytes) -> bool:
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1148,19 +1163,24 @@ class _ClipboardWriter(ClipboardWriter):
                 tmp_path = f.name
 
             script = f'set the clipboard to (read (POSIX file "{tmp_path}") as «class HTML»)'
-            subprocess.run(
+            result = subprocess.run(
                 ["osascript", "-e", script],
                 capture_output=True,
                 timeout=3,
             )
+            if result.returncode != 0:
+                logger.warning("osascript html write failed: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("osascript html write failed", exc_info=True)
+            return False
         finally:
             if tmp_path:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
 
-    def _set_rtf(self, data: bytes):
+    def _set_rtf(self, data: bytes) -> bool:
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1172,19 +1192,24 @@ class _ClipboardWriter(ClipboardWriter):
                 tmp_path = f.name
 
             script = f'set the clipboard to (read (POSIX file "{tmp_path}") as «class RTF »)'
-            subprocess.run(
+            result = subprocess.run(
                 ["osascript", "-e", script],
                 capture_output=True,
                 timeout=3,
             )
+            if result.returncode != 0:
+                logger.warning("osascript rtf write failed: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("osascript rtf write failed", exc_info=True)
+            return False
         finally:
             if tmp_path:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
 
-    def _set_image(self, data: bytes, image_fmt: str = ""):
+    def _set_image(self, data: bytes, image_fmt: str = "") -> bool:
         tmp_path = None
         try:
             if image_fmt == "tiff":
@@ -1217,19 +1242,24 @@ class _ClipboardWriter(ClipboardWriter):
                     f.write(data)
                     tmp_path = f.name
                 script = f'set the clipboard to (read (POSIX file "{tmp_path}") as «class PNGf»)'
-            subprocess.run(
+            result = subprocess.run(
                 ["osascript", "-e", script],
                 capture_output=True,
                 timeout=3,
             )
+            if result.returncode != 0:
+                logger.warning("osascript image write failed: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("osascript image write failed", exc_info=True)
+            return False
         finally:
             if tmp_path:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
 
-    def _set_files(self, data: bytes):
+    def _set_files(self, data: bytes) -> bool:
         """Write file paths to pasteboard via osascript.
 
         Expects newline-separated UTF-8 paths. Writes both
@@ -1244,9 +1274,9 @@ class _ClipboardWriter(ClipboardWriter):
         try:
             paths = [p.strip() for p in data.decode("utf-8").split("\n") if p.strip()]
         except Exception:
-            return
+            return False
         if not paths:
-            return
+            return False
 
         # 'on run argv' receives the trailing command-line values as a
         # list of strings; strip the marker added by _osascript_argv_cmd
@@ -1262,20 +1292,25 @@ class _ClipboardWriter(ClipboardWriter):
             "pb's clearContents()\n"
             "repeat with f in theFiles\n"
             "    set fileURL to current application's NSURL's fileURLWithPath:f\n"
-            "    pb's writeObjects:{fileURL}\n"
+            '    if (pb\'s writeObjects:{fileURL}) is false then error "pasteboard write failed"\n'
             "end repeat\n"
             "end run"
         )
         try:
-            subprocess.run(
+            result = subprocess.run(
                 _osascript_argv_cmd(script, *paths),
                 capture_output=True,
                 timeout=3,
             )
+            if result.returncode != 0:
+                logger.warning("osascript file write failed: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("osascript file write failed", exc_info=True)
+            return False
 
-    def _set_url(self, data: bytes):
+    def _set_url(self, data: bytes) -> bool:
         """Write a URL to the pasteboard as public.url.
 
         The URL is passed as osascript argv (see _osascript_argv_cmd),
@@ -1286,9 +1321,9 @@ class _ClipboardWriter(ClipboardWriter):
         try:
             url = data.decode("utf-8").strip()
             if not url:
-                return
+                return False
         except Exception:
-            return
+            return False
 
         # Use osascript to set both public.url and public.utf8-plain-text.
         # 'on run argv' receives the trailing command-line value as a list
@@ -1300,17 +1335,23 @@ class _ClipboardWriter(ClipboardWriter):
             "set the clipboard to theURL\n"
             "set pb to current application's NSPasteboard's generalPasteboard()\n"
             "set nsStr to current application's NSString's stringWithString:theURL\n"
-            'pb\'s setString:nsStr forType:"public.url"\n'
+            'if (pb\'s setString:nsStr forType:"public.url") is false then\n'
+            '    error "pasteboard write failed"\n'
             "end run"
         )
         try:
-            subprocess.run(
+            result = subprocess.run(
                 _osascript_argv_cmd(script, url),
                 capture_output=True,
                 timeout=3,
             )
+            if result.returncode != 0:
+                logger.warning("osascript URL write failed: %d", result.returncode)
+                return False
+            return True
         except Exception:
             logger.debug("osascript URL write failed", exc_info=True)
+            return False
 
 
 # ---------------------------------------------------------------------------

@@ -147,8 +147,9 @@ export const fixtures: Record<string, unknown> = {
       // drive, but not to invent a folder name the settings card would then
       // contradict when a reader compares the two screenshots.
       file_receive_dir: "C:\\Users\\sukai\\Downloads\\ClipSync",
-      sync_debounce: 300,
-      clipboard_poll_interval: 500,
+      sync_debounce: 0.3,
+      clipboard_poll_interval: 1,
+      max_clipboard_sync_mb: 10,
       max_reconnect_attempts: 5,
       transfer_timeout: 120,
       log_level: "INFO",

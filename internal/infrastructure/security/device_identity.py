@@ -1,5 +1,6 @@
 """Prepare a device identity without GUI prompts or persistence side effects."""
 
+import logging
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -11,6 +12,8 @@ from cryptography.x509.oid import NameOID
 from internal.config.config import Config
 from internal.security.encryption import EncryptionManager, make_password_hash
 from internal.security.pairing import PairingManager, fingerprint_pem
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,9 +59,13 @@ def prepare_identity(config: Config, password: str = "") -> IdentitySession:
         if key_public != cert_public:
             raise ValueError("Identity key does not match certificate")
         for peer in cfg.peers.values():
-            pairing.add_peer(
-                peer.device_id, peer.device_name, peer.public_key_pem, peer.paired
-            )
+            pinned = bool((peer.public_key_pem or "").strip())
+            if peer.paired and not pinned:
+                logger.warning(
+                    "Peer %s lost its certificate pin; re-pairing required", peer.device_id
+                )
+                peer.paired = False
+            pairing.add_peer(peer.device_id, peer.device_name, peer.public_key_pem, peer.paired)
     except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise IdentityInvalidError("Device identity requires recovery") from exc
     cfg.private_key_pem = identity.private_key_pem
@@ -66,7 +73,8 @@ def prepare_identity(config: Config, password: str = "") -> IdentitySession:
     cfg.encryption_password = password if cfg.encryption_enabled else ""
     encryption = (
         EncryptionManager(identity.fingerprint, password=password)
-        if cfg.encryption_enabled else None
+        if cfg.encryption_enabled
+        else None
     )
     needs_save = not has_key
     if cfg.encryption_enabled and password and (not cfg.encryption_password_hash or not has_key):

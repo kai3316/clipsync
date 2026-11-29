@@ -8,15 +8,18 @@ in use, falling back to the legacy JSON file when the DB doesn't exist.
 import contextlib
 import json
 import logging
+import math
 import os
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Callable
+from copy import copy, deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from internal.config.config import FIELD_RULES, Config, PeerInfo
+from internal.config.config import FIELD_RULES, Config, PeerInfo, config_lock
 from internal.fsutil import unique_export_path
 
 if TYPE_CHECKING:
@@ -25,6 +28,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BACKUP_DIR_NAME = "backups"
+BACKUP_MAX_ZIP_MEMBERS = 100
+BACKUP_MAX_MEMBER_BYTES = 128 * 1024 * 1024
+BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+BACKUP_MAX_COMPRESSION_RATIO = 200
 
 
 def _get_backup_dir(backup_dir: str | None = None) -> Path:
@@ -110,11 +117,42 @@ def _export_favorites_to_json(filepath: Path) -> int:
     return len(favorites)
 
 
-def _import_favorites_from_json(filepath: Path) -> int:
-    """Import favorites from a JSON file into the SQLite database.
+def _write_favorites_data(conn, data: list[dict]) -> int:
+    """Write favorites inside the caller's SQLite transaction."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS favorites (
+            id       TEXT PRIMARY KEY,
+            title    TEXT NOT NULL DEFAULT '',
+            content  TEXT NOT NULL DEFAULT '',
+            "group"  TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL DEFAULT 0,
+            created  REAL NOT NULL,
+            updated  REAL
+        );
+    """)
+    for item in data:
+        conn.execute(
+            "INSERT OR REPLACE INTO favorites "
+            '(id, title, content, "group", position, created, updated) '
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                # id-less legacy entries would all collapse onto the single pk
+                # "" row under INSERT OR REPLACE; mint a uuid so N entries
+                # restore as N rows (mirrors favorites.py).
+                item.get("id") or uuid.uuid4().hex[:12],
+                item.get("title", ""),
+                item.get("content", ""),
+                item.get("group", ""),
+                item.get("position", 0),
+                item.get("created", 0),
+                item.get("updated"),
+            ),
+        )
+    return len(data)
 
-    Returns the number of imported entries.
-    """
+
+def _import_favorites_from_json(filepath: Path) -> int:
+    """Import favorites from a JSON file in one SQLite transaction."""
     import sqlite3
 
     if not filepath.is_file():
@@ -122,52 +160,25 @@ def _import_favorites_from_json(filepath: Path) -> int:
 
     try:
         data = json.loads(filepath.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return 0
-
-    if not isinstance(data, list):
-        return 0
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        raise ValueError("Invalid favorites backup structure") from exc
+    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+        raise ValueError("Invalid favorites backup structure")
 
     db_path = _get_favorites_db_path()
     os.makedirs(db_path.parent, exist_ok=True)
 
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS favorites (
-                id       TEXT PRIMARY KEY,
-                title    TEXT NOT NULL DEFAULT '',
-                content  TEXT NOT NULL DEFAULT '',
-                "group"  TEXT NOT NULL DEFAULT '',
-                position INTEGER NOT NULL DEFAULT 0,
-                created  REAL NOT NULL,
-                updated  REAL
-            );
-        """)
+        # executescript() commits implicitly.  An explicit BEGIN keeps schema
+        # creation and every row in the same rollback boundary as the import.
+        conn.execute("BEGIN IMMEDIATE")
+        count = _write_favorites_data(conn, data)
         conn.commit()
-
-        count = 0
-        with conn:
-            for item in data:
-                conn.execute(
-                    "INSERT OR REPLACE INTO favorites "
-                    '(id, title, content, "group", position, created, updated) '
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        # id-less legacy entries would all collapse onto the
-                        # single pk "" row under INSERT OR REPLACE; mint a uuid
-                        # so N entries restore as N rows (mirrors favorites.py).
-                        item.get("id") or uuid.uuid4().hex[:12],
-                        item.get("title", ""),
-                        item.get("content", ""),
-                        item.get("group", ""),
-                        item.get("position", 0),
-                        item.get("created", 0),
-                        item.get("updated"),
-                    ),
-                )
-                count += 1
         return count
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -313,6 +324,7 @@ def backup_config_dict(cfg: Config) -> dict:
         "skip_password_manager_clips": cfg.skip_password_manager_clips,
         "skip_prelaunch_clipboard": cfg.skip_prelaunch_clipboard,
         "max_non_file_paste_mb": cfg.max_non_file_paste_mb,
+        "max_clipboard_sync_mb": cfg.max_clipboard_sync_mb,
         "source_exclusion_patterns": list(cfg.source_exclusion_patterns),
         # ---- file transfer limits (1.3.1) ----
         # A restore that dropped these would quietly put a machine back at the
@@ -551,12 +563,23 @@ def restore_backup(
     backup_path: str,
     cfg: Config,
     history: "ClipboardHistoryDB",
+    *,
+    persist_config: Callable[[Config], None] | None = None,
 ) -> dict:
-    """Restore from a backup zip file.
+    """Restore from a backup zip file without exposing partial state.
 
-    Returns a summary dict: {"config": bool, "history": int, "favorites": int}.
-    The 'config' field is True if config.json was found in the backup.
+    Every member and the optional manifest are validated before any live store
+    is touched.  Config is applied to a private snapshot, history has a SQLite
+    snapshot for compensation, and favorites stays in one write transaction
+    until history and config persistence have succeeded.  The live Config is
+    then replaced in one commit.
+
+    Returns ``{"config": bool, "history": int, "favorites": int}`` plus an
+    ``errors`` list on failure.  Callers must treat any ``errors`` entry as a
+    failed restore.  Legacy archives may omit the manifest or any component.
     """
+    import sqlite3
+
     from internal.data.export import import_history_json
 
     result: dict = {"config": False, "history": 0, "favorites": 0}
@@ -569,16 +592,10 @@ def restore_backup(
         raise ValueError(f"Not a valid zip file: {backup_path}")
 
     def _assert_safe_zip_member(name: str) -> None:
-        """Reject zip members that would escape the extraction dir.
-
-        Defense-in-depth against zip-slip: the backup is created by our own
-        create_backup, but a restored archive could be hand-crafted.  Reject
-        absolute paths, drive letters and any ``..`` path component.
-        """
+        """Reject zip members that would escape the extraction dir."""
         norm = name.replace("\\", "/")
         if norm.startswith("/") or norm.startswith("\\"):
             raise ValueError(f"Unsafe absolute path in backup: {name!r}")
-        # Drive letter (Windows): e.g. "C:/..."
         if len(norm) >= 2 and norm[1] == ":":
             raise ValueError(f"Unsafe drive path in backup: {name!r}")
         if ".." in [part for part in norm.split("/")]:
@@ -588,78 +605,261 @@ def restore_backup(
         tmpdir = Path(tmp)
 
         with zipfile.ZipFile(str(zip_path), "r") as zf:
-            for info in zf.infolist():
-                _assert_safe_zip_member(info.filename)
-            zf.extractall(str(tmpdir))
+            infos = zf.infolist()
+            if not infos:
+                result["errors"] = ["archive"]
+                return result
 
-        # --- manifest (optional: archives from older builds do not have one) ---
+            if len(infos) > BACKUP_MAX_ZIP_MEMBERS:
+                raise ValueError(
+                    f"Backup has too many members ({len(infos)} > {BACKUP_MAX_ZIP_MEMBERS})"
+                )
+            total_uncompressed = 0
+            for info in infos:
+                _assert_safe_zip_member(info.filename)
+                if info.file_size > BACKUP_MAX_MEMBER_BYTES:
+                    raise ValueError(
+                        f"Backup member {info.filename!r} is too large "
+                        f"({info.file_size} > {BACKUP_MAX_MEMBER_BYTES} bytes)"
+                    )
+                total_uncompressed += info.file_size
+                if total_uncompressed > BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        "Backup exceeds the total uncompressed size limit "
+                        f"({total_uncompressed} > {BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                    )
+                if info.file_size > info.compress_size * BACKUP_MAX_COMPRESSION_RATIO:
+                    raise ValueError(
+                        f"Backup member {info.filename!r} has an unsafe compression ratio"
+                    )
+
+            recognized = {"config.json", "history.json", "favorites.json"}
+            member_payloads: dict[str, bytes] = {}
+            member_errors: list[str] = []
+            try:
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    norm = info.filename.replace("\\", "/")
+                    # ZIP extraction ignores repeated "." components.  Collapse
+                    # them too so ././config.json cannot masquerade as an
+                    # unrelated member and overwrite the validated config.json.
+                    normalized = "/".join(part for part in norm.split("/") if part not in {"", "."})
+                    if normalized not in recognized | {"manifest.json"}:
+                        continue
+                    if normalized in member_payloads:
+                        member_errors.append(normalized.removesuffix(".json"))
+                        continue
+                    member_payloads[normalized] = zf.read(info)
+            except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+                logger.warning("Backup member could not be read: %s", exc)
+                member_errors.append("archive")
+
+            if not recognized.intersection(member_payloads):
+                member_errors.append("archive")
+            if member_errors:
+                result["errors"] = list(dict.fromkeys(member_errors))
+                return result
+            # Only validated root members are materialized.  Unknown archive
+            # paths are ignored rather than extracted onto the filesystem.
+            for name, payload in member_payloads.items():
+                (tmpdir / name).write_bytes(payload)
+
+        errors: list[str] = []
         manifest: dict = {}
+        components: dict = {}
         manifest_file = tmpdir / "manifest.json"
         if manifest_file.is_file():
             try:
                 parsed = json.loads(manifest_file.read_text(encoding="utf-8"))
-                manifest = parsed if isinstance(parsed, dict) else {}
-            except (json.JSONDecodeError, OSError):
-                logger.warning("Backup manifest is unreadable; restoring without it")
+                if not isinstance(parsed, dict):
+                    raise ValueError("manifest root is not an object")
+                manifest = parsed
+                format_version = manifest.get("format", 1)
+                if type(format_version) is not int or format_version != 1:
+                    raise ValueError("unsupported manifest format")
+                raw_components = manifest.get("components", {})
+                if not isinstance(raw_components, dict):
+                    raise ValueError("manifest components is not an object")
+                components = raw_components
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                logger.warning("Backup manifest is invalid: %s", exc)
+                errors.append("manifest")
 
-        # --- Restore config ---
+        def _declared_count(name: str) -> int | None:
+            if name not in components:
+                return None
+            value = components[name]
+            if type(value) is not int or value < 0:
+                if "manifest" not in errors:
+                    errors.append("manifest")
+                return None
+            return value
+
+        declared_config = _declared_count("config")
+        declared_history = _declared_count("history")
+        declared_favorites = _declared_count("favorites")
+        if declared_config is not None:
+            if declared_config not in (0, 1):
+                if "manifest" not in errors:
+                    errors.append("manifest")
+            elif declared_config != int((tmpdir / "config.json").is_file()):
+                errors.append("config")
+
         config_file = tmpdir / "config.json"
+        config_data: dict | None = None
         if config_file.is_file():
             try:
                 raw = json.loads(config_file.read_text(encoding="utf-8"))
-                _apply_config(raw, cfg)
-                result["config"] = True
-                logger.info("Restored config from backup")
-            except Exception as exc:
-                logger.warning("Failed to restore config: %s", exc)
-                result.setdefault("errors", []).append("config")
+                if not isinstance(raw, dict):
+                    raise ValueError("config root is not an object")
+                config_data = raw
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                logger.warning("Backup config is invalid: %s", exc)
+                errors.append("config")
 
-        # --- Restore history ---
         history_file = tmpdir / "history.json"
+        history_data: list[dict] | None = None
         if history_file.is_file():
             try:
-                count = import_history_json(str(history_file), history)
-                result["history"] = count
-                logger.info("Restored %d history entries from backup", count)
-            except Exception as exc:
-                logger.warning("Failed to restore history: %s", exc)
-                result.setdefault("errors", []).append("history")
-
-        # --- Restore favorites ---
-        fav_file = tmpdir / "favorites.json"
-        if fav_file.is_file():
-            try:
-                favorites_data = json.loads(fav_file.read_text(encoding="utf-8"))
-                if not isinstance(favorites_data, list) or any(
-                    not isinstance(item, dict) for item in favorites_data
-                ):
-                    raise ValueError("Invalid favorites backup structure")
-                imported = _import_favorites_from_json(fav_file)
-                if imported != len(favorites_data):
-                    raise ValueError("Favorites import incomplete")
-                # The manifest is what makes "this archive held 12 favourites
-                # and restored 12" checkable; a mismatch means the archive was
-                # truncated or edited, which the caller must hear about.
-                declared = (manifest.get("components") or {}).get("favorites")
-                if isinstance(declared, int) and declared != len(favorites_data):
+                raw = json.loads(history_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+                    raise ValueError("history root is not a list of objects")
+                history_data = raw
+                if declared_history is not None and declared_history != len(raw):
                     raise ValueError(
-                        f"Backup declares {declared} favorites but holds {len(favorites_data)}"
+                        f"Backup declares {declared_history} history entries but holds {len(raw)}"
                     )
-                result["favorites"] = imported
-                logger.info("Restored %d favorites from backup", imported)
-            except Exception as exc:
-                logger.warning("Failed to restore favorites: %s", exc)
-                result.setdefault("errors", []).append("favorites")
-        else:
-            declared = (manifest.get("components") or {}).get("favorites")
-            if isinstance(declared, int) and declared > 0:
-                # The archive says it carried favourites and has no member for
-                # them: report the loss rather than restoring "nothing".
-                logger.warning(
-                    "Backup declares %d favorites but carries no favorites.json", declared
-                )
-                result.setdefault("errors", []).append("favorites")
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                logger.warning("Backup history is invalid: %s", exc)
+                errors.append("history")
+        elif declared_history is not None and declared_history > 0:
+            errors.append("history")
 
+        favorites_file = tmpdir / "favorites.json"
+        favorites_data: list[dict] | None = None
+        if favorites_file.is_file():
+            try:
+                raw = json.loads(favorites_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+                    raise ValueError("favorites root is not a list of objects")
+                favorites_data = raw
+                if declared_favorites is not None and declared_favorites != len(raw):
+                    raise ValueError(
+                        f"Backup declares {declared_favorites} favorites but holds {len(raw)}"
+                    )
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+                logger.warning("Backup favorites are invalid: %s", exc)
+                errors.append("favorites")
+        elif declared_favorites is not None and declared_favorites > 0:
+            errors.append("favorites")
+
+        if history_data is not None and history is None:
+            errors.append("history")
+        if errors:
+            result["errors"] = list(dict.fromkeys(errors))
+            return result
+
+        config_before: Config | None = None
+        candidate: Config | None = None
+        persist = persist_config or (lambda staged: _persist_restored_config(staged, history))
+        history_snapshot: dict | None = None
+        favorites_conn: sqlite3.Connection | None = None
+        config_persisted = False
+        config_committed = False
+        component = "restore"
+        history_lock = history._lock if history_data is not None else contextlib.nullcontext()
+        # Serialize config writers from the initial snapshot through the final
+        # publish.  Otherwise a settings update made while history/favorites are
+        # being restored could be silently overwritten by the older snapshot.
+        config_guard = config_lock if config_data is not None else contextlib.nullcontext()
+        # Keep captures and settings writers out until the history snapshot is
+        # either committed or put back.  Compensation must stay inside the same
+        # locks; otherwise a writer can slip in after a failed commit and then be
+        # overwritten by the pre-restore snapshot.
+        with config_guard, history_lock:
+            try:
+                if config_data is not None:
+                    component = "config"
+                    config_before = deepcopy(cfg)
+                    candidate = _prepare_config(config_data, config_before)
+
+                if history_data is not None:
+                    component = "history"
+                    history_snapshot = _snapshot_history(history, tmpdir)
+                    result["history"] = import_history_json(str(history_file), history)
+
+                if favorites_data is not None:
+                    component = "favorites"
+                    db_path = _get_favorites_db_path()
+                    os.makedirs(db_path.parent, exist_ok=True)
+                    favorites_conn = sqlite3.connect(str(db_path))
+                    favorites_conn.execute("BEGIN IMMEDIATE")
+
+                if candidate is not None:
+                    component = "config persistence"
+                    persist(candidate)
+                    config_persisted = True
+
+                if favorites_data is not None and favorites_conn is not None:
+                    component = "favorites"
+                    result["favorites"] = _write_favorites_data(favorites_conn, favorites_data)
+
+                if candidate is not None:
+                    component = "config"
+                    _commit_config(cfg, candidate)
+                    config_committed = True
+                    result["config"] = True
+
+                if favorites_data is not None and favorites_conn is not None:
+                    # This is the final fallible commit.  Once it succeeds there
+                    # is nothing left to fail; before it, rollback() can still
+                    # undo both the schema creation and every favorites row.
+                    component = "favorites"
+                    favorites_conn.commit()
+            except Exception as exc:
+                logger.warning("Backup restore failed during %s: %s", component, exc)
+                result.update(config=False, history=0, favorites=0)
+                rollback_errors: list[str] = []
+                if favorites_conn is not None:
+                    try:
+                        favorites_conn.rollback()
+                    except Exception:
+                        logger.exception("Could not roll back favorites restore")
+                        rollback_errors.append("favorites rollback")
+                if history_snapshot is not None:
+                    try:
+                        _restore_history(history, history_snapshot)
+                    except Exception:
+                        logger.exception("Could not roll back history restore")
+                        rollback_errors.append("history rollback")
+                if config_committed and config_before is not None:
+                    try:
+                        with config_lock:
+                            cfg.__dict__ = deepcopy(config_before.__dict__)
+                    except Exception:
+                        logger.exception("Could not roll back in-memory config")
+                        rollback_errors.append("config rollback")
+                if config_persisted and config_before is not None:
+                    try:
+                        persist(config_before)
+                    except Exception:
+                        logger.exception("Could not roll back persisted config")
+                        rollback_errors.append("config persistence rollback")
+                result["errors"] = list(dict.fromkeys([component, *rollback_errors]))
+            finally:
+                if history_snapshot is not None:
+                    history_snapshot["connection"].close()
+                if favorites_conn is not None:
+                    favorites_conn.close()
+
+    if not result.get("errors"):
+        logger.info(
+            "Restored backup: config=%s, history=%d, favorites=%d",
+            result["config"],
+            result["history"],
+            result["favorites"],
+        )
     return result
 
 
@@ -770,9 +970,19 @@ _ENUM_RULES: dict[str, tuple] = {
 _NOT_RESTORED = frozenset(
     {
         # Identity: pinned to this machine, re-minted rather than imported.
-        "device_id", "private_key_pem", "certificate_pem", "encryption_password_hash",
+        "device_id",
+        "private_key_pem",
+        "certificate_pem",
+        "encryption_password",
+        "encryption_password_hash",
+        # The switch is meaningful only with this machine's identity and
+        # password-derived keys.  Restoring the archive's flag while retaining
+        # local credentials can claim encryption is on with no usable manager
+        # (or turn off a manager that is still protecting the live stores).
+        "encryption_enabled",
         # Credentials.
-        "web_token", "translate_api_key",
+        "web_token",
+        "translate_api_key",
         # A live pairing wait is transient state, not a preference: restoring an
         # old code would revive a secret whose ten-minute window closed long ago
         # and make the pairing card claim a wait that nobody can answer.  The
@@ -821,6 +1031,8 @@ def _validate_config_value(value: object, rule: tuple):
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return _SKIP
         coerced = float(value)
+        if not math.isfinite(coerced):
+            return _SKIP
         # Bounds are optional, the same as the "int" rule's: a field whose
         # Config range is finite carries them so a restore cannot persist a
         # value the loader would clamp back on the next start.
@@ -917,17 +1129,14 @@ def _validate_peer_entries(value: object) -> list[dict] | None:
     return peers
 
 
-def _apply_config(data: dict, cfg: Config) -> None:
-    """Apply validated config fields from backup data.
+def _apply_config_to(data: dict, cfg: Config) -> None:
+    """Apply validated fields to a private Config snapshot.
 
-    Every field in *data* is type- and range-checked against ``_APPLY_SCHEMA``
-    before being written onto *cfg*.  The ``peers`` list is structurally
-    validated and merged into ``cfg.peers`` (existing entries are refreshed,
-    new ones added).  Unknown fields and fields whose value has the wrong type
-    are skipped with a warning; numeric fields that are out of range are
-    clamped to the nearest boundary.  A malformed backup can therefore never
-    put the Config into an unusable state or crash a transport server on the
-    next start.
+    Every field in *data* is type- and range-checked against ``_APPLY_SCHEMA``.
+    The ``peers`` list is structurally validated and merged into the snapshot
+    (existing entries are refreshed, new ones added).  Unknown fields and
+    fields whose value has the wrong type are skipped with a warning; numeric
+    fields that are out of range are clamped to the nearest boundary.
     """
     for key, value in data.items():
         if key == _PEER_SCHEMA_KEY:
@@ -938,21 +1147,20 @@ def _apply_config(data: dict, cfg: Config) -> None:
                     type(value).__name__,
                 )
                 continue
-            # Under the same lock the runtime's peer writer takes: a restore can
-            # run while the transport is publishing peer state, and this is the
-            # one place that adds to ``cfg.peers`` without holding it.
-            from internal.config.config import config_lock
-            with config_lock:
-                for p in peers:
-                    existing = cfg.peers.get(p["device_id"])
-                    if existing is not None:
-                        existing.device_name = p["device_name"]
-                        existing.paired = p["paired"]
-                        # Keep a user-assigned note unless the backup carries one.
-                        if p["notes"]:
-                            existing.notes = p["notes"]
-                    else:
-                        cfg.peers[p["device_id"]] = PeerInfo(**p)
+            for p in peers:
+                existing = cfg.peers.get(p["device_id"])
+                if existing is not None:
+                    existing.device_name = p["device_name"]
+                    existing.paired = p["paired"] if existing.public_key_pem else False
+                    # Keep a user-assigned note unless the backup carries one.
+                    if p["notes"]:
+                        existing.notes = p["notes"]
+                else:
+                    # A backup does not carry peer certificate pins.  Keep an
+                    # existing verified pin, but never import paired trust by
+                    # itself: the next handshake would otherwise TOFU-pin
+                    # whoever happens to claim this device ID.
+                    cfg.peers[p["device_id"]] = PeerInfo(**{**p, "paired": False})
             continue
         if key not in _APPLY_SCHEMA or not hasattr(cfg, key):
             continue
@@ -965,3 +1173,85 @@ def _apply_config(data: dict, cfg: Config) -> None:
             )
             continue
         setattr(cfg, key, validated)
+
+
+def _prepare_config(data: dict, cfg: Config) -> Config:
+    """Build a fully validated private Config without touching *cfg*."""
+    if not isinstance(data, dict):
+        raise ValueError("config root is not an object")
+    candidate = deepcopy(cfg)
+    _apply_config_to(data, candidate)
+    # Identity, credentials and the encryption manager are machine-bound.  The
+    # archive may describe the source machine's posture, but it cannot make the
+    # restoring machine claim a different cryptographic identity.
+    candidate.encryption_enabled = cfg.encryption_enabled
+    return candidate
+
+
+def _commit_config(cfg: Config, candidate: Config) -> None:
+    """Publish a prepared Config in one assignment under the shared lock."""
+    with config_lock:
+        cfg.__dict__ = candidate.__dict__
+
+
+def _apply_config(data: dict, cfg: Config) -> None:
+    """Compatibility helper: validate privately, then commit once."""
+    _commit_config(cfg, _prepare_config(data, cfg))
+
+
+def _persist_restored_config(cfg: Config, history: "ClipboardHistoryDB") -> None:
+    """Persist a staged config without downgrading an encrypted device key."""
+    from internal.config import config as config_module
+
+    enc_mgr = getattr(history, "_enc_mgr", None)
+    if enc_mgr is not None:
+        config_module.save(cfg, enc_mgr)
+        return
+
+    # HTTP/config-only callers have no encryption manager.  Preserve the exact
+    # at-rest key blob, just as the settings API does, instead of writing the
+    # plaintext in-memory key back to disk.
+    at_rest = None
+    try:
+        stored = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+        if isinstance(stored, dict):
+            value = stored.get("private_key_pem")
+            if isinstance(value, str) and value:
+                at_rest = value
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning("Could not read the stored private key; keeping the in-memory key")
+
+    snapshot = copy(cfg)
+    if at_rest is not None:
+        snapshot.private_key_pem = at_rest
+    config_module.save(snapshot)
+
+
+def _snapshot_history(history: "ClipboardHistoryDB", tmpdir: Path) -> dict:
+    """Snapshot SQLite and the import-visible memory state under history._lock."""
+    import sqlite3
+
+    snapshot_path = tmpdir / "history-before.db"
+    snapshot_conn = sqlite3.connect(str(snapshot_path))
+    try:
+        history._get_conn().backup(snapshot_conn)
+    except Exception:
+        snapshot_conn.close()
+        raise
+    return {
+        "connection": snapshot_conn,
+        # import_history_json inserts new dicts and may replace the list, but
+        # never mutates an existing entry.  A shallow list copy is therefore a
+        # complete memory snapshot and keeps lazy payload mappings intact.
+        "entries": list(history._entries),
+        "next_id": history._next_id,
+    }
+
+
+def _restore_history(history: "ClipboardHistoryDB", snapshot: dict) -> None:
+    """Compensate a history import while the caller holds ``history._lock``."""
+    snapshot["connection"].backup(history._get_conn())
+    history._entries = snapshot["entries"]
+    history._next_id = snapshot["next_id"]

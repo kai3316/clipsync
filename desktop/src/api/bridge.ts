@@ -356,7 +356,7 @@ export const bridge = {
   testRelayBrokers: (brokers: string[] = []) =>
     command<RelayTestResult>("internet_pairing_test", { brokers }),
   relayDeliveryStatus: (peerId = "") =>
-    command<{ pending: number; items: Array<Record<string, unknown>> }>(
+    command<{ pending: number; items: Array<Record<string, unknown>>; seq?: number }>(
       "relay_delivery_status", { peerId }),
   setSyncEnabled: (enabled: boolean) => command<{ enabled: boolean }>("set_sync_enabled", { enabled }),
   pauseSync: (minutes: number) => command<{ enabled: boolean; until: number }>("pause_sync", { minutes }),
@@ -394,10 +394,9 @@ export const bridge = {
   /** The overlay's search.  Same page shape as `list_history`, and the same
    *  `kind` vocabulary (`all`/`text`/`image`/`file`/`link`).  `sort` is the
    *  host's order — `newest` (the default) or `oldest` — because the rows the
-   *  panel wants first are the rows the sidecar must select first: the list is
-   *  one page, and ordering a page it already cut can only reorder those 20. */
-  quickPasteList: (query: string, kind: string, limit: number, sort: "newest" | "oldest" = "newest") =>
-    command<HistoryPage>("quick_paste_list", { query, kind, limit, sort }),
+   *  panel wants first are the rows the sidecar must select first. */
+  quickPasteList: (query: string, kind: string, limit: number, sort: "newest" | "oldest" = "newest", offset = 0) =>
+    command<HistoryPage>("quick_paste_list", { query, kind, limit, sort, offset }),
   /** Take one row: the host writes the clipboard, hides the overlay and pastes
    *  into the application that had the focus.  `plain` is the same text-only
    *  form `copyHistory`'s flag asks for.  A paste failure comes back as a value

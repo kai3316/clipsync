@@ -1,15 +1,15 @@
-"""Relay send ledger: ACK window, retry budget, triggers and queue caps.
+"""Durable clipboard delivery: ACK settlement, retries, triggers and caps.
 
-The legacy host tracked every relayed clipboard frame in an in-memory ledger
-(sent → delivered / failed, with the offline queue mirrored in as queued) and
-retried the persisted queue on relay-online, on any frame from that peer and
-on a 60s timer.  These tests pin that behavior on the sidecar runtime: what
-the UI reports, when a frame is retried, and that a tracked send is never
-dropped silently.  The later sections cover chat/file frames riding the same
-ledger, which channel a paired peer is reached on and who may speak on it, and
-the relay secret offered over the LAN.
+A clipboard frame is persisted before its first send.  A LAN or relay publish
+only moves it to ``sent``/inflight; the matching ``(peer_id, msg_id)`` receipt
+is what removes the durable row and marks it ``delivered``.  Unacked clipboard
+frames return to the queue, while chat frames may remain frameless and fail at
+the ACK deadline.  These tests pin what the UI reports, when queued frames are
+retried, and that an unsettled send is never dropped silently.  The later
+sections cover chat/file frames riding the same ledger, which channel a paired
+peer is reached on and who may speak on it, and the relay secret offered over
+the LAN.
 """
-
 
 import time
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ from internal.protocol.codec import (
     encode_frame,
     encode_message,
 )
+from internal.security.encryption import EncryptionManager
 from internal.security.keyexchange import generate_keypair
 from internal.sync.nearby_chat import ChatManager
 from internal.transport.relay import (
@@ -61,8 +62,8 @@ from tests.sidecar.test_lan_runtime import (
 class Clock:
     """Injectable wall clock so the ACK window and cadences are deterministic."""
 
-    def __init__(self, now=1000.0):
-        self.now = now
+    def __init__(self, now=None):
+        self.now = time.time() if now is None else now
 
     def __call__(self):
         return self.now
@@ -71,7 +72,7 @@ class Clock:
         self.now += seconds
 
 
-def delivery_rig(tmp_path):
+def delivery_rig(tmp_path, max_per_peer=None):
     """A ledger over a real (isolated) queue file with a scripted broker."""
     published: dict[str, list] = {}
     events: list[tuple] = []
@@ -84,7 +85,8 @@ def delivery_rig(tmp_path):
     def notify(peer_id, msg_id, status, content_hash, kind, session_id):
         events.append((peer_id, msg_id, status, kind, session_id))
 
-    queue = RelayDeliveryQueue(tmp_path / "relay_pending.json")
+    queue_options = {} if max_per_peer is None else {"max_per_peer": max_per_peer}
+    queue = RelayDeliveryQueue(tmp_path / "relay_pending.json", clock=state.clock, **queue_options)
     state.queue = queue
     state.path = queue.path
     state.unit = RelayDelivery(queue, publish, notify, clock=state.clock)
@@ -100,19 +102,29 @@ def statuses(unit, peer_id=""):
 
 def test_a_published_send_waits_for_its_ack_then_is_delivered(tmp_path):
     d = delivery_rig(tmp_path)
-    d.unit.note_sent("peer", "m1", "hash-1", "hello")
+    d.unit.note_sent("peer", "m1", "hash-1", "hello", frame=b"frame")
 
     assert statuses(d.unit) == ["sent"]
+    assert d.unit.status()["pending"] == 1
+    assert d.queue.has("peer", "m1")
     assert d.events == [("peer", "m1", "sent", "clipboard", "")]
+
+    d.unit.note_ack("other-peer", "m1")
+    d.unit.note_ack("peer", "other-message")
+    assert statuses(d.unit) == ["sent"]
+    assert d.unit.status()["pending"] == 1
+    assert d.queue.has("peer", "m1")
 
     d.unit.note_ack("peer", "m1")
     assert statuses(d.unit) == ["delivered"]
+    assert d.unit.status()["pending"] == 0
+    assert not d.queue.has("peer", "m1")
     assert d.events[-1] == ("peer", "m1", "delivered", "clipboard", "")
 
 
-def test_a_send_inside_its_window_is_not_failed(tmp_path):
+def test_an_unacked_clipboard_is_queued_when_its_window_expires(tmp_path):
     d = delivery_rig(tmp_path)
-    d.unit.note_sent("peer", "m1", "hash-1")
+    d.unit.note_sent("peer", "m1", "hash-1", frame=b"frame")
 
     d.clock.advance(ACK_WINDOW - 1)
     d.unit.scan()
@@ -120,28 +132,49 @@ def test_a_send_inside_its_window_is_not_failed(tmp_path):
 
     d.clock.advance(2)
     d.unit.scan()
-    assert statuses(d.unit) == ["failed"]
-    assert [event[2] for event in d.events] == ["sent", "failed"]
+    assert statuses(d.unit) == ["queued"]
+    assert d.unit.status()["pending"] == 1
+    assert d.queue.has("peer", "m1")
+    assert [event[2] for event in d.events] == ["sent", "queued"]
 
 
-def test_content_already_delivered_is_not_reported_failed(tmp_path):
-    """A redelivery of confirmed content is delivered, not failed."""
+def test_content_hash_does_not_deliver_a_different_message(tmp_path):
+    """Delivery is keyed by message id, not by deduplicated content."""
     d = delivery_rig(tmp_path)
-    d.unit.note_sent("peer", "m1", "same-hash")
+    d.unit.note_sent("peer", "m1", "same-hash", frame=b"frame")
     d.unit.note_ack("peer", "m1")
 
-    # Same content again: it is delivered on arrival, without waiting.
-    d.unit.note_sent("peer", "m2", "same-hash")
-    assert d.events[-1] == ("peer", "m2", "delivered", "clipboard", "")
+    d.unit.note_sent("peer", "m2", "same-hash", frame=b"frame")
+    rows = {row["msg_id"]: row["status"] for row in d.unit.status()["items"]}
+    assert rows == {"m1": "delivered", "m2": "sent"}
+    assert d.events[-1] == ("peer", "m2", "sent", "clipboard", "")
+    assert d.unit.status()["pending"] == 1
+    assert not d.queue.has("peer", "m1")
+    assert d.queue.has("peer", "m2")
 
-    # A second copy that was still in flight when the first one was acked
-    # passes its window as delivered too, instead of being reported failed.
-    d.unit.note_sent("peer", "m3", "other-hash")
-    d.unit.note_sent("peer", "m4", "other-hash")
-    d.unit.note_ack("peer", "m3")
     d.clock.advance(ACK_WINDOW + 1)
     d.unit.scan()
-    assert set(statuses(d.unit)) == {"delivered"}
+    rows = {row["msg_id"]: row["status"] for row in d.unit.status()["items"]}
+    assert rows == {"m1": "delivered", "m2": "queued"}
+    assert d.unit.status()["pending"] == 1
+
+
+def test_acking_one_inflight_copy_does_not_settle_another(tmp_path):
+    d = delivery_rig(tmp_path)
+    d.unit.note_sent("peer", "m3", "other-hash", frame=b"frame")
+    d.unit.note_sent("peer", "m4", "other-hash", frame=b"frame")
+    d.unit.note_ack("peer", "m3")
+
+    rows = {row["msg_id"]: row["status"] for row in d.unit.status()["items"]}
+    assert rows == {"m3": "delivered", "m4": "sent"}
+    assert d.unit.status()["pending"] == 1
+    assert d.queue.has("peer", "m4")
+
+    d.clock.advance(ACK_WINDOW + 1)
+    d.unit.scan()
+    rows = {row["msg_id"]: row["status"] for row in d.unit.status()["items"]}
+    assert rows == {"m3": "delivered", "m4": "queued"}
+    assert d.unit.status()["pending"] == 1
 
 
 # --------------------------------------------------------------- offline queue
@@ -150,10 +183,11 @@ def test_content_already_delivered_is_not_reported_failed(tmp_path):
 def test_a_failed_publish_is_queued_on_disk(tmp_path):
     d = delivery_rig(tmp_path)
     d.ok = False
-    d.unit.enqueue("peer", "m1", "hash-1", "hello", b"frame-bytes")
+    assert d.unit.send_clipboard("peer", "m1", "hash-1", "hello", b"frame-bytes") == "queued"
 
     assert statuses(d.unit) == ["queued"]
     assert d.unit.status()["pending"] == 1
+    assert d.published["peer"] == [b"frame-bytes"]
     assert "m1" in d.path.read_text(encoding="utf-8")
     assert d.events == [("peer", "m1", "queued", "clipboard", "")]
 
@@ -163,13 +197,16 @@ def test_queued_rows_come_back_as_queued_after_a_restart(tmp_path):
     d.unit.enqueue("peer", "m1", "hash-1", "hello", b"frame")
 
     reopened = RelayDelivery(
-        RelayDeliveryQueue(d.path), lambda frame, peer_id: True, lambda *args: None
+        RelayDeliveryQueue(d.path, clock=d.clock),
+        lambda frame, peer_id: True,
+        lambda *args: None,
+        clock=d.clock,
     )
     assert statuses(reopened) == ["queued"]
     assert reopened.status()["items"][0]["content_hash"] == "hash-1"
 
 
-def test_a_successful_retry_moves_the_row_back_to_sent(tmp_path):
+def test_a_successful_retry_stays_pending_until_its_ack(tmp_path):
     d = delivery_rig(tmp_path)
     d.ok = False
     d.unit.enqueue("peer", "m1", "hash-1", "", b"frame")
@@ -178,8 +215,15 @@ def test_a_successful_retry_moves_the_row_back_to_sent(tmp_path):
     d.unit.retry_peer("peer")
     assert d.published["peer"] == [b"frame"]
     assert statuses(d.unit) == ["sent"]
-    assert d.unit.status()["pending"] == 0
+    assert d.unit.status()["pending"] == 1
+    assert d.queue.has("peer", "m1")
     assert [event[2] for event in d.events] == ["queued", "sent"]
+
+    d.unit.note_ack("peer", "m1")
+    assert statuses(d.unit) == ["delivered"]
+    assert d.unit.status()["pending"] == 0
+    assert not d.queue.has("peer", "m1")
+    assert [event[2] for event in d.events] == ["queued", "sent", "delivered"]
 
 
 def test_the_retry_budget_fails_the_row_once_and_drops_it(tmp_path):
@@ -193,24 +237,26 @@ def test_the_retry_budget_fails_the_row_once_and_drops_it(tmp_path):
     assert len(d.published["peer"]) == MAX_RETRIES
     assert statuses(d.unit) == ["failed"]
     assert d.unit.status()["pending"] == 0
-    # A send at its budget is failed once, not re-reported on every sweep.
-    assert [event[2] for event in d.events] == ["queued", "failed"]
+    # Exhaustion is reported once; ordinary failed attempts stay queued and
+    # may announce their unchanged state without inflating the pending count.
+    assert [event[2] for event in d.events].count("failed") == 1
+    assert [event[2] for event in d.events][-1] == "failed"
 
 
-def test_an_unreadable_payload_is_failed_rather_than_retried_forever(tmp_path):
+def test_an_unreadable_payload_is_failed_rather_than_retried_forever(tmp_path, monkeypatch):
     d = delivery_rig(tmp_path)
     d.ok = False
     d.unit.enqueue("peer", "m1", "hash-1", "", b"frame")
-    d.queue._peers["peer"]["m1"]["frame_b64"] = "A"  # invalid base64 length
+    monkeypatch.setattr(d.queue, "get_frame", lambda peer_id, msg_id: None)
 
     d.unit.retry_peer("peer")
     assert statuses(d.unit) == ["failed"]
     assert d.unit.status()["pending"] == 0
+    assert not d.queue.has("peer", "m1")
 
 
 def test_the_queue_cap_reports_the_evicted_send_as_failed(tmp_path):
-    d = delivery_rig(tmp_path)
-    d.queue.max_per_peer = 2
+    d = delivery_rig(tmp_path, max_per_peer=2)
     d.ok = False
     for index in range(3):
         d.unit.enqueue("peer", f"m{index}", f"hash-{index}", "", b"frame")
@@ -224,12 +270,15 @@ def test_clearing_a_peer_drops_its_sends_and_its_queue(tmp_path):
     d.ok = False
     d.unit.enqueue("peer", "m1", "hash-1", "", b"frame")
     d.ok = True
-    d.unit.note_sent("peer", "m2", "hash-2")
+    d.unit.note_sent("peer", "m2", "hash-2", frame=b"frame-2")
 
     d.unit.clear_peer("peer")
     assert d.unit.status() == {"pending": 0, "items": []}
     assert d.unit.counts() == {"peers": {}}
-    assert "frame" not in d.path.read_text(encoding="utf-8")
+    assert not d.queue.has("peer", "m1")
+    assert not d.queue.has("peer", "m2")
+    assert "m1" not in d.path.read_text(encoding="utf-8")
+    assert "m2" not in d.path.read_text(encoding="utf-8")
 
 
 # ------------------------------------------------- the runtime's delivery path
@@ -276,8 +325,9 @@ def relay_rig(tmp_path, monkeypatch):
         sync_debounce=0.01,
     )
     pairing = identity("local")
-    pairing.add_peer("remote", "Remote", identity("remote").get_identity().certificate_pem,
-                     paired=True)
+    pairing.add_peer(
+        "remote", "Remote", identity("remote").get_identity().certificate_pem, paired=True
+    )
     config.peers["remote"] = PeerInfo(device_id="remote", device_name="Remote", paired=True)
     config.netpair_secrets = {"remote": "netpair-secret"}
     transport, discovery = Transport(), Discovery()
@@ -303,36 +353,45 @@ def relay_rig(tmp_path, monkeypatch):
         # path only needs publish()/state.
         config.internet_sync_enabled = True
         runtime.relay = relay = FakeRelay()
-        yield SimpleNamespace(runtime=runtime, config=config, relay=relay, events=events,
-                              queue=runtime.delivery_queue, transport=transport,
-                              history=history)
+        yield SimpleNamespace(
+            runtime=runtime,
+            config=config,
+            relay=relay,
+            events=events,
+            queue=runtime.delivery_queue,
+            transport=transport,
+            history=history,
+        )
     finally:
         transport.stop_result = True
         assert runtime.stop()
 
 
 def test_a_relayed_clipboard_send_is_ledgered_and_acked(relay_rig):
-    runtime, relay = relay_rig.runtime, relay_rig.relay
+    runtime, relay, queue = relay_rig.runtime, relay_rig.relay, relay_rig.queue
     assert runtime._on_local_sync(clipboard_message("m1"))
     assert len(relay.published) == 1
     row = runtime.relay_delivery_status()["items"][0]
     assert (row["msg_id"], row["status"], row["kind"]) == ("m1", "sent", "clipboard")
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    assert queue.has("remote", "m1")
 
     # The peer's receipt settles the row and unblocks the device badge.
     runtime._receive_relay(
         encode_frame({"msg_type": "relay_ack", "msg_id": "m1"}, source_device="remote")
     )
     assert runtime.relay_delivery_status()["items"][0]["status"] == "delivered"
+    assert runtime.relay_delivery_status()["pending"] == 0
     assert runtime.delivery_counts() == {"peers": {}}
+    assert not queue.has("remote", "m1")
 
 
 def test_a_failed_relay_publish_is_queued_and_flushed_by_a_peer_frame(relay_rig):
     runtime, relay, queue = relay_rig.runtime, relay_rig.relay, relay_rig.queue
     relay.ok = False
 
-    assert runtime._on_local_sync(
-        clipboard_message("m2")
-    )
+    assert runtime._on_local_sync(clipboard_message("m2")) is False
     row = runtime.relay_delivery_status()["items"][0]
     assert row["status"] == "queued"
     assert runtime.delivery_counts() == {"peers": {"remote": 1}}
@@ -341,43 +400,109 @@ def test_a_failed_relay_publish_is_queued_and_flushed_by_a_peer_frame(relay_rig)
     # Any frame from that peer proves it reachable — the queue flushes.
     relay.ok = True
     runtime._receive_relay(
-        encode_frame({"msg_type": "nav_url", "url": "https://example.com"},
-                     source_device="remote")
+        encode_frame({"msg_type": "nav_url", "url": "https://example.com"}, source_device="remote")
     )
     assert runtime.relay_delivery_status()["items"][0]["status"] == "sent"
-    assert runtime.delivery_counts() == {"peers": {}}
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    assert queue.has("remote", "m2")
     assert len(relay.published) == 2
 
-    # The same queue, settled by the receipt the LAN sent.  The receiver emits
-    # one for every frame it accepts on that link, and reading receipts only off
-    # the relay left a row the LAN had already delivered to time out as 未送达
-    # for a clip the peer was holding: the relay copy arrives as a duplicate,
-    # the receiver's dedup drops it, and a dropped frame earns no ack at all.
+    # A receipt may arrive over the LAN even for a row the relay carried.  It
+    # settles only its own msg_id; the older inflight copy remains pending.
     relay.ok = False
-    assert runtime._on_local_sync(clipboard_message("m6"))
-    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    runtime._on_local_sync(clipboard_message("m6"))
+    assert runtime.delivery_counts() == {"peers": {"remote": 2}}
     runtime._receive(
         decode_message(
             encode_frame({"msg_type": "relay_ack", "msg_id": "m6"}, source_device="remote")
         ),
         "remote",
     )
-    assert {row["msg_id"]: row["status"] for row in runtime.relay_delivery_status()["items"]}[
-        "m6"
-    ] == "delivered"
+    rows = {row["msg_id"]: row["status"] for row in runtime.relay_delivery_status()["items"]}
+    assert rows["m6"] == "delivered"
+    assert rows["m2"] == "sent"
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    assert not queue.has("remote", "m6")
+    assert queue.has("remote", "m2")
+
+    runtime._receive_relay(
+        encode_frame({"msg_type": "relay_ack", "msg_id": "m2"}, source_device="remote")
+    )
+    assert runtime.relay_delivery_status()["pending"] == 0
     assert runtime.delivery_counts() == {"peers": {}}
 
 
 def test_going_online_flushes_every_queued_send(relay_rig):
-    runtime, relay = relay_rig.runtime, relay_rig.relay
+    runtime, relay, queue = relay_rig.runtime, relay_rig.relay, relay_rig.queue
     relay.ok = False
-    assert runtime._on_local_sync(clipboard_message("m3"))
+    runtime._on_local_sync(clipboard_message("m3"))
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
 
     relay.ok = True
     runtime._relay_state_changed("online")
-    assert runtime.delivery_counts() == {"peers": {}}
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "sent"
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    assert queue.has("remote", "m3")
     assert events_named(relay_rig.events, "relay.state.changed") == [{"state": "online"}]
     assert events_named(relay_rig.events, "relay.delivery.changed")[-1]["status"] == "sent"
+
+    runtime._receive_relay(
+        encode_frame({"msg_type": "relay_ack", "msg_id": "m3"}, source_device="remote")
+    )
+    assert runtime.relay_delivery_status()["pending"] == 0
+    assert runtime.delivery_counts() == {"peers": {}}
+
+
+def test_a_lan_connection_flushes_a_queued_send_without_a_relay_copy(relay_rig):
+    runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
+    relay.ok = False
+    assert runtime._on_local_sync(clipboard_message("m30")) is False
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "queued"
+    assert len(relay.published) == 1
+
+    transport.connected.add("remote")
+    runtime._refresh()
+
+    carried = [m for _pid, m in transport.sent if getattr(m, "msg_type", "") == "clipboard"]
+    assert [m.msg_id for m in carried] == ["m30"]
+    assert len(relay.published) == 1
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "sent"
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+
+
+def test_an_offline_first_send_is_durable_without_spending_a_retry(relay_rig):
+    runtime, relay, queue = relay_rig.runtime, relay_rig.relay, relay_rig.queue
+    relay.state = "offline"
+
+    assert runtime._on_local_sync(clipboard_message("offline-1")) is False
+    assert relay.published == []
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "queued"
+    assert dict(queue.items("remote"))["offline-1"]["retries"] == 0
+
+    relay.state = "online"
+    runtime._relay_state_changed("online")
+    assert len(relay.published) == 1
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "sent"
+    assert dict(queue.items("remote"))["offline-1"]["retries"] == 1
+
+
+def test_a_failed_lan_retry_falls_back_to_the_relay(relay_rig):
+    runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
+    relay.ok = False
+    assert runtime._on_local_sync(clipboard_message("fallback-1")) is False
+
+    transport.connected.add("remote")
+    transport.send_result = False
+    relay.ok = True
+    runtime._refresh()
+
+    assert len(relay.published) == 2
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "sent"
+    assert runtime.delivery_queue.has("remote", "fallback-1")
 
 
 def test_a_peer_reachable_over_both_channels_is_published_to_once(relay_rig):
@@ -388,18 +513,37 @@ def test_a_peer_reachable_over_both_channels_is_published_to_once(relay_rig):
     assert runtime._on_local_sync(clipboard_message("m4"))
     assert len(relay.published) == 1
     assert len(runtime.relay_delivery_status()["items"]) == 1
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
 
 
 def test_unpairing_a_peer_drops_its_pending_sends(relay_rig):
     runtime, relay, queue = relay_rig.runtime, relay_rig.relay, relay_rig.queue
     relay.ok = False
-    assert runtime._on_local_sync(clipboard_message("m5"))
+    runtime._on_local_sync(clipboard_message("m5"))
     assert runtime.delivery_counts() == {"peers": {"remote": 1}}
 
     runtime.unpair_device("remote")
     assert runtime.relay_delivery_status() == {"pending": 0, "items": []}
     assert runtime.delivery_counts() == {"peers": {}}
     assert "m5" not in queue.path.read_text(encoding="utf-8")
+
+
+def test_changing_encryption_rekeys_the_durable_queue(relay_rig):
+    runtime, queue = relay_rig.runtime, relay_rig.queue
+    runtime.delivery.enqueue("remote", "secret", "hash", "secret preview", b"secret frame")
+
+    manager = EncryptionManager(runtime.config.device_id, password="Str0ng-Passw0rd!")
+    runtime.apply_encryption(manager)
+    raw = queue.path.read_text(encoding="utf-8")
+    assert "secret frame" not in raw
+    assert "secret preview" not in raw
+    reopened = RelayDeliveryQueue(queue.path, storage_key=manager.storage_key)
+    assert reopened.get_frame("remote", "secret") == b"secret frame"
+    assert reopened.maybe_row("remote", "secret")["preview"] == "secret preview"
+
+    runtime.apply_encryption(None)
+    assert RelayDeliveryQueue(queue.path).get_frame("remote", "secret") == b"secret frame"
 
 
 def test_a_confirmed_hello_reports_the_peer_paired_and_online(relay_rig):
@@ -661,9 +805,7 @@ def test_a_waited_entry_still_re_keys_with_a_legacy_peer(monkeypatch, tmp_path):
     assert config.netpair_peer_keys == {}
 
 
-def test_a_legacy_confirmation_reply_still_completes_a_waited_pairing(
-    monkeypatch, tmp_path
-):
+def test_a_legacy_confirmation_reply_still_completes_a_waited_pairing(monkeypatch, tmp_path):
     """The reply an old build sends after a code we entered carries no key.
 
     The runtime re-keys the provisional tag to the sender's real id before the
@@ -699,9 +841,7 @@ def test_a_legacy_confirmation_reply_still_completes_a_waited_pairing(
     assert config.netpair_peer_keys == {}
 
 
-def test_a_new_code_cannot_silently_replace_an_existing_devices_pinned_key(
-    monkeypatch, tmp_path
-):
+def test_a_new_code_cannot_silently_replace_an_existing_devices_pinned_key(monkeypatch, tmp_path):
     """A provisional channel must not become a way to re-key a confirmed id."""
     monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(tmp_path))
     config = Config(device_id="local", device_name="Local", encryption_enabled=False)
@@ -740,28 +880,42 @@ def chat_frame(kind, msg_id, **payload):
 
 
 def test_a_clip_the_lan_carried_is_not_mirrored_to_the_broker(relay_rig):
-    """The mirror is a fallback, not a second copy of every clip.
+    """LAN carriage avoids a broker copy, but still waits for its receipt.
 
-    Every clip used to leave this machine for whatever public broker the peer
-    was enrolled on, whether or not that peer was on the same desk.  The relay
-    now carries only what the LAN could not hand over, which is the rule chat
-    already followed (``test_a_chat_frame_takes_the_relay_only_when_the_lan_send_fails``);
-    ``test_a_relayed_clipboard_send_is_ledgered_and_acked`` is the other
-    direction, a peer the LAN cannot reach at all.
+    Clipboard delivery is durable before the first send regardless of route.
+    A successful LAN publish therefore leaves a ``sent`` row and a pending
+    frame; the matching relay_ack may come back over the LAN and is what settles
+    it.  Chat keeps its older LAN-delivered behavior and does not arm this row.
     """
-    runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
+    runtime, relay, transport, queue = (
+        relay_rig.runtime,
+        relay_rig.relay,
+        relay_rig.transport,
+        relay_rig.queue,
+    )
 
     transport.connected.add("remote")
     assert runtime._on_local_sync(clipboard_message("m7"))
 
-    # The clip went out to the paired peer on the LAN ...
     carried = [m for _pid, m in transport.sent if getattr(m, "msg_type", "") == "clipboard"]
     assert [m.msg_id for m in carried] == ["m7"]
-    # ... so the broker was never handed it, and nothing waits on a receipt
-    # that no one is going to send: a clip carried locally is settled by the
-    # transport-level receipt, not by a relay_ack.
     assert relay.published == []
-    assert runtime.relay_delivery_status()["items"] == []
+    row = runtime.relay_delivery_status()["items"][0]
+    assert (row["msg_id"], row["status"], row["kind"]) == ("m7", "sent", "clipboard")
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert runtime.delivery_counts() == {"peers": {"remote": 1}}
+    assert queue.has("remote", "m7")
+
+    runtime._receive(
+        decode_message(
+            encode_frame({"msg_type": "relay_ack", "msg_id": "m7"}, source_device="remote")
+        ),
+        "remote",
+    )
+    assert runtime.relay_delivery_status()["items"][0]["status"] == "delivered"
+    assert runtime.relay_delivery_status()["pending"] == 0
+    assert runtime.delivery_counts() == {"peers": {}}
+    assert not queue.has("remote", "m7")
 
 
 def test_a_chat_frame_takes_the_relay_only_when_the_lan_send_fails(relay_rig):
@@ -804,9 +958,14 @@ def test_a_relayed_chat_frame_waits_for_its_relay_ack(relay_rig):
 
     row = runtime.relay_delivery_status()["items"][0]
     assert (row["msg_id"], row["kind"], row["session_id"], row["preview"]) == (
-        "c3", "chat_text", "s1", "hello there"
+        "c3",
+        "chat_text",
+        "s1",
+        "hello there",
     )
     assert row["status"] == "sent"
+    assert runtime.relay_delivery_status()["pending"] == 1
+    assert not relay_rig.queue.has("remote", "c3")
 
     runtime._receive_relay(
         encode_frame({"msg_type": "relay_ack", "msg_id": "c3"}, source_device="remote")
@@ -823,9 +982,7 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     # The chunk follows the configured ceiling rather than a constant, and the
     # shipped ceiling is a 64 KiB relay, so the default chunk is the small one
     # (RELAY_CHUNK_SIZE is the measured partner of a 256 KiB relay, below).
-    assert send.chunk_size == ChatManager.relay_chunk_for(
-        runtime.config.relay_max_message_bytes
-    )
+    assert send.chunk_size == ChatManager.relay_chunk_for(runtime.config.relay_max_message_bytes)
     assert send.chunk_size < ChatManager.RELAY_CHUNK_SIZE
     # An internet transfer also asks the receiver to confirm every chunk -- the
     # relay drops a burst it has already acknowledged, and nothing on the wire
@@ -846,14 +1003,18 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     tid = "0123456789abcdef0123456789abcdef"
     limit = frame_limit_for(runtime.config.relay_max_message_bytes)
     assert pack_envelope(
-        encode_binary_chunk(tid, 0, 1, b"x" * send.chunk_size), key, time.time(),
+        encode_binary_chunk(tid, 0, 1, b"x" * send.chunk_size),
+        key,
+        time.time(),
         max_frame=limit,
     )
     # And the size that was wrong, on the same path, is refused rather than
     # published for the broker to drop.
     with pytest.raises(ValueError):
         pack_envelope(
-            encode_binary_chunk(tid, 0, 1, b"x" * (224 * 1024)), key, time.time(),
+            encode_binary_chunk(tid, 0, 1, b"x" * (224 * 1024)),
+            key,
+            time.time(),
             max_frame=limit,
         )
 
@@ -865,7 +1026,9 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     big = runtime._chat_send_fn("remote")
     assert big.chunk_size == ChatManager.RELAY_CHUNK_SIZE
     assert pack_envelope(
-        encode_binary_chunk(tid, 0, 1, b"x" * big.chunk_size), key, time.time(),
+        encode_binary_chunk(tid, 0, 1, b"x" * big.chunk_size),
+        key,
+        time.time(),
         max_frame=frame_limit_for(256 * 1024),
     )
     assert big.chunk_size > send.chunk_size
@@ -953,9 +1116,7 @@ def test_a_pairing_frame_over_the_relay_is_refused(relay_rig):
 def relay_clip(text, source_device, msg_id="relay-1"):
     """A clipboard frame as it arrives off the relay: content, and a claimed sender."""
     return encode_message(
-        SyncMessage(
-            ClipboardContent({ContentType.TEXT: text.encode()}), msg_id, source_device
-        )
+        SyncMessage(ClipboardContent({ContentType.TEXT: text.encode()}), msg_id, source_device)
     )
 
 
@@ -1071,9 +1232,9 @@ def test_a_wait_that_outlived_a_restart_is_still_shown_and_still_removable(relay
     # say who it waits for and not how long -- which is why the age is optional.
     config.netpair_secrets[tag] = secret
 
-    assert [
-        (row["peer_id"], row["name"], row["since"]) for row in service.status()["waiting"]
-    ] == [(tag, "", None)]
+    assert [(row["peer_id"], row["name"], row["since"]) for row in service.status()["waiting"]] == [
+        (tag, "", None)
+    ]
     # ...and it is still not a device: the tag cannot be sent to, and listing
     # it among the peers showed a phantom that could not be removed either.
     assert [peer["peer_id"] for peer in service.status()["peers"]] == ["remote"]
@@ -1132,9 +1293,7 @@ def test_the_relay_channels_cover_both_ways_a_peer_can_be_paired(relay_rig):
     """
     config, service = relay_rig.config, relay_rig.runtime.internet_pairing
     config.peer_relay_secrets = {"enrolled": "enrolled-secret"}
-    config.peers["enrolled"] = PeerInfo(
-        device_id="enrolled", device_name="Enrolled", paired=True
-    )
+    config.peers["enrolled"] = PeerInfo(device_id="enrolled", device_name="Enrolled", paired=True)
     config.relay_secret = "our-relay-secret"
 
     channels = service.channels()
@@ -1156,9 +1315,7 @@ def test_the_relay_channels_cover_both_ways_a_peer_can_be_paired(relay_rig):
 def test_the_relay_secret_is_generated_once_and_persisted(relay_rig):
     config, service = relay_rig.config, relay_rig.runtime.internet_pairing
     config.peer_relay_secrets = {"enrolled": "enrolled-secret"}
-    config.peers["enrolled"] = PeerInfo(
-        device_id="enrolled", device_name="Enrolled", paired=True
-    )
+    config.peers["enrolled"] = PeerInfo(device_id="enrolled", device_name="Enrolled", paired=True)
     assert config.relay_secret == ""
 
     secret = service.ensure_relay_secret()
@@ -1213,6 +1370,8 @@ def test_the_netpair_key_follows_the_one_password_the_user_sets(relay_rig):
     assert service.channels()[netpair_topic("netpair-secret")] == [
         netpair_key("netpair-secret", "legacy-only")
     ]
+
+
 # ------------------------------------------- the secret that opens the channel
 #
 # The enrolled channel is derived from two secrets, one per machine, so neither
@@ -1282,11 +1441,9 @@ def test_a_relay_secret_is_offered_over_the_lan_and_answered_once(relay_rig):
     # decide is that every offer on this family carries this machine's own
     # secret, and that is what is checked.
     answered = transport.sent[before:]
-    assert answered, 'the peer secret arrived and nothing was offered back'
+    assert answered, "the peer secret arrived and nothing was offered back"
     assert all(msg.msg_type == "relay_enroll" for _, msg in answered)
-    assert all(
-        msg._raw_payload["relay_secret"] == config.relay_secret for _, msg in answered
-    )
+    assert all(msg._raw_payload["relay_secret"] == config.relay_secret for _, msg in answered)
 
     # A peer that repeats itself is not answered again: we have already offered
     # ours and its secret has not changed.  This is the frame that would
@@ -1392,8 +1549,4 @@ def test_a_peer_that_arrives_on_the_lan_is_offered_enrollment_then(relay_rig):
     transport.connected.add("remote")
     runtime._refresh()
 
-    assert [(pid, msg.msg_type) for pid, msg in transport.sent] == [
-        ("remote", "relay_enroll")
-    ]
-
-
+    assert [(pid, msg.msg_type) for pid, msg in transport.sent] == [("remote", "relay_enroll")]

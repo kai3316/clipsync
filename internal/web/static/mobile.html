@@ -315,6 +315,23 @@ body::before {
   transform: scale(0.99);
 }
 
+.h-item__open, .f-item__open, .fav-item__open, .chat-session__open {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-session__open { flex-direction: column; align-items: stretch; gap: 3px; }
+
 .h-item__icon {
   flex-shrink: 0;
   width: 34px;
@@ -356,6 +373,12 @@ body::before {
    machine it came from, so "only that machine" is a tap on the name
    rather than a search the reader has to spell out. */
 .h-item__source {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font: inherit;
   color: var(--accent);
   background: none;
@@ -1682,13 +1705,16 @@ html.light .upload-btn {
 
 .modal {
   width: 100%;
-  max-height: 80vh;
+  max-height: calc(var(--app-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius) var(--radius) 0 0;
-  padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+  padding: 18px max(16px, env(safe-area-inset-left)) calc(18px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-right));
   transform: translateY(100%);
   transition: transform var(--spring);
 }
@@ -1699,7 +1725,10 @@ html.light .upload-btn {
    something that is not a control. */
 .modal:focus { outline: none; }
 
-.modal__title { font-size: 0.8125rem; font-weight: 700; color: var(--fg-muted); margin-bottom: 10px; }
+.modal__title { font-size: 0.8125rem; font-weight: 700; color: var(--fg-muted); margin-bottom: 10px; flex-shrink: 0; }
+.modal__status { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--fg-muted); font-size: 0.7500rem; flex-shrink: 0; }
+.modal__status[hidden] { display: none; }
+.modal__status button { min-height: 44px; padding: 6px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: var(--accent); font: 600 0.7500rem var(--font); }
 
 .modal__text {
   font-size: 0.9375rem;
@@ -1709,7 +1738,8 @@ html.light .upload-btn {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 12px;
-  max-height: 46vh;
+  max-height: 46dvh;
+  min-height: 0;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1753,6 +1783,7 @@ html.light .upload-btn {
   cursor: zoom-out;
 }
 
+.modal__utils, .modal__actions { flex-shrink: 0; }
 .modal__actions { display: flex; gap: 10px; margin-top: 14px; }
 
 .modal__btn {
@@ -1975,6 +2006,44 @@ html.light .upload-btn {
   }
   * { text-shadow: none !important; }
 
+  /* Viewport and touch polish.  dvh handles the browser chrome; the custom
+     property follows visualViewport when the keyboard covers the layout. */
+  .app { height: var(--app-height, 100dvh); }
+  .modal-mask { top: 0; bottom: auto; height: var(--app-height, 100dvh); }
+  .header { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .tabs { margin-left: max(8px, env(safe-area-inset-left)); margin-right: max(8px, env(safe-area-inset-right)); scroll-snap-type: x proximity; }
+  .tab { scroll-snap-align: start; }
+  .content { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+  .chat-composer { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+  .h-item__more, .search-field__clear, .install-bar__close { width: 44px; height: 44px; }
+  .h-item__more { margin-top: -10px; margin-bottom: -10px; }
+  .search-field__clear { margin-right: -10px; }
+  .hist-source__clear { width: 44px; height: 44px; margin: -8px -8px -8px 0; }
+  .paste-btn, .chip, .modal__util, .chat-bell, .f-item__edit, .f-item__delete,
+  .install-bar__btn, .chat-bubble__retry, .chat-bubble__copy, .tr-hitem__retry,
+  .chat-composer__attach, .diag-fix, .diag-run, .modal__btn, .modal__status button { min-width: 44px; min-height: 44px; }
+  .chat-composer__input { min-height: 44px; }
+  .fav-edit__field input { font-size: 16px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .send-card textarea:focus-visible, .chat-composer__input:focus-visible,
+  .search-field input:focus-visible, .fav-edit__field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .h-item__source { display: inline-flex; align-items: center; min-height: 44px; }
+  html.light { --fg-subtle: #526159; }
+  .h-item, .f-item, .chat-session { margin-bottom: 10px; }
+  .empty { padding-block: 28px; }
+  .empty__action { min-height: 44px; margin-top: 12px; padding: 9px 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); color: var(--accent); font: 600 0.8125rem var(--font); }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+  @media (max-height: 500px) and (orientation: landscape) {
+    .header { padding-top: calc(6px + env(safe-area-inset-top)); padding-bottom: 6px; }
+    .header__sub { display: none; }
+    .tabs { margin-top: 6px; margin-bottom: 2px; }
+    .content { padding-top: 4px; }
+    .modal { padding-top: 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .h-item, .f-item, .tab, button { transition: none !important; }
+  }
+
 </style>
 </head>
 <body>
@@ -2048,7 +2117,8 @@ html.light .upload-btn {
     <!-- Send -->
     <section class="panel" id="panelSend" role="tabpanel" aria-labelledby="tabSend">
       <div class="send-card">
-        <textarea id="sendText" placeholder="" maxlength="100000"></textarea>
+        <label class="sr-only" for="sendText" id="sendLabel"></label>
+        <textarea id="sendText" placeholder="" maxlength="100000" aria-describedby="sendHint"></textarea>
         <!-- Pasting into a phone textarea means a long-press, a menu and a
              thumb on 粘贴 — the one interaction this whole page exists to avoid
              repeating.  The button reads the clipboard on a tap.  It never reads
@@ -2116,9 +2186,10 @@ html.light .upload-btn {
      opacity and stays in the accessibility tree without it.  A real <dialog>
      would bring the focus trap and the Esc key with it, but it does not exist on
      iOS below 15.4 and this page has to open on those phones too. -->
-<div class="modal-mask" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-hidden="true">
+<div class="modal-mask" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-hidden="true" inert>
   <div class="modal" id="modalBox" tabindex="-1">
     <div class="modal__title" id="modalTitle"></div>
+    <div class="modal__status" id="modalStatus" role="status" aria-live="polite" hidden><span id="modalStatusText"></span><button type="button" id="modalDetailRetry" hidden></button></div>
     <img class="modal__image" id="modalImage" alt="" style="display:none">
     <div class="modal__text" id="modalText"></div>
     <!-- Per-item actions (desktop context-menu parity): open (only for a clip
@@ -2145,7 +2216,7 @@ html.light .upload-btn {
      sheet (and the same four behaviours: focus in, Tab stays in, Esc gets
      out, focus returns), but one action per line and no content — the
      point is to act on a row without reading it first. -->
-<div class="modal-mask" id="rowSheet" role="dialog" aria-modal="true" aria-labelledby="rowSheetTitle" aria-hidden="true">
+<div class="modal-mask" id="rowSheet" role="dialog" aria-modal="true" aria-labelledby="rowSheetTitle" aria-hidden="true" inert>
   <div class="modal modal--menu" id="rowSheetBox" tabindex="-1">
     <p class="modal__title" id="rowSheetTitle"></p>
     <button class="modal__btn modal__btn--ghost" id="rowPinBtn" type="button"></button>
@@ -2161,7 +2232,7 @@ html.light .upload-btn {
      only thing missing was a way to reach it.  Same mask-and-sheet idiom as the
      row menu, and the same four behaviours (focus in, Tab stays in, Esc gets
      out, focus returns), because this is the same kind of surface. -->
-<div class="modal-mask" id="favEdit" role="dialog" aria-modal="true" aria-labelledby="favEditTitle" aria-hidden="true">
+<div class="modal-mask" id="favEdit" role="dialog" aria-modal="true" aria-labelledby="favEditTitle" aria-hidden="true" inert>
   <div class="modal" id="favEditBox" tabindex="-1">
     <p class="modal__title" id="favEditTitle"></p>
     <label class="fav-edit__field">
@@ -2213,6 +2284,18 @@ html.light .upload-btn {
   var ZH = (serverLocale || navigator.language || '').toLowerCase().indexOf('zh') === 0;
   document.documentElement.lang = ZH ? 'zh-CN' : 'en';
 
+  function syncViewportHeight() {
+    var viewport = window.visualViewport;
+    document.documentElement.style.setProperty('--app-height', (viewport ? viewport.height : window.innerHeight) + 'px');
+  }
+  syncViewportHeight();
+  window.addEventListener('resize', syncViewportHeight, { passive: true });
+  window.addEventListener('orientationchange', syncViewportHeight, { passive: true });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewportHeight, { passive: true });
+    window.visualViewport.addEventListener('scroll', syncViewportHeight, { passive: true });
+  }
+
   // The shared locale JSON the dashboard uses, injected above. The inline T
   // dict below is a partial duplicate of it and drifts — new strings belong in
   // internal/web/static/locales/*.json FIRST; keep mobile-only keys in T.
@@ -2258,6 +2341,7 @@ html.light .upload-btn {
     tabFiles: ZH ? '文件' : 'Files',
     sendPlaceholder: ZH ? '输入要发送到设备的文字…' : 'Type text to send to your devices…',
     sendBtn: ZH ? '发送' : 'Send',
+    sendLabel: ZH ? '要发送的文字' : 'Text to send',
     paste: ZH ? '粘贴' : 'Paste',
     pasteEmpty: ZH ? '剪贴板里没有可以粘贴的文字' : 'The clipboard holds no text to paste',
     pasteBlocked: ZH ? '浏览器没有允许读取剪贴板：长按输入框可以粘贴' : 'The browser would not read the clipboard — long-press the box to paste',
@@ -2271,6 +2355,12 @@ html.light .upload-btn {
     sendLimitHint: ZH ? '最多 {max} 字，超出部分不会发送。' : 'Up to {max} characters; anything beyond that is not sent.',
     sendCountHint: ZH ? '已输入 {n} / {max} 字' : '{n} / {max} characters',
     sendOk: ZH ? '✓ 已发送' : '✓ Sent',
+    sending: ZH ? '发送中…' : 'Sending…',
+    goSend: ZH ? '去发送' : 'Send text',
+    goHistory: ZH ? '去看历史' : 'View history',
+    clearFilters: ZH ? '清除筛选' : 'Clear filters',
+    retry: ZH ? '重试' : 'Retry',
+    loading: ZH ? '正在加载…' : 'Loading…',
     sendEmpty: ZH ? '请输入要发送的内容' : 'Type something to send',
     sendFail: ZH ? '发送失败' : 'Failed to send',
     copy: ZH ? '复制' : 'Copy',
@@ -2290,6 +2380,7 @@ html.light .upload-btn {
     timeDay: ZH ? '天前' : 'd ago',
     fileDownload: ZH ? '下载中…' : 'Downloading…',
     fileDelete: ZH ? '删除' : 'Delete',
+    fileDeleteFail: ZH ? '删除失败' : 'Failed to delete',
     fileDeleted: ZH ? '已删除' : 'Deleted',
     targetDevice: ZH ? '本电脑' : 'This computer',
     emptyPreview: ZH ? '(空)' : '(empty)',
@@ -2542,6 +2633,9 @@ html.light .upload-btn {
     histSourceClear: ZH ? '取消来源筛选' : 'Show every source',
     histSourceLocal: ZH ? '这台电脑' : 'this computer',
     histMore: ZH ? '更多操作' : 'More actions',
+    histPreview: ZH ? '正在预览（内容可能不完整）' : 'Previewing (content may be incomplete)',
+    histDetailLoading: ZH ? '正在加载完整内容…' : 'Loading full content…',
+    histDetailFail: ZH ? '详情加载失败，当前仅显示预览' : 'Could not load details; showing preview only',
     /* ── Transfers: cancel all + history retry ────────────────── */
     trCancelAll: ZH ? '取消全部' : 'Cancel all',
     trCancelAllDone: ZH ? '✓ 已取消 {n} 个传输' : '✓ Cancelled {n} transfers',
@@ -2905,6 +2999,9 @@ html.light .upload-btn {
   var modalBox = document.getElementById('modalBox');
   var modalText = document.getElementById('modalText');
   var modalTitle = document.getElementById('modalTitle');
+  var modalStatus = document.getElementById('modalStatus');
+  var modalStatusText = document.getElementById('modalStatusText');
+  var modalDetailRetry = document.getElementById('modalDetailRetry');
   var modalImage = document.getElementById('modalImage');
   var modalCopyBtn = document.getElementById('modalCopy');
   var histOpenBtn = document.getElementById('histOpenBtn');
@@ -2974,6 +3071,12 @@ html.light .upload-btn {
     loadTab(name);
   }
 
+  function visibleTabs() {
+    return Array.prototype.filter.call(tabs, function (tab) {
+      return tab.getClientRects().length > 0 && tab.style.display !== 'none';
+    });
+  }
+
   tabs.forEach(function (tab) {
     tab.addEventListener('click', function () { selectTab(tab); });
     // A tablist is one stop in the tab order with the arrows moving inside it —
@@ -2982,16 +3085,18 @@ html.light .upload-btn {
     // selection follows the arrow rather than waiting for Enter, because these
     // panels are cheap reads and the second key would be busywork.
     tab.addEventListener('keydown', function (event) {
-      var index = tabs.indexOf(tab);
+      var visible = visibleTabs();
+      var index = visible.indexOf(tab);
+      if (index < 0) return;
       var next = -1;
-      if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
-      else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+      if (event.key === 'ArrowRight') next = (index + 1) % visible.length;
+      else if (event.key === 'ArrowLeft') next = (index - 1 + visible.length) % visible.length;
       else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = tabs.length - 1;
+      else if (event.key === 'End') next = visible.length - 1;
       if (next < 0) return;
       event.preventDefault();
-      selectTab(tabs[next]);
-      tabs[next].focus();
+      selectTab(visible[next]);
+      visible[next].focus();
     });
   });
 
@@ -3183,6 +3288,71 @@ html.light .upload-btn {
     return relayRateLimitedAt !== 0 && Date.now() - relayRateLimitedAt < 10000;
   }
 
+  function loadErrorTextHtml(err) {
+    var msg = err && err.status === 403 ? T.tokenExpired : T.loadFail + '\n' + failHint(err);
+    return esc(msg).replace(/\n/g, '<br>');
+  }
+
+  function loadErrorHtml(err) {
+    return '<div class="empty" role="alert"><div class="empty__icon">⚠️</div><div class="empty__text">' + loadErrorTextHtml(err) + '</div></div>';
+  }
+
+  // A failed background refresh must not throw away rows that are still
+  // useful.  Keep one compact, retryable alert above the current list instead.
+  function showInlineLoadError(container, err, retry) {
+    var existing = container.querySelector('[data-load-error]');
+    if (existing) {
+      var text = existing.querySelector('.empty__text');
+      if (text) text.innerHTML = loadErrorTextHtml(err);
+      return;
+    }
+    var wrap = document.createElement('div');
+    wrap.setAttribute('data-load-error', '');
+    wrap.innerHTML = loadErrorHtml(err);
+    addEmptyAction(wrap, T.retry, retry);
+    container.insertBefore(wrap, container.firstChild);
+  }
+
+  function saveRenderedFocus(root) {
+    var active = document.activeElement;
+    if (!root || !active || !root.contains(active)) return null;
+    var focusables = root.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]');
+    var index = Array.prototype.indexOf.call(focusables, active);
+    var row = active.closest ? active.closest('[data-focus-key]') : null;
+    var control = active.id ? '#' + active.id : (active.className ? '.' + String(active.className).trim().split(/\s+/).join('.') : '');
+    return {
+      key: row ? row.getAttribute('data-focus-key') : '',
+      control: control,
+      index: index,
+      start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+      end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    };
+  }
+
+  function restoreRenderedFocus(root, saved) {
+    if (!root || !saved) return;
+    var target = null;
+    if (saved.key) {
+      var rows = root.querySelectorAll('[data-focus-key]');
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].getAttribute('data-focus-key') === saved.key) { target = rows[i]; break; }
+      }
+    }
+    if (target && saved.control) {
+      try { target = target.querySelector(saved.control) || target; } catch (e) { /* keep row */ }
+    }
+    if (!target) {
+      var focusables = root.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]');
+      target = focusables[saved.index] || null;
+    }
+    if (target && target.focus) {
+      try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+      if (saved.start !== null && typeof target.setSelectionRange === 'function') {
+        try { target.setSelectionRange(saved.start, saved.end); } catch (e) { /* not a text field */ }
+      }
+    }
+  }
+
   /* ── Toast ─────────────────────────────────────────────────── */
 
   /* Long enough to read a sentence, not just to see that something happened:
@@ -3236,12 +3406,30 @@ html.light .upload-btn {
     return body.error || fallback;
     }
 
+  var toastTimer = null;
+  var toastFadeTimer = null;
+  var toastIsError = false;
   function showToast(msg, isError) {
-    if (toastTimer) clearTimeout(toastTimer);
+    if (toastTimer && toastIsError) return;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    if (toastFadeTimer) clearTimeout(toastFadeTimer);
+    toastIsError = !!isError;
     toastEl.textContent = msg;
-    toastEl.setAttribute('aria-live', isError ? 'assertive' : 'polite');
-    toastEl.className = 'toast toast--show' + (isError ? ' toast--error' : '');
-    toastTimer = setTimeout(function () { toastEl.className = 'toast'; }, isError ? TOAST_ERROR_MS : TOAST_MS);
+    toastEl.setAttribute('aria-live', toastIsError ? 'assertive' : 'polite');
+    toastEl.className = 'toast toast--show' + (toastIsError ? ' toast--error' : '');
+    toastTimer = setTimeout(function () {
+      toastTimer = null;
+      toastEl.className = 'toast';
+      toastEl.setAttribute('aria-live', 'polite');
+      toastFadeTimer = setTimeout(function () {
+        toastFadeTimer = null;
+        toastEl.textContent = '';
+        toastIsError = false;
+      }, TOAST_MS + 50);
+    }, toastIsError ? TOAST_ERROR_MS : TOAST_MS);
   }
 
   /* ── Add to home screen ────────────────────────────────────── */
@@ -3294,9 +3482,20 @@ html.light .upload-btn {
     });
     installBtn.addEventListener('click', function () {
       if (!deferredInstall) return;
-      deferredInstall.prompt();
-      deferredInstall = null;
-      hideInstallBar();
+      var pending = deferredInstall;
+      pending.prompt();
+      Promise.resolve(pending.userChoice || Promise.reject(new Error('install cancelled'))).then(function (choice) {
+        if (choice && choice.outcome === 'accepted') {
+          deferredInstall = null;
+          hideInstallBar();
+        } else {
+          deferredInstall = pending;
+          showInstallBar(T.installAndroid);
+        }
+      }).catch(function () {
+        deferredInstall = pending;
+        showInstallBar(T.installAndroid);
+      });
     });
     window.addEventListener('beforeinstallprompt', function (event) {
       // Held rather than shown by the browser: the strip is where this page
@@ -3773,6 +3972,7 @@ html.light .upload-btn {
   // reader just chose, and the chip it would move back is the one they tapped.
   function historySettled(requestId) {
     historyLoading = false;
+    historyList.setAttribute('aria-busy', 'false');
     if (requestId !== historyRequestId) {
       if (historyReloadPending) {
         historyReloadPending = false;
@@ -3796,13 +3996,16 @@ html.light .upload-btn {
       return;
     }
     historyLoading = true;
+    historyList.setAttribute('aria-busy', 'true');
     // The generation this response will be checked against when it lands.
     var requestId = ++historyRequestId;
     var isAppend = (appendOffset !== undefined && appendOffset !== null);
     // Silent background refreshes and pagination appends keep the current list
     // on screen; only the user-initiated first load shows the skeleton.
     if (!silent && !isAppend) {
-      historyList.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
+      var historyFocus = saveRenderedFocus(historyList);
+      historyList.innerHTML = '<div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div><div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div><div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div>';
+      restoreRenderedFocus(historyList, historyFocus);
     }
     var url = historyUrl(isAppend && appendOffset > 0 ? { offset: appendOffset } : {});
     getJson(url)
@@ -3932,12 +4135,14 @@ html.light .upload-btn {
         // polls, otherwise the UI looks fresh while every refresh silently
         // 403s.
         if (err && err.status === 403) notifyTokenExpired();
-        if (!silent) {
-          var msg = (err && err.status === 403)
-            ? esc(T.tokenExpired)
-            : esc(T.loadFail) + '<br>' + esc(failHint(err));
-          historyList.innerHTML = '<div class="empty"><div class="empty__icon">⚠️</div><div class="empty__text">' + msg + '</div></div>';
+        if (silent) {
+          showInlineLoadError(historyList, err, function () { loadHistory(); });
+          return;
         }
+        var historyErrorFocus = saveRenderedFocus(historyList);
+        historyList.innerHTML = loadErrorHtml(err);
+        addEmptyAction(historyList, T.retry, function () { loadHistory(); });
+        restoreRenderedFocus(historyList, historyErrorFocus);
       });
   }
 
@@ -4082,18 +4287,45 @@ html.light .upload-btn {
     }, { rootMargin: '200px 0px' });
   }
 
+  function addEmptyAction(container, label, action) {
+    var empty = container.querySelector('.empty');
+    if (!empty) return;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'empty__action';
+    button.textContent = label;
+    button.addEventListener('click', action);
+    empty.appendChild(button);
+  }
+
   function renderHistory() {
+    var historyFocus = saveRenderedFocus(historyList);
     // The clear-all affordance only makes sense with something to clear.
     if (historyItems.length === 0) {
       // "No history" and "nothing matches" are different dead ends: the first
       // has nothing to suggest, the second has the filter itself as the way
       // out, and the chip rail above is that way out.
       if (historyFilterActive() && historyHasAny) {
-        historyList.innerHTML = '<div class="empty"><div class="empty__icon">🔍</div><div class="empty__text">' +
+        historyList.innerHTML = '<div class="empty" role="status"><div class="empty__icon">🔍</div><div class="empty__text">' +
           esc(T.histNoMatch) + '<br><span class="empty__hint">' + esc(T.histNoMatchHint) + '</span></div></div>';
+        addEmptyAction(historyList, T.clearFilters, function () {
+          if (historySearchTimer) { clearTimeout(historySearchTimer); historySearchTimer = null; }
+          historyQuery = '';
+          historyKind = 'all';
+          historySort = 'newest';
+          historySource = '';
+          historySourceLabel = '';
+          histSearch.value = '';
+          histSearchClear.hidden = true;
+          renderHistorySource();
+          renderHistoryChips();
+          reloadHistoryFromStart();
+        });
       } else {
         historyList.innerHTML = '<div class="empty"><div class="empty__icon">📋</div><div class="empty__text">' + esc(T.emptyHistory) + '</div></div>';
+        addEmptyAction(historyList, T.goSend, function () { selectTab(document.getElementById('tabSend')); });
       }
+      restoreRenderedFocus(historyList, historyFocus);
       return;
     }
     historyList.innerHTML = '';
@@ -4103,6 +4335,7 @@ html.light .upload-btn {
       if (!item) return;
       var el = document.createElement('div');
       el.className = 'h-item';
+      el.setAttribute('data-focus-key', String(item.entry_id != null ? item.entry_id : i));
       el.style.animation = 'none';
       // Which machine this clip came from: the phone can be the only screen
       // showing a history it did not capture, and "3 分钟前" alone does not
@@ -4110,20 +4343,24 @@ html.light .upload-btn {
       var source = (item.source_name || '').trim();
       if (!source && item.source_device) source = String(item.source_device);
       var meta = [];
-      if (source) meta.push(sourceChip(item, source));
+      if (item.pinned) meta.push('📌');
       meta.push(esc(relTime(item.timestamp)));
       // An image row asks for its thumbnail only once it is near the
       // viewport — see the thumbnail queue below.  The 🖼 stays underneath
       // until the picture arrives, and is what a failed one leaves behind.
       var thumb = isImageRow(item) ? thumbKey(item) : '';
+      var rowLabel = previewText(item) || item.content_type || T.emptyPreview;
       el.innerHTML =
-        '<div class="h-item__icon"' + (thumb ? ' data-thumb-key="' + esc(thumb) + '"' : '') + '>' +
-          typeIcon(item.content_type) +
-        '</div>' +
-        '<div class="h-item__body">' +
-          '<div class="h-item__text">' + highlightMarks(previewText(item) || item.content_type || T.emptyPreview, historyQuery) + '</div>' +
-          '<div class="h-item__meta">' + (item.pinned ? '📌 ' : '') + meta.join(' · ') + '</div>' +
-        '</div>' +
+        '<button type="button" class="h-item__open" aria-label="' + esc(rowLabel) + '">' +
+          '<div class="h-item__icon"' + (thumb ? ' data-thumb-key="' + esc(thumb) + '"' : '') + '>' +
+            typeIcon(item.content_type) +
+          '</div>' +
+          '<div class="h-item__body">' +
+            '<div class="h-item__text">' + highlightMarks(rowLabel, historyQuery) + '</div>' +
+            '<div class="h-item__meta">' + meta.join(' · ') + '</div>' +
+          '</div>' +
+        '</button>' +
+        (source ? sourceChip(item, source) : '') +
         // A row the server cannot address has no actions to offer, so it
         // does not offer the button either.
         (item.entry_id
@@ -4149,6 +4386,7 @@ html.light .upload-btn {
       }
       historyList.appendChild(el);
     });
+    restoreRenderedFocus(historyList, historyFocus);
   }
 
   /* ── History: clear all ────────────────────────────────────── */
@@ -4376,7 +4614,7 @@ html.light .upload-btn {
 
   function showImageModal(url) {
     modalImage.src = url;
-    modalImage.alt = T.tabHistory;
+    modalImage.alt = T.tabHistory + (modalContentComplete ? '' : ' · ' + T.histPreview);
     modalImage.style.display = '';
     modalText.style.display = 'none';
     modalCopyBtn.style.display = 'none';
@@ -4393,8 +4631,59 @@ html.light .upload-btn {
       modalImage.removeAttribute('src');
       modalText.style.display = '';
       modalCopyBtn.style.display = '';
-      modalText.textContent = getFullText(item) || previewText(item) || T.emptyPreview;
+      modalText.textContent = (modalContentComplete ? '' : T.histPreview + '\n\n') +
+        (getFullText(item) || previewText(item) || T.emptyPreview);
     }
+    updateModalUtils();
+  }
+
+  function setModalDetailStatus(text, retry) {
+    modalStatusText.textContent = text || '';
+    modalStatus.hidden = !text;
+    modalDetailRetry.hidden = !retry;
+    if (retry) modalDetailRetry.textContent = T.retry;
+    updateModalUtils();
+  }
+
+  function loadModalDetail(item) {
+    if (!item || !item.entry_id) return;
+    var requestId = ++modalDetailRequestId;
+    modalContentComplete = false;
+    modalDetailFailed = false;
+    modalDetailSource = item;
+    setModalContent(item);
+    setModalDetailStatus(T.histDetailLoading, false);
+    var isImage = String(item.content_type || '').toUpperCase().indexOf('IMAGE') === 0;
+    var detail = isImage
+      ? '/api/history/preview?entry_id='
+      : '/api/history/item?entry_id=';
+    getJson(detail + encodeURIComponent(item.entry_id))
+      .then(function (data) {
+        // The modal may have been closed, or opened onto another clip, while
+        // this was in flight.
+        if (requestId !== modalDetailRequestId || modalEntryId !== item.entry_id) return;
+        if (isImage) {
+          if (data && data.image) {
+            modalContentComplete = true;
+            showImageModal(data.image);
+          } else {
+            modalDetailFailed = true;
+          }
+        } else if (data && data.item) {
+          modalContentComplete = true;
+          setModalContent(data.item);
+          modalDetailItem = data.item;
+        } else {
+          modalDetailFailed = true;
+        }
+        setModalDetailStatus(modalDetailFailed ? T.histDetailFail : '', modalDetailFailed);
+      })
+      .catch(function (err) {
+        if (requestId !== modalDetailRequestId || modalEntryId !== item.entry_id) return;
+        if (err && err.status === 403) notifyTokenExpired();
+        modalDetailFailed = true;
+        setModalDetailStatus(T.histDetailFail, true);
+      });
   }
 
   function openItem(i) {
@@ -4407,47 +4696,24 @@ html.light .upload-btn {
     // source is easy to miss once the modal covers the list.
     var _src = (item.source_name || '').trim() || (item.source_device ? String(item.source_device) : '');
     modalTitle.textContent = T.tabHistory + ' · ' + (_src ? _src + ' · ' : '') + relTime(item.timestamp);
-    setModalContent(item);
-    openModalEl();
     // Track which entry the modal shows by id — list indices shift between
     // renders (poll merges, pin reordering), so actions resolve by id.
     modalEntryId = (item.entry_id !== undefined && item.entry_id !== null) ? item.entry_id : null;
     modalDetailItem = null;
+    modalContentComplete = false;
+    modalDetailFailed = false;
+    modalDetailSource = item;
+    setModalContent(item);
+    openModalEl();
+    setModalDetailStatus('', false);
     updateModalUtils();
-    // The list no longer carries full content — fetch it when the modal opens.
-    // An image row is the exception: its full `types` can be megabytes and the
-    // relay refuses that frame, so ask for the 480 px preview instead.
-    if (item.entry_id) {
-      var isImage = String(item.content_type || '').toUpperCase().indexOf('IMAGE') === 0;
-      var detail = isImage
-        ? '/api/history/preview?entry_id='
-        : '/api/history/item?entry_id=';
-      getJson(detail + encodeURIComponent(item.entry_id))
-        .then(function (data) {
-          // The modal may have been closed, or opened onto another clip, while
-          // this was in flight — filling it now would show one entry's text
-          // under another entry's title, with the actions still pointing at
-          // whichever is open.
-          if (modalEntryId !== item.entry_id) return;
-          if (isImage) {
-            if (data && data.image) showImageModal(data.image);
-            return;
-          }
-          if (data && data.item) {
-            setModalContent(data.item);
-            // Full payload arrived (with `types`) — the favorite button's
-            // text-only enablement depends on it, so re-evaluate.
-            modalDetailItem = data.item;
-            updateModalUtils();
-          }
-        })
-        .catch(function () { /* keep the preview */ });
-    }
+    loadModalDetail(item);
   }
 
   /* Where focus came from, so that putting the dialog away puts the reader back
      on the row they opened it from rather than at the top of the document. */
   var modalReturnFocus = null;
+  var modalReturnFocusState = null;
 
   /** The dialog's own keyboard contract.
    *
@@ -4459,8 +4725,10 @@ html.light .upload-btn {
    * buttons: which buttons this dialog shows depends on the clip. */
   function openModalEl() {
     modalReturnFocus = document.activeElement;
+    modalReturnFocusState = saveRenderedFocus(historyList);
     modalEl.classList.add('modal-mask--show');
     modalEl.setAttribute('aria-hidden', 'false');
+    modalEl.removeAttribute('inert');
     if (modalBox && modalBox.focus) modalBox.focus();
   }
 
@@ -4494,11 +4762,19 @@ html.light .upload-btn {
   function closeModal() {
     modalEl.classList.remove('modal-mask--show');
     modalEl.setAttribute('aria-hidden', 'true');
+    modalEl.setAttribute('inert', '');
+    modalDetailRequestId += 1;
     modalImage.classList.remove('modal__image--zoomed');
     modalEntryId = null;
     modalDetailItem = null;
-    if (modalReturnFocus && modalReturnFocus.focus) modalReturnFocus.focus();
+    modalDetailSource = null;
+    modalContentComplete = false;
+    modalDetailFailed = false;
+    setModalDetailStatus('', false);
+    if (modalReturnFocusState) restoreRenderedFocus(historyList, modalReturnFocusState);
+    else if (modalReturnFocus && modalReturnFocus.isConnected && modalReturnFocus.focus) modalReturnFocus.focus();
     modalReturnFocus = null;
+    modalReturnFocusState = null;
   }
 
   modalEl.addEventListener('keydown', function (event) {
@@ -4513,12 +4789,13 @@ html.light .upload-btn {
   });
 
   document.getElementById('modalClose').addEventListener('click', closeModal);
+  modalDetailRetry.addEventListener('click', function () { loadModalDetail(modalDetailSource); });
   modalEl.addEventListener('click', function (e) { if (e.target === modalEl) closeModal(); });
 
   document.getElementById('modalCopy').addEventListener('click', function () {
     // Copy is text-only — no-op when an image is being displayed.
-    if (modalText.style.display === 'none') return;
-    var text = modalText.textContent;
+    if (modalText.style.display === 'none' || !modalContentComplete) return;
+    var text = modalDetailItem ? getFullText(modalDetailItem) : '';
     if (!text) return;
     // navigator.clipboard needs a secure context (HTTPS) — on plain HTTP LAN
     // fall back to a hidden textarea + execCommand, and finally tell the user
@@ -4552,6 +4829,10 @@ html.light .upload-btn {
   var modalEntryId = null;
   var modalActionBusy = false;
   var modalDetailItem = null;
+  var modalContentComplete = false;
+  var modalDetailFailed = false;
+  var modalDetailSource = null;
+  var modalDetailRequestId = 0;
 
   function findHistById(eid) {
     for (var i = 0; i < historyItems.length; i++) {
@@ -4578,7 +4859,7 @@ html.light .upload-btn {
     // *is* one: the button appears once the detail payload says so, and goes
     // away again for the next clip that is not.
     var link = has ? openableUrl(getFullText(detail)) : '';
-    histOpenBtn.style.display = link ? '' : 'none';
+    histOpenBtn.style.display = link && modalContentComplete ? '' : 'none';
     // No entry_id means the server cannot address this row, so nothing below
     // has an action to take.
     if (!has) return;
@@ -4589,7 +4870,8 @@ html.light .upload-btn {
     histDelBtn.textContent = T.histDel;
     histPushBtn.textContent = T.histPush;
     histOpenBtn.textContent = T.histOpenLink;
-    histFavBtn.disabled = isImageOnly;
+    histFavBtn.disabled = isImageOnly || !modalContentComplete;
+    modalCopyBtn.disabled = !modalContentComplete || modalText.style.display === 'none';
   }
 
   // A guard shared by all four actions: one modal, one in-flight mutation —
@@ -4813,6 +5095,7 @@ html.light .upload-btn {
     rowFavBtn.style.display = isImageRow(item) ? 'none' : '';
     rowSheetEl.classList.add('modal-mask--show');
     rowSheetEl.setAttribute('aria-hidden', 'false');
+    rowSheetEl.removeAttribute('inert');
     if (rowSheetBox && rowSheetBox.focus) rowSheetBox.focus();
   }
 
@@ -4820,6 +5103,7 @@ html.light .upload-btn {
     if (!rowSheetEl || !rowSheetEl.classList.contains('modal-mask--show')) return;
     rowSheetEl.classList.remove('modal-mask--show');
     rowSheetEl.setAttribute('aria-hidden', 'true');
+    rowSheetEl.setAttribute('inert', '');
     sheetEntryId = null;
     // The row may be gone by now — an action re-renders the list — and
     // focusing a detached node drops focus to the body, which is worse than
@@ -4875,6 +5159,7 @@ html.light .upload-btn {
    */
   var SEND_MAX = 100000;
   var SEND_COUNT_FROM = SEND_MAX - 1000;
+  document.getElementById('sendLabel').textContent = T.sendLabel;
   function renderSendHint() {
     var hint = document.getElementById('sendHint');
     var n = (sendText.value || '').length;
@@ -4882,7 +5167,17 @@ html.light .upload-btn {
     var pattern = n >= SEND_MAX ? T.sendLimitHint : T.sendCountHint;
     hint.textContent = pattern.replace('{n}', String(n)).replace('{max}', String(SEND_MAX));
   }
-  sendText.addEventListener('input', renderSendHint);
+  sendText.addEventListener('input', function () {
+    sendText.removeAttribute('aria-invalid');
+    renderSendHint();
+  });
+  sendText.addEventListener('keydown', function (event) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      sendBtn.click();
+    }
+  });
 
   /* Tap to paste, at the caret rather than over whatever is already typed: the
      clipboard is a second half of a sentence as often as it is the whole one.
@@ -4907,27 +5202,40 @@ html.light .upload-btn {
           sendText.value += text;
         }
         renderSendHint();
+        sendText.removeAttribute('aria-invalid');
         try { sendText.focus(); } catch (e) {}
       }).catch(function () { showToast(T.pasteBlocked, true); });
     });
   }
 
   var sendBtn = document.getElementById('sendBtn');
+  sendBtn.setAttribute('aria-label', T.sendBtn);
   sendBtn.addEventListener('click', function () {
-    var text = sendText.value.trim();
-    if (!text) { showToast(T.sendEmpty, true); return; }
+    var raw = sendText.value;
+    var text = raw.trim();
+    if (!text) {
+      sendText.setAttribute('aria-invalid', 'true');
+      sendText.focus();
+      showToast(T.sendEmpty, true);
+      return;
+    }
+    sendText.removeAttribute('aria-invalid');
     sendBtn.disabled = true;
+    sendBtn.textContent = T.sending;
+    sendBtn.setAttribute('aria-busy', 'true');
     apiFetch('/api/push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: text }),
+      body: JSON.stringify({ text: raw }),
     })
       .then(function (res) {
         sendBtn.disabled = false;
+        sendBtn.textContent = T.sendBtn;
+        sendBtn.removeAttribute('aria-busy');
         // A 403 (stale token) surfaces as the localized token-expired message
         // instead of the server's English error string.
         if (res.status === 403) {
-          showToast(T.tokenExpired, true);
+          notifyTokenExpired();
           return;
         }
         if (res.data.ok) {
@@ -4940,6 +5248,8 @@ html.light .upload-btn {
       })
       .catch(function () {
         sendBtn.disabled = false;
+        sendBtn.textContent = T.sendBtn;
+        sendBtn.removeAttribute('aria-busy');
         showToast(T.sendFail + ' · ' + failHint(), true);
       });
   });
@@ -5078,18 +5388,16 @@ html.light .upload-btn {
   fileInput.addEventListener('change', function () {
     if (!fileInput.files || fileInput.files.length === 0) return;
     var files = Array.prototype.slice.call(fileInput.files);
-    var total = 0;
-    for (var i = 0; i < files.length; i++) total += files[i].size;
-    // Pre-flight check: the server buffers the whole body and hard-caps at
-    // 32 MB — reject oversized selections before starting the upload.  Leave
-    // a 64 KB headroom so multipart boundaries / headers never push the actual
-    // request body past the server's Content-Length cap.
-    if (total > MAX_UPLOAD_BYTES - 64 * 1024) {
-      showToast(T.uploadTooLarge, true);
-      fileInput.value = '';
-      return;
+    var accepted = [];
+    var tooLarge = false;
+    for (var i = 0; i < files.length; i++) {
+      // One request per file: judge each body, not the combined selection.
+      if (files[i].size > MAX_UPLOAD_BYTES - 64 * 1024) tooLarge = true;
+      else accepted.push(files[i]);
     }
-    startUpload(files);
+    fileInput.value = '';
+    if (tooLarge) showToast(T.uploadTooLarge, true);
+    if (accepted.length > 0) startUpload(accepted);
   });
 
   uploadCancelBtn.addEventListener('click', function () {
@@ -5111,29 +5419,37 @@ html.light .upload-btn {
     // Skip a silent poll tick while a request is already in flight.
     if (filesLoading && silent) return;
     filesLoading = true;
+    var filesFocus = saveRenderedFocus(fileList);
+    fileList.setAttribute('aria-busy', 'true');
     if (!silent) {
-      fileList.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div>';
+      fileList.innerHTML = '<div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div><div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div>';
     }
     getJson('/api/files')
       .then(function (data) {
         filesLoading = false;
+        fileList.setAttribute('aria-busy', 'false');
         var files = (data && data.files) || [];
         if (files.length === 0) {
           fileList.innerHTML = '<div class="empty"><div class="empty__icon">📁</div><div class="empty__text">' + esc(T.emptyFiles) + '</div></div>';
+          addEmptyAction(fileList, T.uploadBtn, function () { fileInput.click(); });
+          restoreRenderedFocus(fileList, filesFocus);
           return;
         }
         fileList.innerHTML = '';
         files.forEach(function (f) {
           var el = document.createElement('div');
           el.className = 'f-item';
+          el.setAttribute('data-focus-key', String(f.name));
           el.innerHTML =
-            '<div class="f-item__icon">📄</div>' +
-            '<div class="f-item__body">' +
-              '<div class="f-item__name">' + esc(f.name) + '</div>' +
-              '<div class="f-item__meta">' + esc(f.size) + ' · ' + esc(f.time) + '</div>' +
-            '</div>' +
-            '<button class="f-item__delete" title="' + esc(T.fileDelete) + '">✕</button>';
-          el.addEventListener('click', function () {
+            '<button type="button" class="f-item__open" aria-label="' + esc(T.fileDownload + ': ' + f.name) + '">' +
+              '<div class="f-item__icon">📄</div>' +
+              '<div class="f-item__body">' +
+                '<div class="f-item__name">' + esc(f.name) + '</div>' +
+                '<div class="f-item__meta">' + esc(f.size) + ' · ' + esc(f.time) + '</div>' +
+              '</div>' +
+            '</button>' +
+            '<button class="f-item__delete" title="' + esc(T.fileDelete) + '" aria-label="' + esc(T.fileDelete + ': ' + f.name) + '">✕</button>';
+          function downloadFile() {
             var a = document.createElement('a');
             a.href = apiUrl('/api/download?file=' + encodeURIComponent(f.name));
             a.download = f.name;
@@ -5141,7 +5457,8 @@ html.light .upload-btn {
             a.click();
             document.body.removeChild(a);
             showToast(T.fileDownload);
-          });
+          }
+          el.addEventListener('click', downloadFile);
           // The row itself downloads on tap; the delete button stops
           // propagation so it deletes instead of triggering a download.
           el.querySelector('.f-item__delete').addEventListener('click', function (ev) {
@@ -5150,17 +5467,20 @@ html.light .upload-btn {
           });
           fileList.appendChild(el);
         });
+        restoreRenderedFocus(fileList, filesFocus);
       })
       .catch(function (err) {
         filesLoading = false;
+        fileList.setAttribute('aria-busy', 'false');
         // Same stale-token handling as history: notify even on silent polls.
         if (err && err.status === 403) notifyTokenExpired();
-        if (!silent) {
-          var msg = (err && err.status === 403)
-            ? esc(T.tokenExpired)
-            : esc(T.loadFail) + '<br>' + esc(failHint(err));
-          fileList.innerHTML = '<div class="empty"><div class="empty__icon">⚠️</div><div class="empty__text">' + msg + '</div></div>';
+        if (silent) {
+          showInlineLoadError(fileList, err, function () { loadFiles(); });
+          return;
         }
+        fileList.innerHTML = loadErrorHtml(err);
+        addEmptyAction(fileList, T.retry, function () { loadFiles(); });
+        restoreRenderedFocus(fileList, filesFocus);
       });
   }
 
@@ -5178,11 +5498,11 @@ html.light .upload-btn {
           showToast(T.fileDeleted);
           loadFiles();
         } else {
-          showToast(apiError(res.data, T.uploadFail), true);
+          showToast(apiError(res.data, T.fileDeleteFail), true);
         }
       })
       .catch(function () {
-        showToast(T.uploadFail + ' · ' + failHint(), true);
+        showToast(T.fileDeleteFail + ' · ' + failHint(), true);
       });
   }
 
@@ -5215,6 +5535,16 @@ html.light .upload-btn {
   var chatOpenSession = null;
   var chatMessages = [];
   var chatLoading = false;
+  var chatLoadError = '';
+  // Errors belong to the endpoint that produced them.  A light poll refreshes
+  // only one endpoint, so it must not clear a failure from another source.
+  var chatLoadErrorSources = {};
+  // Every conversation switch retires the requests started for the old view.
+  var chatGeneration = 0;
+  var chatDevicesLoaded = false;
+  var chatSessionsLoaded = false;
+  var phoneChatLoaded = false;
+  var chatMessagesLoaded = false;
   var chatInviteBusy = '';
   var chatLastMsgCount = 0;
   var chatScrollBottom = false;
@@ -5363,12 +5693,12 @@ html.light .upload-btn {
       var meta = '';
       if (failed) {
         meta += '<span class="chat-bubble__failed">' + esc(T.chatTextFailed) + '</span>';
-        meta += '<button class="chat-bubble__retry" data-resend-entry="' + esc(m.entry_id) + '" title="' + esc(T.chatResend) + '">⟳</button>';
+        meta += '<button class="chat-bubble__retry" data-resend-entry="' + esc(m.entry_id) + '" data-focus-key="' + esc('chat-resend:' + chatOpenSession + ':' + m.entry_id) + '" title="' + esc(T.chatResend) + '" aria-label="' + esc(T.chatResend) + '">⟳</button>';
       }
       // Text bubbles get an explicit copy affordance — mobile webviews make
       // long-press selection unreliable, so the meta row always carries a
       // small copy button (label + tooltip share the localized copy string).
-      meta += '<button class="chat-bubble__copy" data-copy-msg title="' + esc(T.copy) + '">' + esc(T.copy) + '</button>';
+      meta += '<button class="chat-bubble__copy" data-copy-msg data-focus-key="' + esc('chat-copy:' + chatOpenSession + ':' + m.entry_id) + '" title="' + esc(T.copy) + '">' + esc(T.copy) + '</button>';
       return '<div class="chat-msg-row"><div class="chat-bubble' + (m.outgoing ? ' chat-bubble--out' : ' chat-bubble--in') + (failed ? ' chat-bubble--failed' : '') + '">' +
         '<div class="chat-bubble__text">' + esc(m.text || '') + '</div>' +
         '<div class="chat-bubble__meta">' + meta + esc(fmtClock(m.ts)) + '</div>' +
@@ -5377,12 +5707,12 @@ html.light .upload-btn {
     // File card.
     var acts = '';
     if (!chatOpenToAll && !m.outgoing && m.status === 'await_accept') {
-      acts += '<button class="chat-action-btn chat-action-btn--accept" data-file-action="accept" data-transfer-id="' + esc(m.transfer_id) + '">' + esc(T.chatAccept) + '</button>';
-      acts += '<button class="chat-action-btn chat-action-btn--decline" data-file-action="decline" data-transfer-id="' + esc(m.transfer_id) + '">' + esc(T.chatDecline) + '</button>';
+      acts += '<button class="chat-action-btn chat-action-btn--accept" data-file-action="accept" data-transfer-id="' + esc(m.transfer_id) + '" data-focus-key="' + esc('chat-file:' + chatOpenSession + ':' + m.transfer_id + ':accept') + '">' + esc(T.chatAccept) + '</button>';
+      acts += '<button class="chat-action-btn chat-action-btn--decline" data-file-action="decline" data-transfer-id="' + esc(m.transfer_id) + '" data-focus-key="' + esc('chat-file:' + chatOpenSession + ':' + m.transfer_id + ':decline') + '">' + esc(T.chatDecline) + '</button>';
     } else if (m.status === 'sending') {
-      acts += '<button class="chat-action-btn chat-action-btn--danger" data-file-action="cancel" data-transfer-id="' + esc(m.transfer_id) + '">' + esc(T.chatCancel) + '</button>';
+      acts += '<button class="chat-action-btn chat-action-btn--danger" data-file-action="cancel" data-transfer-id="' + esc(m.transfer_id) + '" data-focus-key="' + esc('chat-file:' + chatOpenSession + ':' + m.transfer_id + ':cancel') + '">' + esc(T.chatCancel) + '</button>';
     } else if (m.status === 'done' && m.saved_path) {
-      acts += '<button class="chat-action-btn chat-action-btn--accept" data-download-transfer="' + esc(m.transfer_id) + '" data-filename="' + esc(m.file_name || '') + '">' + esc(T.chatDownload) + '</button>';
+      acts += '<button class="chat-action-btn chat-action-btn--accept" data-download-transfer="' + esc(m.transfer_id) + '" data-filename="' + esc(m.file_name || '') + '" data-focus-key="' + esc('chat-file:' + chatOpenSession + ':' + m.transfer_id + ':download') + '">' + esc(T.chatDownload) + '</button>';
     }
     return '<div class="chat-msg-row"><div class="chat-file' + (m.outgoing ? ' chat-file--out' : ' chat-file--in') + '">' +
       '<div class="chat-file__icon">📄</div>' +
@@ -5452,26 +5782,54 @@ html.light .upload-btn {
     if (empty) empty.hidden = !(query && shown === 0);
   }
 
+  function chatSetLoadError(source, err) {
+    if (err) chatLoadErrorSources[source] = err;
+    else delete chatLoadErrorSources[source];
+    chatLoadError = '';
+    for (var key in chatLoadErrorSources) {
+      if (Object.prototype.hasOwnProperty.call(chatLoadErrorSources, key)) {
+        chatLoadError = chatLoadErrorSources[key];
+        break;
+      }
+    }
+  }
+
+  function chatErrorFor(sources) {
+    for (var i = 0; i < sources.length; i++) {
+      if (chatLoadErrorSources[sources[i]]) return chatLoadErrorSources[sources[i]];
+    }
+    return null;
+  }
+
+  function chatErrorHtml(sources) {
+    var err = chatErrorFor(sources || ['devices', 'sessions', 'phone', 'messages']);
+    if (!err) return '';
+    return '<div class="empty" role="alert"><div class="empty__icon">⚠️</div><div class="empty__text">' +
+      esc(T.loadFail) + '<br>' + esc(failHint(err)) + '</div></div>' +
+      '<button type="button" class="empty__action" data-chat-retry data-focus-key="chat-retry">' + esc(T.retry) + '</button>';
+  }
+
   function renderChatList() {
-    var html = '';
+    var chatFocus = saveRenderedFocus(chatView);
+    var html = chatErrorHtml(['devices', 'sessions', 'phone']);
     // The local computer is always addressable, even with no peer online.
     var lastPhone = phoneChatMessages.length
       ? phoneChatMessages[phoneChatMessages.length - 1]
       : null;
-    html += '<div class="chat-session" data-session-id="' + PHONE_CHAT_ID + '">' +
+    html += '<div class="chat-session" data-session-id="' + PHONE_CHAT_ID + '" data-focus-key="' + PHONE_CHAT_ID + '">' +
       '<span class="chat-session__dot chat-session__dot--on"></span>' +
       '<div class="chat-session__body">' +
         '<div class="chat-session__top">' +
           '<span class="chat-session__name">' + esc(T.chatComputer) + '</span>' +
           '<span class="chat-session__status">' + esc(T.chatComputerStatus) + '</span>' +
         '</div>' +
-        '<div class="chat-session__preview">' + esc(lastPhone ? lastPhone.text : T.chatComputerEmpty) + '</div>' +
+        '<div class="chat-session__preview">' + esc(lastPhone ? lastPhone.text : (phoneChatLoaded ? T.chatComputerEmpty : (chatLoadErrorSources.phone ? '' : T.loading))) + '</div>' +
       '</div>' +
       '<button class="chat-btn chat-btn--accent" data-open-session="' + PHONE_CHAT_ID + '">' + esc(T.chatEnter) + '</button>' +
     '</div>';
     html += '<div class="chat-hdr">💻 ' + esc(T.chatDevices) + '</div>';
     if (chatDevices.length === 0) {
-      html += '<div class="empty"><div class="empty__icon">📡</div><div class="empty__text">' + esc(T.chatEmptyDevices) + '</div></div>';
+      html += '<div class="empty"><div class="empty__icon">📡</div><div class="empty__text">' + esc(chatDevicesLoaded ? T.chatEmptyDevices : (chatLoadErrorSources.devices ? '' : T.loading)) + '</div></div>';
     } else {
       /* The rows carry the name they are found by, because the filter above
          them hides rows rather than re-rendering the list: a list rebuilt on
@@ -5481,7 +5839,7 @@ html.light .upload-btn {
         var d = chatDevices[i];
         var busy = chatInviteBusy === d.peer_id;
         var devName = ClipsyncFormat.deviceName(d) || d.peer_id || '';
-        html += '<div class="chat-device" data-device-name="' + esc(devName) + '">' +
+        html += '<div class="chat-device" data-device-name="' + esc(devName) + '" data-focus-key="' + esc(d.peer_id) + '">' +
           '<div class="chat-device__info">' +
             '<div class="chat-device__name">' + esc(devName) + '</div>' +
             '<div class="chat-device__badge' + (d.paired ? ' chat-device__badge--on' : '') + '">' + esc(d.paired ? T.chatPaired : T.chatUnpaired) + '</div>' +
@@ -5493,7 +5851,7 @@ html.light .upload-btn {
     }
     html += '<div class="chat-hdr">💬 ' + esc(T.chatSessions) + '</div>';
     if (chatSessions.length === 0) {
-      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(T.chatEmptySessions) + '</div></div>';
+      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(chatSessionsLoaded ? T.chatEmptySessions : (chatLoadErrorSources.sessions ? '' : T.loading)) + '</div></div>';
     } else {
       for (var j = 0; j < chatSessions.length; j++) {
         var s = chatSessions[j];
@@ -5503,17 +5861,17 @@ html.light .upload-btn {
         var bell = '';
         if (s.peer_id) {
           var muted = !!chatMutedSet[s.peer_id];
-          bell = '<button class="chat-bell" data-mute-peer="' + esc(s.peer_id) + '" title="' + esc(muted ? T.chatUnmute : T.chatMute) + '">' + (muted ? '🔕' : '🔔') + '</button>';
+          bell = '<button class="chat-bell" data-mute-peer="' + esc(s.peer_id) + '" title="' + esc(muted ? T.chatUnmute : T.chatMute) + '" aria-label="' + esc(muted ? T.chatUnmute : T.chatMute) + '">' + (muted ? '🔕' : '🔔') + '</button>';
         }
-        html += '<div class="chat-session" data-session-id="' + esc(s.session_id) + '">' +
-          '<span class="chat-session__dot' + (s.online ? ' chat-session__dot--on' : '') + '"></span>' +
-          '<div class="chat-session__body">' +
+        html += '<div class="chat-session" data-session-id="' + esc(s.session_id) + '" data-focus-key="' + esc(s.session_id) + '">' +
+          '<span class="chat-session__dot' + (s.online ? ' chat-session__dot--on' : '') + '" aria-hidden="true"></span>' +
+          '<button type="button" class="chat-session__open" data-open-session="' + esc(s.session_id) + '" aria-label="' + esc(T.chatOpen + ': ' + (s.peer_name || s.peer_id)) + '">' +
             '<div class="chat-session__top">' +
               '<span class="chat-session__name">' + esc(s.peer_name || s.peer_id) + '</span>' +
               '<span class="chat-session__status ' + chatStatusClass(s.status) + '">' + esc(chatStatusLabel(s.status)) + '</span>' +
             '</div>' +
             '<div class="chat-session__preview">' + esc(s.last_preview || '') + '</div>' +
-          '</div>' +
+          '</button>' +
           bell +
           ((s.unread || 0) > 0 ? '<span class="chat-session__badge">' + ((s.unread > 99) ? '99+' : s.unread) + '</span>' : '') +
         '</div>';
@@ -5522,6 +5880,7 @@ html.light .upload-btn {
     chatView.innerHTML = html;
     syncDeviceFilterBar();
     applyDeviceFilter();
+    restoreRenderedFocus(chatView, chatFocus);
   }
 
   function renderChatConversation() {
@@ -5529,29 +5888,32 @@ html.light .upload-btn {
     var sess = chatOpenSessionObj();
     var name = sess ? (sess.peer_name || sess.peer_id) : '';
     var status = sess ? chatStatusLabel(sess.status) : '';
+    // Preserve every focused conversation control, not only the composer.  A
+    // poll can rebuild while a keyboard user is on Back, Copy or Resend.
+    var prevInput = document.getElementById('chatInput');
+    var chatFocus = prevInput ? saveRenderedFocus(chatView) : null;
     // Preserve the draft across re-renders: the composer input is rebuilt by
     // this render, and a poll landing mid-typing (incoming message, status
     // flip, typing-indicator change) must not wipe what the user has typed.
-    var prevInput = document.getElementById('chatInput');
     var draft = prevInput ? prevInput.value : null;
-    var html = '';
+    var html = chatErrorHtml(['sessions', 'messages']);
     html += '<div class="chat-conv__hdr">' +
-      '<button class="chat-btn chat-btn--ghost" id="chatBackBtn">' + esc(T.chatBack) + '</button>' +
+      '<button class="chat-btn chat-btn--ghost" id="chatBackBtn" data-focus-key="chat-back">' + esc(T.chatBack) + '</button>' +
       '<div class="chat-conv__name">' + esc(name) + '</div>' +
       '<div class="chat-conv__status">' + esc(status) + '</div>' +
-      (sess ? '<button class="chat-btn chat-btn--dangerghost" id="chatCloseBtn" title="' + esc(T.chatCloseSession) + '">🗑</button>' : '') +
+      (sess ? '<button class="chat-btn chat-btn--dangerghost" id="chatCloseBtn" data-focus-key="chat-close" title="' + esc(T.chatCloseSession) + '" aria-label="' + esc(T.chatCloseSession) + '">🗑</button>' : '') +
     '</div>';
     if (sess && sess.status === 'invited') {
       html += '<div class="chat-invite-banner">' +
         '<span class="chat-invite-banner__name">' + esc(name) + '</span>' +
         '<span>' + esc(T.chatInviteBanner) + '</span>' +
-        '<button class="chat-action-btn chat-action-btn--accept" data-invite-action="accept">' + esc(T.chatAccept) + '</button>' +
-        '<button class="chat-action-btn chat-action-btn--decline" data-invite-action="decline">' + esc(T.chatDecline) + '</button>' +
+        '<button class="chat-action-btn chat-action-btn--accept" data-invite-action="accept" data-focus-key="chat-invite-accept">' + esc(T.chatAccept) + '</button>' +
+        '<button class="chat-action-btn chat-action-btn--decline" data-invite-action="decline" data-focus-key="chat-invite-decline">' + esc(T.chatDecline) + '</button>' +
       '</div>';
     }
     html += '<div class="chat-conv__msgs">';
     if (chatMessages.length === 0) {
-      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(T.chatEmptyConv) + '</div></div>';
+      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(chatMessagesLoaded ? T.chatEmptyConv : (chatLoadErrorSources.messages ? '' : T.loading)) + '</div></div>';
     } else {
       for (var i = 0; i < chatMessages.length; i++) {
         html += chatMsgHtml(chatMessages[i]);
@@ -5562,17 +5924,19 @@ html.light .upload-btn {
       (Date.now() < chatPeerTypingUntil ? '' : ' style="display:none"') + '>' +
       esc(T.chatTyping) + '</div>';
     html += '<div class="chat-composer">' +
-      (window.__CLIPSYNC_REMOTE__ ? '' : '<button class="chat-composer__attach" id="chatAttachBtn" title="' + esc(T.chatAttach) + '"' + (chatFileBusy ? ' disabled' : '') + '>' + (chatFileBusy ? '…' : '📎') + '</button>') +
-      '<input class="chat-composer__input" id="chatInput" placeholder="' + esc(T.chatInputPlaceholder) + '" maxlength="4000" autocomplete="off">' +
-      '<button class="chat-composer__send" id="chatSendBtn">' + esc(T.chatSend) + '</button>' +
+      (window.__CLIPSYNC_REMOTE__ ? '' : '<button class="chat-composer__attach" id="chatAttachBtn" data-focus-key="chat-attach" title="' + esc(T.chatAttach) + '" aria-label="' + esc(T.chatAttach) + '"' + (chatFileBusy ? ' disabled' : '') + '>' + (chatFileBusy ? '…' : '📎') + '</button>') +
+      '<input class="chat-composer__input" id="chatInput" data-focus-key="chat-input" placeholder="' + esc(T.chatInputPlaceholder) + '" aria-label="' + esc(T.chatInputPlaceholder) + '" maxlength="4000" autocomplete="off">' +
+      '<button class="chat-composer__send" id="chatSendBtn" data-focus-key="chat-send">' + esc(T.chatSend) + '</button>' +
     '</div>';
     chatView.innerHTML = html;
     syncDeviceFilterBar();
     var input = document.getElementById('chatInput');
-    if (input) {
-      if (draft !== null && input.value !== draft) input.value = draft;
+    if (input && draft !== null && input.value !== draft) input.value = draft;
+    restoreRenderedFocus(chatView, chatFocus);
+    // Keep the original first-open convenience without stealing focus from a
+    // control elsewhere on the page during a later poll.
+    if (!chatFocus && !prevInput && input) {
       try { input.focus(); } catch (e) {}
-      try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
     }
     if (chatScrollBottom) {
       chatScrollBottom = false;
@@ -5597,31 +5961,34 @@ html.light .upload-btn {
   }
   function renderComputerConversation() {
     var prevInput = document.getElementById('chatInput');
+    var chatFocus = prevInput ? saveRenderedFocus(chatView) : null;
     var draft = prevInput ? prevInput.value : null;
-    var html = '';
+    var html = chatErrorHtml(['phone']);
     html += '<div class="chat-conv__hdr">' +
-      '<button class="chat-btn chat-btn--ghost" id="chatBackBtn">' + esc(T.chatBack) + '</button>' +
+      '<button class="chat-btn chat-btn--ghost" id="chatBackBtn" data-focus-key="chat-back">' + esc(T.chatBack) + '</button>' +
       '<div class="chat-conv__name">' + esc(T.chatComputer) + '</div>' +
       '<div class="chat-conv__status">' + esc(T.chatComputerStatus) + '</div>' +
     '</div>';
     html += '<div class="chat-conv__msgs">';
     if (!phoneChatMessages.length) {
-      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(T.chatComputerEmpty) + '</div></div>';
+      html += '<div class="empty"><div class="empty__icon">💬</div><div class="empty__text">' + esc(phoneChatLoaded ? T.chatComputerEmpty : (chatLoadErrorSources.phone ? '' : T.loading)) + '</div></div>';
     } else {
       for (var i = 0; i < phoneChatMessages.length; i++) html += chatMsgHtml(phoneChatAsMessage(phoneChatMessages[i]));
     }
     html += '</div>';
     html += '<div class="chat-composer">' +
-      '<input class="chat-composer__input" id="chatInput" placeholder="' + esc(T.chatInputPlaceholder) + '" maxlength="4000" autocomplete="off">' +
-      '<button class="chat-composer__send" id="chatSendBtn">' + esc(T.chatSend) + '</button>' +
+      '<input class="chat-composer__input" id="chatInput" data-focus-key="chat-input" placeholder="' + esc(T.chatInputPlaceholder) + '" aria-label="' + esc(T.chatInputPlaceholder) + '" maxlength="4000" autocomplete="off">' +
+      '<button class="chat-composer__send" id="chatSendBtn" data-focus-key="chat-send">' + esc(T.chatSend) + '</button>' +
     '</div>';
     chatView.innerHTML = html;
     syncDeviceFilterBar();
     var input = document.getElementById('chatInput');
-    if (input) {
-      if (draft !== null && input.value !== draft) input.value = draft;
+    if (input && draft !== null && input.value !== draft) input.value = draft;
+    restoreRenderedFocus(chatView, chatFocus);
+    // Keep the original first-open convenience without stealing focus from a
+    // control elsewhere on the page during a later poll.
+    if (!chatFocus && !prevInput && input) {
       try { input.focus(); } catch (e) {}
-      try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) {}
     }
     if (chatScrollBottom) { chatScrollBottom = false; scrollChatToBottom(); }
     chatComputerSigPrev = phoneChatSignature();
@@ -5643,52 +6010,74 @@ html.light .upload-btn {
    */
   function refreshChatLight() {
     if (chatLoading) return;
+    var generation = chatGeneration;
+    var sessionId = chatOpenSession;
+    var sources = sessionId === PHONE_CHAT_ID ? ['phone'] : (sessionId ? ['sessions', 'messages'] : ['devices', 'sessions', 'phone']);
+    var hadError = !!chatErrorFor(sources);
     chatLoading = true;
-    var done = function () { chatLoading = false; };
-    if (chatOpenSession === PHONE_CHAT_ID) {
+    var current = function () { return generation === chatGeneration && sessionId === chatOpenSession; };
+    var done = function () { if (current()) chatLoading = false; };
+    var failed = function (source, err) {
+      if (!current()) return;
+      if (err && err.status === 403) notifyTokenExpired();
+      chatSetLoadError(source, err || new Error('chat'));
+    };
+    if (sessionId === PHONE_CHAT_ID) {
       getJson('/api/phone-chat/messages?after_id=0').then(function (d) {
+        if (!current()) return;
         phoneChatMessages = (d && d.messages) || phoneChatMessages;
         phoneChatLastId = (d && d.last_id) || phoneChatLastId;
+        phoneChatLoaded = true;
+        chatSetLoadError('phone', '');
         done();
-        // Only a changed transcript is worth rebuilding the view for: the
-        // poll used to redraw every few seconds, which scrolled the reader's
-        // place away (and looked like the page had emptied and come back).
-        if (phoneChatSignature() !== chatComputerSigPrev) renderComputerConversation();
+        if (phoneChatSignature() !== chatComputerSigPrev || hadError) renderComputerConversation();
       }, function (err) {
+        if (!current()) return;
         done();
-        if (err && err.status === 403) notifyTokenExpired();
+        failed('phone', err);
+        renderComputerConversation();
       });
       return;
     }
-    if (chatOpenSession) {
-      getJson('/api/chat/messages?session_id=' + encodeURIComponent(chatOpenSession)).then(function (d) {
+    if (sessionId) {
+      getJson('/api/chat/messages?session_id=' + encodeURIComponent(sessionId)).then(function (d) {
+        if (!current()) return;
         var msgs = (d && d.messages) || [];
         done();
         if (msgs.length > chatLastMsgCount) chatScrollBottom = true;
         chatLastMsgCount = msgs.length;
         chatMessages = msgs;
+        chatMessagesLoaded = true;
+        chatSetLoadError('messages', '');
         var sig = chatConvSignature();
-        if (sig !== chatConvSigPrev) {
+        if (sig !== chatConvSigPrev || hadError) {
           chatConvSigPrev = sig;
           renderChatConversation();
         }
       }, function (err) {
+        if (!current()) return;
         done();
-        if (err && err.status === 403) notifyTokenExpired();
+        failed('messages', err);
+        renderChatConversation();
       });
       return;
     }
     getJson('/api/chat/sessions').then(function (d) {
+      if (!current()) return;
       chatSessions = (d && d.sessions) || [];
+      chatSessionsLoaded = true;
       var muted = (d && d.muted) || [];
       chatMutedSet = {};
       for (var i = 0; i < muted.length; i++) chatMutedSet[muted[i]] = true;
       if (d && typeof d.open_to_all === 'boolean') chatOpenToAll = d.open_to_all;
+      chatSetLoadError('sessions', '');
       done();
       renderChatList();
     }, function (err) {
+      if (!current()) return;
       done();
-      if (err && err.status === 403) notifyTokenExpired();
+      failed('sessions', err);
+      renderChatList();
     });
   }
 
@@ -5698,54 +6087,95 @@ html.light .upload-btn {
       refreshChatLight();
       return;
     }
+    var generation = chatGeneration;
+    var sessionId = chatOpenSession;
+    var current = function () { return generation === chatGeneration && sessionId === chatOpenSession; };
     chatLoading = true;
-    if (!silent && chatOpenSession === null && chatDevices.length === 0 && chatSessions.length === 0) {
+    if (!silent && sessionId === null && chatDevices.length === 0 && chatSessions.length === 0) {
       chatView.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>';
     }
-    var pPhone = getJson('/api/phone-chat/messages?after_id=0')
-      .then(function (d) { return d || {}; }, function () { return {}; });
-    var pDev = getJson('/api/chat/devices').then(function (d) { return d.devices || []; }, function (err) { if (err && err.status === 403) notifyTokenExpired(); return []; });
-    var pSess = getJson('/api/chat/sessions').then(function (d) { return d || {}; }, function (err) { if (err && err.status === 403) notifyTokenExpired(); return {}; });
+    var request = function (path) {
+      return getJson(path).then(function (data) {
+        return { ok: true, data: data || {} };
+      }, function (err) {
+        if (err && err.status === 403) notifyTokenExpired();
+        return { ok: false, error: err || new Error('chat') };
+      });
+    };
+    var pPhone = request('/api/phone-chat/messages?after_id=0');
+    var pDev = request('/api/chat/devices');
+    var pSess = request('/api/chat/sessions');
     Promise.all([pDev, pSess, pPhone]).then(function (out) {
-      chatDevices = out[0];
-      chatSessions = (out[1] && out[1].sessions) || [];
-      var mutedList = (out[1] && out[1].muted) || [];
-      chatMutedSet = {};
-      for (var mi = 0; mi < mutedList.length; mi++) chatMutedSet[mutedList[mi]] = true;
-      if (out[1] && typeof out[1].open_to_all === 'boolean') chatOpenToAll = out[1].open_to_all;
-      phoneChatMessages = (out[2] && out[2].messages) || [];
-      phoneChatLastId = (out[2] && out[2].last_id) || 0;
-      if (chatOpenSession === PHONE_CHAT_ID) {
+      if (!current()) return;
+      chatSetLoadError('devices', out[0].ok ? '' : out[0].error);
+      chatSetLoadError('sessions', out[1].ok ? '' : out[1].error);
+      chatSetLoadError('phone', out[2].ok ? '' : out[2].error);
+      if (out[0].ok) {
+        chatDevices = out[0].data.devices || [];
+        chatDevicesLoaded = true;
+      }
+      if (out[1].ok) {
+        chatSessions = out[1].data.sessions || [];
+        chatSessionsLoaded = true;
+        var mutedList = out[1].data.muted || [];
+        chatMutedSet = {};
+        for (var mi = 0; mi < mutedList.length; mi++) chatMutedSet[mutedList[mi]] = true;
+        if (typeof out[1].data.open_to_all === 'boolean') chatOpenToAll = out[1].data.open_to_all;
+      }
+      if (out[2].ok) {
+        phoneChatMessages = out[2].data.messages || [];
+        phoneChatLastId = out[2].data.last_id || 0;
+        phoneChatLoaded = true;
+      }
+      if (sessionId === PHONE_CHAT_ID) {
         getJson('/api/phone-chat/messages?after_id=0&mark_read=1')
           .then(function (d) {
+            if (!current()) return;
             phoneChatMessages = (d && d.messages) || phoneChatMessages;
+            phoneChatLoaded = true;
+            chatSetLoadError('phone', '');
             chatLoading = false;
             renderComputerConversation();
-          }, function () { chatLoading = false; renderComputerConversation(); });
+          }, function (err) {
+            if (!current()) return;
+            if (err && err.status === 403) notifyTokenExpired();
+            chatSetLoadError('phone', err || new Error('chat'));
+            chatLoading = false;
+            renderComputerConversation();
+          });
         return;
       }
       refreshChatPeerTyping();
-      if (!chatOpenSession) {
+      if (!sessionId) {
         chatLoading = false;
         renderChatList();
         return;
       }
+      if (!out[1].ok) {
+        chatLoading = false;
+        renderChatConversation();
+        return;
+      }
       var found = false;
       for (var i = 0; i < chatSessions.length; i++) {
-        if (chatSessions[i].session_id === chatOpenSession) { found = true; break; }
+        if (chatSessions[i].session_id === sessionId) { found = true; break; }
       }
       if (!found) {
         chatOpenSession = null;
         chatLastMsgCount = 0;
+        chatMessagesLoaded = false;
         chatConvSigPrev = '';
         chatLoading = false;
         renderChatList();
         return;
       }
-      getJson('/api/chat/messages?session_id=' + encodeURIComponent(chatOpenSession))
+      getJson('/api/chat/messages?session_id=' + encodeURIComponent(sessionId))
         .then(function (d) {
+          if (!current()) return;
           var msgs = (d && d.messages) || [];
           chatLoading = false;
+          chatSetLoadError('messages', '');
+          chatMessagesLoaded = true;
           if (msgs.length > chatLastMsgCount) chatScrollBottom = true;
           chatLastMsgCount = msgs.length;
           chatMessages = msgs;
@@ -5756,16 +6186,20 @@ html.light .upload-btn {
           }
         })
         .catch(function (err) {
+          if (!current()) return;
           chatLoading = false;
-          chatMessages = [];
+          chatSetLoadError('messages', err || new Error('chat'));
           if (err && err.status === 403) notifyTokenExpired();
-          if (!silent) renderChatConversation();
+          renderChatConversation();
         });
     });
   }
 
   function chatOpen(sessionId) {
+    chatGeneration += 1;
+    chatLoading = false;
     chatOpenSession = sessionId;
+    chatSetLoadError('messages', '');
     chatLastMsgCount = 0;
     chatConvSigPrev = '';
     chatComputerSigPrev = '';
@@ -5775,6 +6209,8 @@ html.light .upload-btn {
   }
 
   function chatBack() {
+    chatGeneration += 1;
+    chatLoading = false;
     chatOpenSession = null;
     chatLastMsgCount = 0;
     chatConvSigPrev = '';
@@ -5848,14 +6284,15 @@ html.light .upload-btn {
     // Double-submit guard: two rapid taps must not POST twice before the
     // first response clears the input.
     if (chatSending) return;
-    var text = input.value.trim();
+    var raw = input.value;
+    var text = raw.trim();
     if (!text) { showToast(T.chatSendEmpty, true); return; }
     chatSending = true;
     if (chatOpenSession === PHONE_CHAT_ID) {
       apiFetch('/api/phone-chat/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: text }),
+        body: JSON.stringify({ text: raw }),
       }).then(function (res) {
         chatSending = false;
         if (res.status === 403) { notifyTokenExpired(); return; }
@@ -5867,7 +6304,7 @@ html.light .upload-btn {
     apiFetch('/api/chat/text', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: chatOpenSession, text: text }),
+      body: JSON.stringify({ session_id: chatOpenSession, text: raw }),
     })
       .then(function (res) {
         chatSending = false;
@@ -5899,6 +6336,10 @@ html.light .upload-btn {
     })
       .then(function (res) {
         if (res.status === 403) { notifyTokenExpired(); return; }
+        if (!res.data || res.data.ok !== true) {
+          showToast(apiError(res.data, action === 'decline' ? T.chatInviteFailed : T.chatSendFail), true);
+          return;
+        }
         if (action === 'decline') {
           chatBack();
         } else {
@@ -6046,7 +6487,7 @@ html.light .upload-btn {
       .then(function (res) {
         chatClosing = false;
         if (res.status === 403) { notifyTokenExpired(); return; }
-        if (res.data && res.data.ok !== false) {
+        if (res.data && res.data.ok === true) {
           chatBack();
         } else {
           showToast(apiError(res.data, T.chatSendFail), true);
@@ -6157,6 +6598,8 @@ html.light .upload-btn {
     // deliberately ignores clicks on buttons.
     var openBtn = el.closest ? el.closest('[data-open-session]') : null;
     if (openBtn) { chatOpen(openBtn.getAttribute('data-open-session')); return; }
+    var retryBtn = el.closest ? el.closest('[data-chat-retry]') : null;
+    if (retryBtn) { loadChat(false); return; }
     var startBtn = el.closest ? el.closest('[data-start-peer]') : null;
     if (startBtn) { chatStartInvite(startBtn.getAttribute('data-start-peer')); return; }
     // Mute bell — must be checked BEFORE the session row: the bell lives
@@ -6189,6 +6632,7 @@ html.light .upload-btn {
   });
 
   chatView.addEventListener('keydown', function (e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && e.target && e.target.id === 'chatInput') {
       e.preventDefault();
       chatSend();
@@ -6275,6 +6719,7 @@ html.light .upload-btn {
   }
 
   function renderTransfers() {
+    var transfersFocus = saveRenderedFocus(transfersView);
     var html = '';
     html += '<div class="tr-section"><div class="tr-hdrrow"><div class="chat-hdr">📡 ' + esc(T.trActive) + '</div>' +
       (transferActive.length > 0
@@ -6297,7 +6742,7 @@ html.light .upload-btn {
         if (st) meta += (meta ? ' · ' : '') + esc(st);
         var speed = fmtSpeed(t.speed);
         if (t.eta) speed += (speed ? ' · ' : '') + '⏱ ' + esc(t.eta);
-        html += '<div class="tr-item">' +
+        html += '<div class="tr-item" data-focus-key="active:' + esc(t.id) + '">' +
           '<div class="tr-item__icon tr-item__icon--' + (t.direction === 'up' ? 'up' : 'down') + '">' + dir + '</div>' +
           '<div class="tr-item__body">' +
             '<div class="tr-item__name">' + esc(t.filename || T.trUnknownFile) + '</div>' +
@@ -6325,9 +6770,9 @@ html.light .upload-btn {
         if (canRetryTransfer(h)) {
           retryBtn = '<button class="tr-hitem__retry" data-retry-id="' + esc(h.id) + '"' +
             (retryBusyId === h.id ? ' disabled' : '') +
-            ' title="' + esc(T.trRetry) + '">' + (retryBusyId === h.id ? '…' : '↻') + '</button>';
+            ' title="' + esc(T.trRetry) + '" aria-label="' + esc(T.trRetry + ': ' + (h.filename || T.trUnknownFile)) + '">' + (retryBusyId === h.id ? '…' : '↻') + '</button>';
         }
-        html += '<div class="tr-hitem">' +
+        html += '<div class="tr-hitem" data-focus-key="history:' + esc(h.id) + '">' +
           '<div class="tr-hitem__icon ' + cls + '">' + (ok ? '✓' : '✕') + '</div>' +
           '<div class="tr-hitem__body">' +
             '<div class="tr-hitem__name">' + dir2 + ' ' + esc(h.filename || T.trUnknownFile) + '</div>' +
@@ -6339,11 +6784,13 @@ html.light .upload-btn {
     }
     html += '</div>';
     transfersView.innerHTML = html;
+    restoreRenderedFocus(transfersView, transfersFocus);
   }
 
   function loadTransfers(silent) {
     if (transfersLoading) return;
     transfersLoading = true;
+    var transfersErrorFocus = saveRenderedFocus(transfersView);
     if (!silent) transfersView.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div>';
     getJson('/api/transfer')
       .then(function (data) {
@@ -6355,10 +6802,13 @@ html.light .upload-btn {
       .catch(function (err) {
         transfersLoading = false;
         if (err && err.status === 403) notifyTokenExpired();
-        if (!silent) {
-          var msg = (err && err.status === 403) ? esc(T.tokenExpired) : esc(T.loadFail) + '<br>' + esc(failHint(err));
-          transfersView.innerHTML = '<div class="empty"><div class="empty__icon">⚠️</div><div class="empty__text">' + msg + '</div></div>';
+        if (silent) {
+          showInlineLoadError(transfersView, err, function () { loadTransfers(); });
+          return;
         }
+        transfersView.innerHTML = loadErrorHtml(err);
+        addEmptyAction(transfersView, T.retry, function () { loadTransfers(); });
+        restoreRenderedFocus(transfersView, transfersErrorFocus);
       });
   }
 
@@ -6584,12 +7034,22 @@ html.light .upload-btn {
   }
 
   function renderFavorites() {
+    var favoritesFocus = saveRenderedFocus(favoritesList);
     if (favoritesItems.length === 0) {
       if (favoritesFilterActive() && favoritesLibraryTotal > 0) {
-        favoritesList.innerHTML = '<div class="empty"><div class="empty__icon">🔍</div><div class="empty__text">' +
+        favoritesList.innerHTML = '<div class="empty" role="status"><div class="empty__icon">🔍</div><div class="empty__text">' +
           esc(T.favNoMatch) + '<br><span class="empty__hint">' + esc(T.favNoMatchHint) + '</span></div></div>';
+        addEmptyAction(favoritesList, T.clearFilters, function () {
+          favoritesQuery = '';
+          favoritesGroup = '';
+          favSearch.value = '';
+          favSearchClear.hidden = true;
+          renderFavoritesChips();
+          reloadFavorites();
+        });
       } else {
         favoritesList.innerHTML = '<div class="empty"><div class="empty__icon">⭐</div><div class="empty__text">' + esc(T.favEmpty) + '</div></div>';
+        addEmptyAction(favoritesList, T.goHistory, function () { selectTab(document.getElementById('tabHistory')); });
       }
       return;
     }
@@ -6597,23 +7057,23 @@ html.light .upload-btn {
     favoritesItems.forEach(function (f) {
       var el = document.createElement('div');
       el.className = 'fav-item';
+      el.setAttribute('data-focus-key', String(f.id));
       var title = (f.title || '').trim() || (f.content_preview || '');
       var preview = (f.content || '').trim();
       el.innerHTML =
-        '<div class="fav-item__icon">' + favIcon(f) + '</div>' +
-        '<div class="fav-item__body">' +
-          '<div class="fav-item__title">' + highlightMarks(title, favoritesQuery) + '</div>' +
-          (preview ? '<div class="fav-item__preview">' + highlightMarks(preview, favoritesQuery) + '</div>' : '') +
-          // The group is how the phone's chip rail narrows the list, so a row
-          // that does not say which group it is in cannot be found again by
-          // looking at it.
-          '<div class="fav-item__meta">' +
-            (f.group ? esc(f.group) + ' · ' : '') +
-            esc(favTypeLabel(f)) + ' · ' + esc(relTime(f.created)) + '</div>' +
-        '</div>' +
+        '<button type="button" class="fav-item__open" aria-label="' + esc(T.copy + ': ' + title) + '">' +
+          '<div class="fav-item__icon">' + favIcon(f) + '</div>' +
+          '<div class="fav-item__body">' +
+            '<div class="fav-item__title">' + highlightMarks(title, favoritesQuery) + '</div>' +
+            (preview ? '<div class="fav-item__preview">' + highlightMarks(preview, favoritesQuery) + '</div>' : '') +
+            '<div class="fav-item__meta">' +
+              (f.group ? esc(f.group) + ' · ' : '') +
+              esc(favTypeLabel(f)) + ' · ' + esc(relTime(f.created)) + '</div>' +
+          '</div>' +
+        '</button>' +
         '<button class="f-item__edit" title="' + esc(T.favEditAction) +
           '" aria-label="' + esc(T.favEditAction) + '">✎</button>' +
-        '<button class="f-item__delete" title="' + esc(T.favDelete) + '">✕</button>';
+        '<button class="f-item__delete" title="' + esc(T.favDelete) + '" aria-label="' + esc(T.favDelete + ': ' + title) + '">✕</button>';
       el.addEventListener('click', function () { favCopy(f); });
       var editButton = el.querySelector('.f-item__edit');
       editButton.addEventListener('click', function (ev) {
@@ -6628,11 +7088,13 @@ html.light .upload-btn {
       });
       favoritesList.appendChild(el);
     });
+    restoreRenderedFocus(favoritesList, favoritesFocus);
   }
 
   // Same hand-off as the history list's `historySettled`.
   function favoritesSettled(requestId) {
     favoritesLoading = false;
+    favoritesList.setAttribute('aria-busy', 'false');
     if (requestId !== favoritesRequestId) {
       if (favoritesReloadPending) {
         favoritesReloadPending = false;
@@ -6660,8 +7122,9 @@ html.light .upload-btn {
       return;
     }
     favoritesLoading = true;
+    favoritesList.setAttribute('aria-busy', 'true');
     var requestId = ++favoritesRequestId;
-    if (!silent) favoritesList.innerHTML = '<div class="skeleton"></div><div class="skeleton"></div>';
+    if (!silent) favoritesList.innerHTML = '<div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div><div class="skeleton" role="status" aria-label="' + esc(T.loading) + '"></div>';
     getJson(favoritesUrl())
       .then(function (data) {
         if (!favoritesSettled(requestId)) return;
@@ -6679,7 +7142,8 @@ html.light .upload-btn {
         if (err && err.status === 403) notifyTokenExpired();
         if (!silent) {
           var msg = (err && err.status === 403) ? esc(T.tokenExpired) : esc(T.loadFail) + '<br>' + esc(failHint(err));
-          favoritesList.innerHTML = '<div class="empty"><div class="empty__icon">⚠️</div><div class="empty__text">' + msg + '</div></div>';
+          favoritesList.innerHTML = '<div class="empty" role="alert"><div class="empty__icon">⚠️</div><div class="empty__text">' + msg + '</div></div>';
+          addEmptyAction(favoritesList, T.retry, function () { loadFavorites(); });
         }
       });
   }
@@ -6757,6 +7221,7 @@ html.light .upload-btn {
     });
     favEditEl.classList.add('modal-mask--show');
     favEditEl.setAttribute('aria-hidden', 'false');
+    favEditEl.removeAttribute('inert');
     // The title first: it is the field being renamed, and on iOS focusing it
     // also raises the keyboard without a second tap.
     favEditName.focus();
@@ -6767,6 +7232,7 @@ html.light .upload-btn {
     if (!favEditEl || !favEditEl.classList.contains('modal-mask--show')) return;
     favEditEl.classList.remove('modal-mask--show');
     favEditEl.setAttribute('aria-hidden', 'true');
+    favEditEl.setAttribute('inert', '');
     favEditTarget = null;
     // Back to the button that opened this: the reader is mid-list, and
     // dropping focus to the top of the page loses their place.  The row may
@@ -7080,7 +7546,8 @@ html.light .upload-btn {
 
   function renderSettings(deviceName, settings) {
     var ver = (settings && (settings.version || settings.app_version)) || '';
-    var html = '';
+    var html = settingsError ? loadErrorHtml(settingsError) +
+      '<button type="button" class="empty__action" data-retry-settings>' + esc(T.retry) + '</button>' : '';
     html += '<div class="set-card">' +
       '<div class="set-row"><span class="set-row__label">' + esc(T.setDeviceName) + '</span><span class="set-row__value">' + esc(deviceName || '—') + '</span></div>';
     if (ver) {
@@ -7099,7 +7566,7 @@ html.light .upload-btn {
     // says what the computer is actually doing rather than what this page last
     // asked for; a pause that times out flips it back on the next tick.
     var syncOn = syncEnabledNow();
-    html += '<div class="set-card">' +
+    if (syncOn !== null) html += '<div class="set-card">' +
       '<div class="chat-hdr" style="margin-top:10px">' + esc(T.setSyncTitle) + '</div>' +
       '<div class="set-row"><span class="set-row__label">' + esc(syncOn ? T.setSyncOn : T.setSyncOff) + '</span>' +
         '<button class="set-toggle" id="syncToggle"' + (syncBusy ? ' disabled' : '') + '>' +
@@ -7150,7 +7617,7 @@ html.light .upload-btn {
   var syncGraceUntil = 0;
 
   function syncEnabledNow() {
-    return !(_lastSettingsObj && _lastSettingsObj.sync_enabled === false);
+    return _lastSettingsObj ? _lastSettingsObj.sync_enabled !== false : null;
   }
 
   function syncPausedLine() {
@@ -7164,7 +7631,7 @@ html.light .upload-btn {
   // Toggling reads the state the computer reported, not the button's label: a
   // pause that expired while this tab sat idle would otherwise "pause" again.
   function toggleSync() {
-    if (syncBusy) return;
+    if (syncBusy || syncEnabledNow() === null) return;
     var pausing = syncEnabledNow();
     var minutes = T.setSyncPauseMinutes;
     syncBusy = true;
@@ -7221,6 +7688,8 @@ html.light .upload-btn {
       syncEnabledNow() ? 'on' : 'off',
       syncBusy ? 'busy' : 'idle',
       String(syncPausedUntil),
+      _lastSettingsObj ? 'loaded' : 'unknown',
+      settingsError ? String(settingsError.status || 'error') : '',
     ].join('|');
     if (sig === lastSettingsSig) {
       // Nothing structural changed; still refresh the results box in case a
@@ -7233,12 +7702,21 @@ html.light .upload-btn {
   }
 
   function _rebuildSettingsNow() {
+    var focus = saveRenderedFocus(settingsView);
     // Resolve the currently displayed values from the last fetch.
-    renderSettings(_lastDeviceName || '—', _lastSettingsObj || {});
+    renderSettings(_lastDeviceName || '—', _lastSettingsObj);
+    restoreRenderedFocus(settingsView, focus);
   }
 
   var _lastDeviceName = '';
-  var _lastSettingsObj = {};
+  var _lastSettingsObj = null;
+  var settingsError = null;
+
+  function showSettingsError(err) {
+    if (err && err.status === 403) notifyTokenExpired();
+    settingsError = err || new Error('settings');
+    renderSettingsView();
+  }
 
   function loadSettings(silent) {
     getJson('/api/status')
@@ -7249,26 +7727,23 @@ html.light .upload-btn {
             var settings = (s2 && s2.settings) || {};
             applySettingsData(deviceName || settings.device_name, settings);
           })
-          .catch(function () {
-            applySettingsData(deviceName, {});
-          });
+          .catch(showSettingsError);
       })
       .catch(function (err) {
-        if (err && err.status === 403) { notifyTokenExpired(); return; }
+        if (err && err.status === 403) notifyTokenExpired();
         getJson('/api/settings')
           .then(function (s2) {
             var settings = (s2 && s2.settings) || {};
             applySettingsData(settings.device_name, settings);
+            settingsError = err;
+            renderSettingsView();
           })
-          .catch(function () {
-            if (!silent) {
-              settingsView.innerHTML = '<div class="empty"><div class="empty__icon">⚠️</div><div class="empty__text">' + esc(T.loadFail) + '<br>' + esc(failHint()) + '</div></div>';
-            }
-          });
+          .catch(showSettingsError);
       });
   }
 
   function applySettingsData(deviceName, settings) {
+    settingsError = null;
     _lastDeviceName = deviceName || '';
     var next = settings || {};
     // The computer is the authority on whether sync is on — except for the one
@@ -7289,6 +7764,8 @@ html.light .upload-btn {
   // Delegated: the diagnostics card is rebuilt by renders/poll ticks, so
   // bind the fix buttons on the container instead of per render.
   settingsView.addEventListener('click', function (e) {
+    var retry = e.target.closest ? e.target.closest('[data-retry-settings]') : null;
+    if (retry) { loadSettings(); return; }
     var btn = e.target.closest ? e.target.closest('[data-diag-fix]') : null;
     if (btn) { requestDiagFix(btn.getAttribute('data-diag-fix')); return; }
     var copy = e.target.closest ? e.target.closest('[data-diag-copy]') : null;

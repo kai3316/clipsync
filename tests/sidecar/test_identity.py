@@ -150,6 +150,19 @@ def test_existing_peer_trust_is_restored_without_repairing():
     assert prepared.config is not cfg
 
 
+def test_paired_peer_without_a_pin_is_repaired_to_unpaired():
+    cfg, _ = existing_identity(enabled=False)
+    peer, _ = existing_identity()
+    cfg.peers[peer.device_id] = PeerInfo(peer.device_id, peer.device_name, paired=True)
+
+    prepared = prepare_identity(cfg)
+
+    assert not prepared.config.peers[peer.device_id].paired
+    assert not prepared.pairing.is_peer_paired(peer.device_id)
+    assert prepared.config.peers[peer.device_id].public_key_pem == ""
+    assert len(prepared.pairing.get_known_peers()) == 1
+
+
 def test_certificate_device_id_must_match():
     cfg, _ = existing_identity(enabled=False)
     cfg.device_id = "different"
@@ -214,6 +227,7 @@ def test_identity_save_failure_rolls_back_resources_and_can_retry(tmp_path, monk
 
     monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(tmp_path))
     with monkeypatch.context() as patch:
+
         def fail_save(*_):
             raise OSError("sensitive-file-path")
 

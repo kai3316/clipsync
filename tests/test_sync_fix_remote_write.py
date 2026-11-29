@@ -13,6 +13,8 @@ recording the remote clip.
 
 from __future__ import annotations
 
+import struct
+
 from internal.clipboard.format import ClipboardContent, ContentType, SyncMessage
 from internal.sync.manager import SyncManager
 
@@ -51,6 +53,16 @@ class FakeHistory:
         return f"h{len(self.rows)}"
 
 
+class FailingHistory(FakeHistory):
+    def add(self, content, source_app=None):
+        raise OSError("history disk is full")
+
+
+class SilentHistory(FakeHistory):
+    def add(self, content, source_app=None):
+        return None
+
+
 def manager(writer_ok=True):
     writer = FakeWriter(writer_ok)
     history = FakeHistory()
@@ -70,9 +82,7 @@ def manager(writer_ok=True):
 
 
 def remote_msg(text="hello", msg_id="m1"):
-    return SyncMessage(
-        ClipboardContent({ContentType.TEXT: text.encode()}), msg_id, "peer"
-    )
+    return SyncMessage(ClipboardContent({ContentType.TEXT: text.encode()}), msg_id, "peer")
 
 
 def test_a_failed_clipboard_write_still_records_the_row():
@@ -130,4 +140,133 @@ def test_a_duplicate_delivery_is_accepted_so_a_lost_receipt_does_not_loop():
     assert second["accepted"] is True
     assert second["reason"] == "duplicate"
     assert second["clipboard"] is False
+    assert second["history"] is False
     assert len(history.rows) == 1
+
+
+def test_history_failure_does_not_complete_the_receipt():
+    sync, writer, _history, _errors = manager()
+    sync._history = FailingHistory()
+
+    outcome = sync.handle_remote_message_ex(remote_msg())
+
+    assert outcome["accepted"] is False
+    assert outcome["retryable"] is True
+    assert outcome["reason"] == "history-write-failed"
+    assert outcome["clipboard"] is True
+    assert outcome["history"] is False
+    assert writer.calls == 1
+    assert sync._receipts.snapshot() == {"in_progress": 0, "complete": 0}
+    assert sync.handle_remote_message(remote_msg()) is False
+
+
+def test_a_history_adapter_that_swallows_failure_does_not_earn_a_receipt():
+    sync, _writer, _history, _errors = manager()
+    sync._history = SilentHistory()
+
+    outcome = sync.handle_remote_message_ex(remote_msg())
+
+    assert outcome["accepted"] is False
+    assert outcome["retryable"] is True
+    assert outcome["reason"] == "history-write-failed"
+    assert outcome["clipboard"] is True
+    assert outcome["history"] is False
+    assert sync._dedup_ring == []
+    assert sync._receipts.snapshot() == {"in_progress": 0, "complete": 0}
+
+
+def test_history_failure_after_a_failed_clipboard_write_is_retryable():
+    sync, _writer, _history, _errors = manager(writer_ok=False)
+    sync._history = FailingHistory()
+
+    outcome = sync.handle_remote_message_ex(remote_msg())
+
+    assert outcome["accepted"] is False
+    assert outcome["retryable"] is True
+    assert outcome["reason"] == "history-write-failed"
+    assert outcome["clipboard"] is False
+    assert outcome["history"] is False
+    assert sync._history_only == []
+    assert sync._receipts.snapshot() == {"in_progress": 0, "complete": 0}
+
+
+def test_crossed_write_with_failed_history_is_not_acknowledged():
+    sync, writer, _history, _errors = manager()
+    sync._history = FailingHistory()
+    sync._local_capture_active = 1
+
+    outcome = sync.handle_remote_message_ex(remote_msg())
+
+    assert outcome["accepted"] is False
+    assert outcome["retryable"] is True
+    assert outcome["reason"] == "history-write-failed"
+    assert outcome["clipboard"] is False
+    assert outcome["history"] is False
+    assert writer.calls == 0
+    assert sync._history_only == []
+    assert sync._receipts.snapshot() == {"in_progress": 0, "complete": 0}
+
+
+def test_history_retry_is_not_deduplicated_and_records_exactly_one_row():
+    sync, writer, history, _errors = manager()
+    failing = FailingHistory()
+    sync._history = failing
+
+    first = sync.handle_remote_message_ex(remote_msg())
+    assert first["accepted"] is False
+    assert sync._dedup_ring == []
+
+    sync._history = history
+    second = sync.handle_remote_message_ex(remote_msg())
+
+    assert second["accepted"] is True
+    assert second["clipboard"] is True
+    assert second["history"] is True
+    assert writer.calls == 2
+    assert len(history.rows) == 1
+    assert sync._receipts.snapshot() == {"in_progress": 0, "complete": 1}
+
+
+def test_history_is_not_claimed_when_no_store_is_configured():
+    sync, _writer, _history, _errors = manager()
+    sync._history = None
+
+    outcome = sync.handle_remote_message_ex(remote_msg())
+
+    assert outcome["accepted"] is True
+    assert outcome["clipboard"] is True
+    assert outcome["history"] is False
+
+
+def test_no_history_store_never_creates_a_false_history_marker():
+    sync, writer, _history, _errors = manager(writer_ok=False)
+    sync._history = None
+
+    first = sync.handle_remote_message_ex(remote_msg())
+    assert first["accepted"] is False
+    assert first["history"] is False
+    assert sync._history_only == []
+
+    writer.ok = True
+    second = sync.handle_remote_message_ex(remote_msg())
+
+    assert second["accepted"] is True
+    assert second["clipboard"] is True
+    assert second["history"] is False
+    assert sync._history_only == []
+
+
+def test_distinct_payload_boundaries_are_not_receive_deduplicated():
+    sync, writer, history, _errors = manager()
+    embedded_type = struct.pack(">I", ContentType.HTML.value)
+    first = SyncMessage(ClipboardContent({ContentType.TEXT: embedded_type + b"x"}), "m1", "peer")
+    second = SyncMessage(
+        ClipboardContent({ContentType.TEXT: b"", ContentType.HTML: b"x"}),
+        "m2",
+        "peer",
+    )
+
+    assert sync.handle_remote_message_ex(first)["accepted"] is True
+    assert sync.handle_remote_message_ex(second)["accepted"] is True
+    assert writer.calls == 2
+    assert len(history.rows) == 2

@@ -14,9 +14,11 @@
 
 import os
 import socket
+import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,9 +35,7 @@ def _manager(port=0):
 
 
 def _scratch(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        C.TransportManager, "_secure_scratch_dir", staticmethod(lambda: tmp_path)
-    )
+    monkeypatch.setattr(C.TransportManager, "_secure_scratch_dir", staticmethod(lambda: tmp_path))
 
 
 # ------------------------------------------------- medium-21: exclusive binding
@@ -188,3 +188,183 @@ def test_forget_saved_address_says_when_there_was_nothing_to_forget():
         assert manager.forget_saved_address("dev-unknown") is False
     finally:
         manager._running = False
+
+
+# ------------------------------------- authenticated unpaired connection bounds
+
+
+class _Pairing:
+    def __init__(self, paired=()):
+        self.paired = set(paired)
+
+    def is_peer_paired(self, peer_id):
+        return peer_id in self.paired
+
+    def observe_peer_handshake(self, peer_id, device_name, certificate_pem):
+        return self.is_peer_paired(peer_id)
+
+
+class _Peer:
+    def __init__(self, peer_id, *, anonymous=False, healthy=True):
+        self.device_id = peer_id
+        self.device_name = peer_id
+        self.is_anonymous = anonymous
+        self.created_at = time.monotonic()
+        self._unpaired_activity = self.created_at
+        self.healthy = healthy
+        self.health_checks = 0
+        self.stopped = False
+        self._running = True
+        self._recv_thread = None
+        self._recv_stop = threading.Event()
+
+    def set_on_message(self, callback):
+        self.on_message = callback
+
+    def set_on_disconnect(self, callback):
+        self.on_disconnect = callback
+
+    def start(self):
+        self._recv_thread = threading.Thread(target=self._recv_stop.wait, daemon=True)
+        self._recv_thread.start()
+
+    def stop(self):
+        self.stopped = True
+        self._running = False
+        self._recv_stop.set()
+        if self._recv_thread is not None:
+            self._recv_thread.join(timeout=1)
+
+    def health_check(self):
+        self.health_checks += 1
+        return self.healthy
+
+
+def _bounded_manager(paired=()):
+    manager = C.TransportManager("dev-a", "Device A", 0, _Pairing(paired))
+    manager._running = True
+    return manager
+
+
+def test_unpaired_admission_is_atomic_at_the_concurrency_limit(monkeypatch):
+    monkeypatch.setattr(C, "MAX_UNPAIRED_CONNECTIONS", 4)
+    manager = _bounded_manager()
+    peers = [_Peer(f"dev-{index}") for index in range(16)]
+    barrier = threading.Barrier(len(peers))
+    admitted = [False] * len(peers)
+
+    def start(index):
+        barrier.wait(timeout=5)
+        admitted[index] = manager._start_peer(peers[index], unpaired=True)
+
+    threads = [threading.Thread(target=start, args=(index,)) for index in range(len(peers))]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in threads)
+        assert sum(admitted) == 4
+        assert len(manager._connections) == 4
+        assert all(peer.stopped for peer, ok in zip(peers, admitted, strict=True) if not ok)
+    finally:
+        manager._running = False
+        for peer in manager._connections:
+            peer.stop()
+
+
+def test_unpaired_limit_does_not_consume_slots_for_paired_or_anonymous_peers(monkeypatch):
+    monkeypatch.setattr(C, "MAX_UNPAIRED_CONNECTIONS", 1)
+    manager = _bounded_manager(paired={"paired"})
+    unpaired = _Peer("unpaired")
+    try:
+        assert manager._start_peer(unpaired, unpaired=True)
+        assert not manager._start_peer(_Peer("overflow"), unpaired=True)
+        assert manager._start_peer(_Peer("paired"), unpaired=False)
+        assert manager._start_peer(_Peer("unknown", anonymous=True), unpaired=False)
+        assert len(manager._connections) == 3
+    finally:
+        manager._running = False
+        for peer in manager._connections:
+            peer.stop()
+
+
+def test_unpaired_idle_deadline_preserves_active_pairing_chat_and_paired_peers(monkeypatch):
+    now = 10_000.0
+    monkeypatch.setattr(C.time, "monotonic", lambda: now)
+    manager = _bounded_manager(paired={"paired"})
+    stale = _Peer("stale")
+    stale._unpaired_activity = now - C.UNPAIRED_CONN_MAX_IDLE - 0.01
+    boundary = _Peer("boundary")
+    boundary._unpaired_activity = now - C.UNPAIRED_CONN_MAX_IDLE
+    active = _Peer("active")
+    active._unpaired_activity = now - 1
+    paired = _Peer("paired")
+    paired._unpaired_activity = now - C.UNPAIRED_CONN_MAX_IDLE * 2
+    anonymous = _Peer("unknown", anonymous=True)
+    anonymous.created_at = now - C.ANON_CONN_MAX_LIFE - 0.01
+    manager._peers.update(
+        {
+            "stale": stale,
+            "boundary": boundary,
+            "active": active,
+            "paired": paired,
+            "__anon__127.0.0.1:1": anonymous,
+        }
+    )
+    try:
+        manager._check_peer_health()
+        assert set(manager._peers) == {"boundary", "active", "paired"}
+        assert stale.stopped and anonymous.stopped
+        assert boundary.health_checks == active.health_checks == paired.health_checks == 1
+    finally:
+        manager._running = False
+
+
+class _SockBuf:
+    def __init__(self, payload):
+        self.data = struct.pack(">I", len(payload)) + payload
+
+    def recv(self, size):
+        chunk, self.data = self.data[:size], self.data[size:]
+        return chunk
+
+    def settimeout(self, value):
+        pass
+
+    def setsockopt(self, *args):
+        pass
+
+    def getsockopt(self, *args):
+        return 0
+
+    def shutdown(self, *args):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("msg_type", "admitted"),
+    [("chat_ping", True), ("pairing_confirm", True), ("clipboard", False)],
+)
+def test_only_admitted_unpaired_frames_renew_the_idle_lease(monkeypatch, msg_type, admitted):
+    now = 10_000.0
+    monkeypatch.setattr(C.time, "monotonic", lambda: now)
+    monkeypatch.setattr(C, "is_encrypted", lambda payload: False)
+    monkeypatch.setattr(C, "decode_message", lambda payload: SimpleNamespace(msg_type=msg_type))
+    connection = C.PeerConnection("dev-b", "Device B", _SockBuf(b"frame"), pairing_mgr=_Pairing())
+    connection._unpaired_activity = 100.0
+    received = []
+
+    def on_message(msg, peer_id):
+        received.append((msg.msg_type, peer_id))
+        connection._running = False
+
+    connection.set_on_message(on_message)
+    connection._running = True
+    connection._recv_loop()
+
+    assert received == ([(msg_type, "dev-b")] if admitted else [])
+    assert connection._unpaired_activity == (now if admitted else 100.0)

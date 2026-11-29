@@ -402,6 +402,36 @@ describe("desktop application store", () => {
     return store;
   }
 
+  it("keeps raw history pages intact while selection and keyboard use displayed rows", async () => {
+    const rows: HistoryItem[] = [
+      { ...items[0], id: "823", content_key: "file:slides" },
+      { ...items[1], id: "826", content_key: "file:slides" },
+      { ...items[0], id: "900", content_key: "file:notes" },
+      { ...items[1], id: "825", content_key: "file:slides" },
+    ];
+    vi.mocked(bridge.history).mockResolvedValue({ ...page, total: 4, items: rows });
+    const store = createApplicationStore();
+    await store.start();
+
+    expect(store.state.history.map((item) => item.id)).toEqual(["823", "826", "900", "825"]);
+    expect(store.state.total).toBe(4);
+    expect(store.visibleHistory.value.map((item) => item.id)).toEqual(["823", "900", "825"]);
+    store.selectAllVisible(true);
+    expect(store.state.selectedIds).toEqual(["823", "900", "825"]);
+    store.select("826", true);
+    expect(store.state.selectedIds).toEqual(["823", "900", "825"]);
+
+    store.kbdStep(1);
+    store.kbdStep(1);
+    store.kbdStep(1);
+    expect(store.state.kbdIndex).toBe(2);
+    vi.mocked(bridge.history).mockResolvedValueOnce({ ...page, total: 1, items: [rows[0]] });
+    await store.refreshHistory();
+    expect(store.state.kbdIndex).toBe(0);
+    expect(store.state.selectedIds).toEqual(["823"]);
+    store.dispose();
+  });
+
   it("retains selection by ID across reloads and removes missing records", async () => {
     const store = await selectedStore();
     vi.mocked(bridge.history).mockResolvedValueOnce({ ...page, items: [...items].reverse() });

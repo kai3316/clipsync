@@ -20,8 +20,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from internal.protocol.codec import encode_frame
 from internal.security.encryption import is_encrypted
-from internal.security.pairing import fingerprint_pem
+from internal.security.pairing import PairingManager, fingerprint_pem
 from internal.transport import connection as C  # noqa: N812
 
 # --------------------------------------------------------------- test helpers
@@ -42,6 +43,9 @@ class _PinnedPairing:
         return self._fingerprint
 
     def is_peer_paired(self, device_id):
+        return self._paired
+
+    def observe_peer_handshake(self, device_id, device_name, certificate_pem):
         return self._paired
 
 
@@ -223,6 +227,86 @@ def test_a_genuinely_different_certificate_is_reported_as_changed():
     assert received_fp == fingerprint_pem(cert_pem)
     assert presented_pem == cert_pem
     assert changed is True
+
+
+def test_a_copied_public_certificate_cannot_start_pairing():
+    """First contact may chat, but a public PEM alone cannot raise a pairing prompt."""
+    victim = PairingManager("dev-b", "Device B")
+    victim.load_or_create_identity("", "")
+    acceptor = PairingManager("dev-a", "Device A")
+    acceptor.load_or_create_identity("", "")
+    manager = C.TransportManager("dev-a", "Device A", 0, acceptor)
+    manager._running = True
+    captured = []
+    manager._wrap_socket = lambda context, sock, **kwargs: _FakeSocket()
+    manager._identity_exchange = lambda sock, server_side=False, **kw: _identity_exchange(
+        victim.get_identity().certificate_pem, proved=False
+    )
+    manager._send_rejection = lambda sock, reason=0: None
+    manager._start_peer = lambda conn, *, unpaired: captured.append(conn) or False
+    try:
+        manager._handle_accepted(_FakeSocket(), ("127.0.0.1", 51234), object())
+    finally:
+        manager._running = False
+        manager._pending_sockets.clear()
+
+    assert len(captured) == 1
+    assert captured[0].identity_proved is False
+    assert acceptor.get_pending_pairings() == []
+    assert acceptor.get_pairing_context("dev-b") == ""
+
+
+def test_an_unproved_connection_cannot_confirm_but_can_chat():
+    pairing = PairingManager("dev-a", "Device A")
+    pairing.load_or_create_identity("", "")
+    pairing.add_peer("dev-b", "Device B", _certificate_pem("dev-b"), paired=False)
+    payloads = [
+        encode_frame({"msg_type": "pairing_confirm"}),
+        encode_frame({"msg_type": "chat_invite", "session_id": "abcdef0123456789"}),
+    ]
+    connection = C.PeerConnection(
+        "dev-b",
+        "Device B",
+        _SockBuf(_framed(payloads)),
+        pairing_mgr=pairing,
+        identity_proved=False,
+    )
+    received = []
+    connection.set_on_message(lambda msg, peer_id: received.append(msg.msg_type))
+    connection.set_on_disconnect(lambda peer_id, conn: None)
+
+    _run_recv_loop(connection)
+
+    assert received == ["chat_invite"]
+    assert pairing.get_pairing_status("dev-b") == ""
+
+
+class _SendSocket(_SockBuf):
+    def __init__(self):
+        super().__init__(b"")
+        self.sent = []
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+
+def test_pairing_frames_require_a_proved_transport_connection():
+    manager = _manager(_PinnedPairing("", paired=True))
+    sock = _SendSocket()
+    connection = C.PeerConnection("dev-b", "Device B", sock, identity_proved=False)
+    manager._peers["dev-b"] = connection
+    try:
+        assert manager.peer_identity_proved("dev-b") is False
+        assert manager.send_pairing_to_peer("dev-b", b"pairing") is False
+        assert sock.sent == []
+
+        connection.identity_proved = True
+        assert manager.peer_identity_proved("dev-b") is True
+        assert manager.send_pairing_to_peer("dev-b", b"pairing") is True
+        assert sock.sent == [_framed([b"pairing"])]
+    finally:
+        manager._running = False
+        manager._pending_sockets.clear()
 
 
 # ---------------------------------- medium-17: different passwords, bad key state

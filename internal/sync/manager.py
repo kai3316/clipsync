@@ -19,6 +19,7 @@ from dataclasses import replace
 from internal.clipboard.format import HISTORY_ONLY_TYPES, ContentType, SyncMessage
 from internal.clipboard.history_db import ClipboardHistoryDB
 from internal.clipboard.platform import create_monitor, create_reader, create_writer
+from internal.sync.receipts import ReceiptTracker
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,7 @@ class SyncManager:
         # redelivers it, the retry has to apply the clipboard *without* stacking
         # a second history row for the same content.
         self._history_only: list[tuple[str, float]] = []  # (hash, monotonic_ts)
+        self._receipts = ReceiptTracker()
 
     @property
     def on_send(self) -> Callable | None:
@@ -256,9 +258,7 @@ class SyncManager:
         try:
             content = self._reader.read()
         except Exception:
-            logger.debug(
-                "Could not read the clipboard for the pre-launch baseline", exc_info=True
-            )
+            logger.debug("Could not read the clipboard for the pre-launch baseline", exc_info=True)
             return None
         if not content or content.is_empty():
             return None
@@ -435,9 +435,28 @@ class SyncManager:
         """
         return self.handle_remote_message_ex(msg, via_relay)["accepted"]
 
-    def handle_remote_message_ex(
-        self, msg: SyncMessage, via_relay: bool = False
-    ) -> dict:
+    def handle_remote_message_ex(self, msg: SyncMessage, via_relay: bool = False) -> dict:
+        source = msg.source_device
+        msg_id = msg.msg_id
+        if not source or not msg_id:
+            return self._handle_remote_message_once(msg, via_relay)
+        state = self._receipts.begin(source, msg_id)
+        if state == "complete":
+            return self._outcome(True, reason="duplicate", history=False)
+        if state == "in_progress":
+            return self._outcome(False, reason="duplicate-in-progress", retryable=True)
+        try:
+            outcome = self._handle_remote_message_once(msg, via_relay)
+        except BaseException:
+            self._receipts.abandon(source, msg_id)
+            raise
+        if outcome["accepted"]:
+            self._receipts.complete(source, msg_id)
+        else:
+            self._receipts.abandon(source, msg_id)
+        return outcome
+
+    def _handle_remote_message_once(self, msg: SyncMessage, via_relay: bool = False) -> dict:
         """Process a clipboard message received from a peer.
 
         Returns a :meth:`_outcome` dict.  ``accepted`` keeps the old bool
@@ -495,9 +514,9 @@ class SyncManager:
             # landed): accept so the sender's receipt settles.  Returning False
             # made a lost ack turn into a retry storm that ended in 未送达.
             if content_hash == self._last_local_hash:
-                return self._outcome(True, reason="duplicate", history=True)
+                return self._outcome(True, reason="duplicate", history=False)
             if self._dedup_seen(content_hash):
-                return self._outcome(True, reason="duplicate", history=True)
+                return self._outcome(True, reason="duplicate", history=False)
 
             # Receive-side rate limit ... Retryable: the frame is
             # fine, the budget is the only thing in the way.
@@ -588,33 +607,52 @@ class SyncManager:
                 except Exception:
                     logger.debug("on_write_error callback failed", exc_info=True)
             return self._record_history_only(
-                SyncMessage(content=content, msg_id=msg.msg_id,
-                            source_device=msg.source_device),
+                SyncMessage(content=content, msg_id=msg.msg_id, source_device=msg.source_device),
                 "clipboard-write-failed",
                 via_relay,
                 retryable=True,
             )
 
-        # The write landed — now it is real, so record it in history.  Skip the
-        # row when a failed earlier attempt already wrote it (redelivery).
-        if not self._history_recorded(content_hash) and self._history is not None:
-            try:
-                self._history.add(content)
-            except Exception:
-                logger.debug("Failed to add remote content to history", exc_info=True)
-
-        self._notify_history_change()
-
-        # The message was accepted (clipboard write applied + history).
-        # Count this write toward the rate limit AND record loop-prevention
-        # state only now that it actually landed.
+        # The write landed.  History persistence is part of acceptance: a
+        # refused row must not earn a receipt that tells the sender to forget
+        # the only copy it still has.  Check and record under one lock so two
+        # message ids carrying the same content cannot both pass the check.
         with self._lock:
+            recorded = self._history is not None and self._history_recorded(content_hash)
+            if not recorded and self._history is not None:
+                try:
+                    entry_id = self._history.add(content)
+                    if entry_id is None:
+                        logger.debug("History store did not persist remote content")
+                        return self._outcome(
+                            False,
+                            reason="history-write-failed",
+                            retryable=True,
+                            clipboard=True,
+                            history=False,
+                        )
+                    recorded = True
+                except Exception:
+                    logger.debug("Failed to add remote content to history", exc_info=True)
+                    return self._outcome(
+                        False,
+                        reason="history-write-failed",
+                        retryable=True,
+                        clipboard=True,
+                        history=False,
+                    )
+
+            # Count the write and enter loop-prevention state only once both
+            # required effects have landed.  A retry after a history failure
+            # may rewrite the clipboard, but it cannot be deduplicated away.
             self._remote_apply_times.append(time.monotonic())
             self._dedup_ring_remember(content_hash)
             self._last_local_hash = content_hash
             self._last_hash_ts = time.monotonic()
 
-        return self._outcome(True, reason="applied", clipboard=True, history=True)
+        if recorded:
+            self._notify_history_change()
+        return self._outcome(True, reason="applied", clipboard=True, history=recorded)
 
     def _record_history_only(self, msg, reason, via_relay, retryable=False):
         """Record a remote clip in history without touching the clipboard.
@@ -630,6 +668,7 @@ class SyncManager:
         content.transport = "relay" if via_relay else "lan"
         content_hash = content.hash_key()
         recorded = False
+        failed = False
         # One critical section for the whole check-then-record.  These two
         # used to run outside the lock while the transport threads deliver —
         # LAN and relay both, and a redelivery crossing a first arrival is
@@ -638,35 +677,39 @@ class SyncManager:
         # entry: the "already recorded" answer went missing and the same clip
         # was written to history twice.
         with self._lock:
-            already = self._history_recorded(content_hash)
+            already = self._history is not None and self._history_recorded(content_hash)
             if not already and self._history is not None:
                 try:
-                    self._history.add(content)
-                    recorded = True
+                    entry_id = self._history.add(content)
+                    if entry_id is None:
+                        failed = True
+                        logger.debug("History store did not persist remote content")
+                    else:
+                        recorded = True
                 except Exception:
-                    logger.debug(
-                        "Failed to add remote content to history", exc_info=True
-                    )
+                    failed = True
+                    logger.debug("Failed to add remote content to history", exc_info=True)
             else:
                 recorded = already
-            # Remembered even when the clipboard write is still owed: the
-            # redelivery carries the same content and must apply the clipboard,
-            # not stack a second row.  One unconditional call covers both the
-            # recorded and the retryable path; the guarded duplicate used to
-            # rebuild and scan the ring twice for every received clip.
-            self._history_only_remember(content_hash)
-            if not retryable:
-                # A retryable drop is coming back for the clipboard write, so it
-                # must not be caught by loop-prevention dedup on the way in.  An
-                # accepted (settled) history-only row does enter the ring, so a
-                # further duplicate is recognised as already here.
-                self._dedup_ring_remember(content_hash)
+            if not failed and self._history is not None:
+                # Remembered even when the clipboard write is still owed: the
+                # redelivery carries the same content and must apply the clipboard,
+                # not stack a second row.  One unconditional call covers both the
+                # recorded and the retryable path; the guarded duplicate used to
+                # rebuild and scan the ring twice for every received clip.
+                self._history_only_remember(content_hash)
+                if not retryable:
+                    # A retryable drop is coming back for the clipboard write, so it
+                    # must not be caught by loop-prevention dedup on the way in.  An
+                    # accepted (settled) history-only row does enter the ring, so a
+                    # further duplicate is recognised as already here.
+                    self._dedup_ring_remember(content_hash)
         if recorded:
             self._notify_history_change()
         return self._outcome(
-            not retryable,
-            reason=reason,
-            retryable=retryable,
+            not retryable and not failed,
+            reason="history-write-failed" if failed else reason,
+            retryable=retryable or failed,
             clipboard=False,
             history=recorded,
         )
@@ -794,9 +837,7 @@ class SyncManager:
         if not allowed:
             with self._lock:
                 self._resend_tried = [
-                    (h, ts)
-                    for h, ts in self._resend_tried
-                    if not (h == content_hash and ts == now)
+                    (h, ts) for h, ts in self._resend_tried if not (h == content_hash and ts == now)
                 ]
             return False
         # Said out loud because it is the difference between "the copy was
@@ -874,8 +915,7 @@ class SyncManager:
             "skip_password_manager_clips", True
         ):
             logger.debug(
-                "Clipboard was marked concealed by its source application — "
-                "not recorded or synced"
+                "Clipboard was marked concealed by its source application — not recorded or synced"
             )
             self._reset_dedup_hashes()
             return
@@ -897,9 +937,7 @@ class SyncManager:
             if started_with == content_hash and self._recording_setting(
                 "skip_prelaunch_clipboard", True
             ):
-                logger.debug(
-                    "Clipboard content predates this launch — not recorded or synced"
-                )
+                logger.debug("Clipboard content predates this launch — not recorded or synced")
                 self._reset_dedup_hashes()
                 return
 

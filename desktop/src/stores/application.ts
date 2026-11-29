@@ -1,10 +1,11 @@
-import { reactive } from "vue";
+import { computed, reactive } from "vue";
 import { bridge } from "../api/bridge";
 import { t } from "../i18n";
 import type { AppStatus, BridgeError, Device, DiagnosticAction, DiagnosticsReport, HistoryItem, RecoveryResult, SidecarEvent, UpdateCheckResult, UpdateState } from "../api/types";
 import { createFavoritesStore } from "./favorites";
 import { createDeliveryStore } from "./delivery";
 import { requestAttention } from "../lib/attention";
+import { collapseAdjacentDuplicates } from "../lib/quick-paste-filters";
 
 /** A pairing handshake that has not finished yet.
  *
@@ -224,6 +225,7 @@ export function createApplicationStore() {
     } as UpdateState,
     updateCheck: null as UpdateCheckResult | null,
   });
+  const visibleHistory = computed(() => collapseAdjacentDuplicates(state.history));
   let disposed = false;
   let started = false;
   let unlisten: (() => void) | undefined;
@@ -525,6 +527,7 @@ export function createApplicationStore() {
       case "CLIPBOARD_READ_FAILED": return t("无法读取本机剪贴板，可能被其他程序占用。");
       case "CLIPBOARD_WRITE_FAILED": return t("无法写入本机剪贴板，同步的内容没有粘贴过来。");
       case "CLIPBOARD_TOO_LARGE": return t("剪贴板内容太大，本次同步已跳过。");
+      case "SEND_FAILED": return t("剪贴板未能同步到所有目标设备，请检查连接后重试。");
       case "HISTORY_WRITE_FAILED": return t("历史记录写入失败，本机磁盘可能已满。");
       case "PAIRING_SEND_FAILED": return t("配对请求没有发出去，请确认设备仍在同一网络。");
       case "RELAY_FRAME_INVALID": return t("中继收到一条无法解析的消息，已丢弃。");
@@ -621,10 +624,8 @@ export function createApplicationStore() {
    *
    * The two commands are the conversation banner's own; what is new is that
    * they can be reached from a notice, which is the only surface that exists
-   * when the conversation is not open.  The card goes either way: an
-   * invitation that could not be answered is over as far as this window is
-   * concerned, and leaving the buttons there would invite a second try that
-   * fails the same way.
+   * when the conversation is not open.  A failed answer keeps the card and its
+   * buttons so the reader can retry the same invitation in place.
    */
   async function answerChatInvite(sessionId: string, accepted: boolean) {
     const id = String(sessionId || "");
@@ -636,8 +637,8 @@ export function createApplicationStore() {
       toast("ui.chat", accepted ? t("已接受聊天邀请") : t("已拒绝聊天邀请"));
       void refresh();
     } catch (error) {
-      dismissInviteNotice(id);
       if (!disposed) setError(error);
+      throw error;
     }
   }
   /** Start (or restart) a notice's countdown, remembering how much is left. */
@@ -936,13 +937,13 @@ export function createApplicationStore() {
     }
   }
 
-  async function refreshHistory() {
-    if (disposed) return;
+  async function refreshHistory(): Promise<boolean> {
+    if (disposed) return false;
     const request = ++requestSequence;
     state.loading = true;
     try {
       const page = await bridge.history(state.query, state.offset, state.limit, state.kind, state.sort);
-      if (disposed || request !== requestSequence) return;
+      if (disposed || request !== requestSequence) return false;
       // A page past the end of the list.  The list shrinks under the window:
       // rows deleted, a retention age or limit pruning them, a lowered
       // `history_max_entries` taking effect the moment it is saved.  The read
@@ -959,36 +960,37 @@ export function createApplicationStore() {
         state.offset = Math.max(0, Math.floor((page.total - 1) / state.limit) * state.limit);
         state.selectedIds = [];
         state.kbdIndex = -1;
-        void refreshHistory();
-        return;
+        return await refreshHistory();
       }
       state.history = page.items;
-      const visibleIds = new Set(page.items.map((item) => item.id));
+      const visibleIds = new Set(visibleHistory.value.map((item) => item.id));
       state.selectedIds = state.selectedIds.filter((id) => visibleIds.has(id));
       // Clamp rather than reset: a delete shortens the list under the cursor and
       // a continued Delete should walk on down without skipping a row.  The
       // callers that replace the whole list (search, chip, sort, page) reset it
       // themselves, where a clamp would leave the cursor pointing at a stranger.
-      if (state.kbdIndex >= state.history.length) state.kbdIndex = state.history.length - 1;
+      if (state.kbdIndex >= visibleHistory.value.length) state.kbdIndex = visibleHistory.value.length - 1;
       state.total = page.total;
       state.counts = page.counts || {};
       state.hasHistory = !!page.has_history;
+      return true;
     } catch (error) {
       if (!disposed && request === requestSequence) setError(error);
+      return false;
     } finally {
       if (!disposed && request === requestSequence) state.loading = false;
     }
   }
 
-  async function refresh() {
-    if (disposed) return;
+  async function refresh(): Promise<boolean> {
+    if (disposed) return false;
     const request = ++statusSequence;
     ++requestSequence;
     state.loading = false;
     state.refreshing = true;
     try {
       const status = await bridge.status();
-      if (disposed || request !== statusSequence) return;
+      if (disposed || request !== statusSequence) return false;
       state.status = status;
       state.pollFailures = 0;
       state.staleSince = null;
@@ -1002,14 +1004,15 @@ export function createApplicationStore() {
       }
       if (status.health === "ready") {
         const devices = await bridge.devices();
-        if (disposed || request !== statusSequence) return;
+        if (disposed || request !== statusSequence) return false;
         state.devices = devices.items;
-        await refreshHistory();
+        return await refreshHistory();
       } else {
         state.devices = [];
         state.history = [];
         state.selectedIds = [];
         state.total = 0;
+        return true;
       }
     } catch (error) {
       if (!disposed && request === statusSequence) {
@@ -1017,6 +1020,7 @@ export function createApplicationStore() {
         state.pollFailures += 1;
         if (state.pollFailures >= 2 && !state.staleSince) state.staleSince = Date.now();
       }
+      return false;
     } finally {
       if (!disposed && request === statusSequence) state.refreshing = false;
     }
@@ -1117,7 +1121,7 @@ export function createApplicationStore() {
           // the whole history list on every transition — a screenshot of a
           // large transfer's acks, for nothing.
           if (event.name === "relay.delivery.changed") {
-            delivery.apply(data);
+            delivery.apply(data, event.seq);
             return;
           }
           // The LAN switches, folded in place: the event *is* the state, so
@@ -1501,7 +1505,7 @@ export function createApplicationStore() {
 
   function selectedBatch(ids: string[], allowUnselected = false) {
     const unique = [...new Set(ids)];
-    const current = new Set(state.history.map((item) => item.id));
+    const current = new Set(visibleHistory.value.map((item) => item.id));
     const kept = unique.filter((id) =>
       id.trim() && (allowUnselected || state.selectedIds.includes(id)) && current.has(id));
     // A live sync can remove a row while it is ticked.  Carry on with the rows
@@ -1540,7 +1544,7 @@ export function createApplicationStore() {
   }
 
   return {
-    state, favorites, delivery, start, refreshHistory,
+    state, visibleHistory, favorites, delivery, start, refreshHistory,
     dismissNotice, toast, setError, fail,
     /** Hold a notice's countdown while it is being read, and let it go after. */
     pauseNotice, resumeNotice,
@@ -1591,14 +1595,14 @@ export function createApplicationStore() {
     // refuses to start on.
     recoverData,
     select(id: string, selected: boolean) {
-      if (historyBusy() || !id.trim() || !state.history.some((item) => item.id === id)) return;
+      if (historyBusy() || !id.trim() || !visibleHistory.value.some((item) => item.id === id)) return;
       if (!selected) state.selectedIds = state.selectedIds.filter((value) => value !== id);
       else if (!state.selectedIds.includes(id) && state.selectedIds.length < 100) state.selectedIds.push(id);
     },
     selectAllVisible(selected: boolean) {
       if (historyBusy()) return;
       state.selectedIds = selected
-        ? [...new Set(state.history.map((item) => item.id).filter((id) => id.trim()))].slice(0, 100)
+        ? [...new Set(visibleHistory.value.map((item) => item.id).filter((id) => id.trim()))].slice(0, 100)
         : [];
     },
     /** Walk the keyboard cursor down (`+1`) or up (`-1`) the visible page.
@@ -1606,9 +1610,9 @@ export function createApplicationStore() {
      * nobody opens the page with a row already chosen; the ends clamp rather
      * than wrap, which is what the legacy list did too. */
     kbdStep(delta: number) {
-      if (historyBusy() || !state.history.length) return;
+      if (historyBusy() || !visibleHistory.value.length) return;
       const next = state.kbdIndex < 0 ? 0 : state.kbdIndex + delta;
-      state.kbdIndex = Math.max(0, Math.min(next, state.history.length - 1));
+      state.kbdIndex = Math.max(0, Math.min(next, visibleHistory.value.length - 1));
     },
     batchPin(pinned: boolean) {
       if (historyBusy()) return Promise.resolve(false);

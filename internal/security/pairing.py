@@ -18,7 +18,8 @@ Threats addressed:
   because the accepting side never obtained the certificate the peer actually
   presented over TLS.
 - Brute-force pairing: 8-digit code (10^8 space) + rate limiting (5 attempts).
-- Rogue devices: Only paired peers can connect.
+- Rogue devices: unproved first contacts are limited to consent-gated chat;
+  trusted sync and every pairing trust upgrade require proof of key possession.
 """
 
 import datetime
@@ -126,11 +127,13 @@ class PairingManager:
         self._identity: DeviceIdentity | None = None
         self._peers: dict[str, PeerIdentity] = {}
         self._pending_pairings: dict[str, tuple[str, float]] = {}  # peer_id -> (code, timestamp)
-        # The negotiated handshake nonces for the most recent connection, used
-        # only by the informational SAS.  The pairing code itself stays
-        # certificate-derived, so reconnecting does not change the code a user
-        # is in the middle of comparing.
+        # The certificate pair a pending code was derived for. A fresh handshake
+        # changes the nonce-bound code without changing this identity.
+        self._pending_pairing_fingerprints: dict[str, str] = {}
+        # The negotiated nonces for the most recent proved connection, used by
+        # both the SAS and the shared pairing code.
         self._pairing_contexts: dict[str, str] = {}
+        self._pairing_code_contexts: dict[str, str] = {}
         # peer_id -> transient pairing lifecycle status (see module constants).
         self._pairing_status: dict[str, str] = {}
         # peer_id -> terminal status (`cancelled`/`expired`) that has happened but
@@ -235,52 +238,61 @@ class PairingManager:
             raise RuntimeError("Identity not loaded")
         return self._identity
 
+    def _store_peer_locked(
+        self,
+        device_id: str,
+        device_name: str,
+        certificate_pem: str,
+        fingerprint: str,
+        paired: bool,
+    ) -> None:
+        existing = self._peers.get(device_id)
+        # An empty restored pin is not a mismatch, and an empty incoming PEM
+        # means "not pinned yet", never "forget the existing pin".
+        if (
+            existing
+            and existing.paired
+            and existing.fingerprint
+            and fingerprint
+            and existing.fingerprint != fingerprint
+        ):
+            logger.error(
+                "Certificate changed for %s (%s)! Expected: %s... Got: %s...",
+                device_name,
+                device_id,
+                existing.fingerprint[:16],
+                fingerprint[:16],
+            )
+            raise CertificateChangedError(
+                f"Certificate for {device_name} ({device_id}) has changed! "
+                f"Expected: {existing.fingerprint[:16]}... "
+                f"Got: {fingerprint[:16]}..."
+            )
+        self._peers[device_id] = PeerIdentity(
+            device_id=device_id,
+            device_name=device_name,
+            certificate_pem=certificate_pem or (existing.certificate_pem if existing else ""),
+            paired=paired and bool(fingerprint or (existing and existing.fingerprint)),
+            fingerprint=fingerprint or (existing.fingerprint if existing else ""),
+        )
+
     def add_peer(self, device_id: str, device_name: str, certificate_pem: str, paired: bool = True):
-        # A peer may legitimately have no pinned certificate yet: restore_peer
-        # leaves it empty on purpose (re-pinned on the next handshake), and
-        # _save_cfg_and_peers persists that empty value.  Feeding "" to
-        # fingerprint_pem raises MalformedFraming, and the startup loop in
-        # src/main.py logged "Skipping peer <name>" and DROPPED the peer from
-        # the known list — a restored device silently half-vanished after a
-        # restart.  Treat "no certificate" as "not pinned yet" instead.
+        fp = fingerprint_pem(certificate_pem) if (certificate_pem or "").strip() else ""
+        with self._lock:
+            self._store_peer_locked(device_id, device_name, certificate_pem, fp, paired)
+
+    def observe_peer_handshake(
+        self, device_id: str, device_name: str, certificate_pem: str
+    ) -> bool:
+        """Record a handshake identity without changing the current trust decision."""
         fp = fingerprint_pem(certificate_pem) if (certificate_pem or "").strip() else ""
         with self._lock:
             existing = self._peers.get(device_id)
-            # A restored peer starts with an empty certificate (restore_peer
-            # pins it on the next handshake), so only flag a change when there
-            # is actually a prior pin to compare against AND the incoming PEM
-            # is non-empty (an empty PEM is just "not yet pinned", not a real
-            # certificate change — otherwise the startup loop in main.py
-            # drops every restored peer with "Skipping peer <name>").
-            if (
-                existing
-                and existing.paired
-                and existing.fingerprint
-                and fp
-                and existing.fingerprint != fp
-            ):
-                # Certificate changed for a paired peer — reject!
-                logger.error(
-                    "Certificate changed for %s (%s)! Expected: %s... Got: %s...",
-                    device_name,
-                    device_id,
-                    existing.fingerprint[:16],
-                    fp[:16],
-                )
-                raise CertificateChangedError(
-                    f"Certificate for {device_name} ({device_id}) has changed! "
-                    f"Expected: {existing.fingerprint[:16]}... "
-                    f"Got: {fp[:16]}..."
-                )
-            self._peers[device_id] = PeerIdentity(
-                device_id=device_id,
-                device_name=device_name,
-                # An empty incoming PEM must not wipe an existing pin — keep
-                # whatever we already trust and let a real handshake replace it.
-                certificate_pem=certificate_pem or (existing.certificate_pem if existing else ""),
-                paired=paired,
-                fingerprint=fp or (existing.fingerprint if existing else ""),
+            paired = bool(
+                existing and existing.paired and existing.certificate_pem and existing.fingerprint
             )
+            self._store_peer_locked(device_id, device_name, certificate_pem, fp, paired)
+            return paired
 
     def update_peer_certificate(self, device_id: str, certificate_pem: str) -> bool:
         """Replace a paired peer's pinned certificate (re-trust after reinstall/reset).
@@ -344,7 +356,7 @@ class PairingManager:
     def is_peer_paired(self, device_id: str) -> bool:
         with self._lock:
             peer = self._peers.get(device_id)
-            return peer is not None and peer.paired
+            return bool(peer and peer.paired and peer.certificate_pem and peer.fingerprint)
 
     def get_peer_certificate(self, device_id: str) -> str | None:
         with self._lock:
@@ -513,6 +525,10 @@ class PairingManager:
                     self._pairing_status.pop(peer_id, None)
             return drained
 
+    def _drop_pending_pairing_locked(self, peer_id: str) -> None:
+        self._pending_pairings.pop(peer_id, None)
+        self._pending_pairing_fingerprints.pop(peer_id, None)
+
     def generate_pairing_code(self, peer_id: str) -> str:
         """Generate a pairing code for a peer. Returns the code to display."""
         raw = secrets.token_bytes(PAIRING_CODE_BYTES)
@@ -520,16 +536,18 @@ class PairingManager:
         code = str(code_int).zfill(PAIRING_CODE_LENGTH)
         with self._lock:
             self._pending_pairings[peer_id] = (code, time.time())
+            self._pending_pairing_fingerprints[peer_id] = ""
             self._pairing_attempts[peer_id] = []
             self._set_status_locked(peer_id, PAIRING_STATUS_PENDING)
         logger.info("Generated pairing code for %s", peer_id)
         return code
 
     def generate_shared_pairing_code(self, peer_id: str) -> str:
-        """Generate a pairing code derived from both devices' certificate fingerprints.
+        """Generate the same live-handshake code on both paired devices.
 
-        Both sides independently compute the same code after TLS cert exchange,
-        so users can visually verify the codes match — like Bluetooth Numeric Comparison.
+        The certificate fingerprints identify the device pair; a proved handshake's
+        nonces bind the displayed code to this connection rather than to every
+        future connection between the same certificates.
         """
         identity = self._identity
         if not identity:
@@ -547,49 +565,49 @@ class PairingManager:
                 raise ValueError(f"Peer {peer_id} not known — cert exchange required first")
             peer_name = peer.device_name
 
-            # Sort fingerprints so both sides derive the same code
+            # Sort fingerprints so both sides derive the same code.  The domain
+            # separator keeps a live nonce-derived code distinct from the legacy
+            # certificate-only derivation used when no context is available.
             fps = sorted([identity.fingerprint, peer.fingerprint])
-            shared = hashlib.sha256((fps[0] + fps[1]).encode()).hexdigest()
+            material = fps[0] + fps[1]
+            # The shared code's nonce binding is gated separately from the SAS:
+            # peers released before this build derive it from the certificates
+            # alone, so only a peer that advertised the capability gets the
+            # nonce-bound derivation (see ``pairing_code_transcript``).
+            context = self._pairing_code_contexts.get(peer_id, "")
+            if context:
+                material = f"clipsync-pairing-v2\0{fps[0]}\0{fps[1]}\0{context}"
+            shared = hashlib.sha256(material.encode()).hexdigest()
             code_int = int(shared[:10], 16) % (10**PAIRING_CODE_LENGTH)
             code = str(code_int).zfill(PAIRING_CODE_LENGTH)
 
-            # Start the 300s PAIRING_TIMEOUT clock only on a genuinely NEW
-            # pending request. Both connection paths call this on every
-            # reconnect from a not-yet-paired peer, and refreshing the
-            # timestamp on each call would keep the card from ever expiring
-            # (the timeout would never lapse). An already-pending peer keeps
-            # its original timestamp and status — the shared code is
-            # deterministic per peer, so the cached entry stays valid...
-            # *while the two certificates are the same*.  That is the exception
-            # this branch exists for: a peer that reissues its identity (reset,
-            # reinstall, lost key) while a request is open derives a different
-            # code from the new certificate, and the peer's screen then shows
-            # that new code while this one kept displaying the old one — two
-            # different 8-digit codes, a confirmation that can only mismatch,
-            # and five rate-limited attempts spent proving it.  When the derived
-            # code changes, the request is looking at a different pair of
-            # devices, so it restarts: new code, fresh clock, cleared attempts,
-            # and back to `pending` because any confirmation gathered for the
-            # old code was for a certificate that no longer exists.
+            # Reconnects rotate the live nonce, so a code change alone no longer
+            # identifies a certificate change. Only a different certificate pair
+            # starts a fresh timeout and guess budget. The same pair keeps the
+            # original deadline and attempts, preventing reconnects from extending
+            # the request or bypassing its rate limit.
             cached = self._pending_pairings.get(peer_id)
-            if cached is None:
-                self._pending_pairings[peer_id] = (code, time.time())
-                self._set_status_locked(peer_id, PAIRING_STATUS_PENDING)
-            elif cached[0] != code:
-                self._pending_pairings[peer_id] = (code, time.time())
+            fingerprint_key = "\0".join(fps)
+            now = time.time()
+            if cached is None or self._pending_pairing_fingerprints.get(peer_id) != fingerprint_key:
+                self._pending_pairings[peer_id] = (code, now)
+                self._pending_pairing_fingerprints[peer_id] = fingerprint_key
                 self._pairing_attempts.pop(peer_id, None)
                 self._set_status_locked(peer_id, PAIRING_STATUS_PENDING)
-                logger.info(
-                    "Peer %s changed its certificate while pairing — pairing code "
-                    "and its timeout restarted",
-                    peer_id,
-                )
-            # Do NOT reset _pairing_attempts here: a connecting peer could
-            # otherwise nullify the rate limit by reconnecting and re-generating
-            # the shared code. Attempts are cleared only on a successful
-            # confirm_pairing() below, on a deliberate local pairing attempt, or
-            # on the certificate-change restart above (a different peer identity
-            # is a different guess surface).
+                if cached is not None:
+                    logger.info(
+                        "Peer %s changed its certificate while pairing — pairing code "
+                        "and its timeout restarted",
+                        peer_id,
+                    )
+            elif cached[0] != code:
+                self._pending_pairings[peer_id] = (code, cached[1])
+                # A confirmation gathered for the previous nonce cannot complete
+                # this code, but an expired request must not be revived either.
+                if now - cached[1] <= PAIRING_TIMEOUT:
+                    self._set_status_locked(peer_id, PAIRING_STATUS_PENDING)
+            # Attempts are cleared only on a successful confirm_pairing(), a
+            # deliberate local pairing attempt, or a certificate-change restart.
         logger.info(
             "Shared pairing code for %s: %s**** (derived from cert fingerprints)", peer_id, code[:4]
         )
@@ -613,7 +631,7 @@ class PairingManager:
             # An expired request can still be showing in the UI, but its code
             # must no longer be confirmable — mirror get_pending_pairings().
             if now - _timestamp > PAIRING_TIMEOUT:
-                self._pending_pairings.pop(peer_id, None)
+                self._drop_pending_pairing_locked(peer_id)
                 # Mark the lifecycle over too, so a stale "pending" does not
                 # linger in _pairing_status after the request is gone.  Expired
                 # rather than cancelled: this is the clock running out, not an
@@ -645,7 +663,7 @@ class PairingManager:
                 # would leave behind as a half-completed pairing.
                 if self._pairing_status.get(peer_id) == PAIRING_STATUS_PEER_CONFIRMED:
                     self._set_status_locked(peer_id, PAIRING_STATUS_PAIRED)
-                    self._pending_pairings.pop(peer_id, None)
+                    self._drop_pending_pairing_locked(peer_id)
                     if peer_id in self._peers:
                         self._peers[peer_id].paired = True
                 else:
@@ -657,7 +675,7 @@ class PairingManager:
 
     def reject_pairing(self, peer_id: str):
         with self._lock:
-            self._pending_pairings.pop(peer_id, None)
+            self._drop_pending_pairing_locked(peer_id)
             self._set_status_locked(peer_id, PAIRING_STATUS_CANCELLED)
 
     def discard_pending_pairing(self, peer_id: str):
@@ -672,7 +690,7 @@ class PairingManager:
         other front end draw "cancelled" over a pairing nobody rejected.
         """
         with self._lock:
-            self._pending_pairings.pop(peer_id, None)
+            self._drop_pending_pairing_locked(peer_id)
             self._pairing_attempts.pop(peer_id, None)
             self._clear_status_locked(peer_id)
 
@@ -686,12 +704,10 @@ class PairingManager:
             self._set_status_locked(peer_id, PAIRING_STATUS_CANCELLED)
 
     def set_pairing_context(self, peer_id: str, context: str) -> None:
-        """Remember the negotiated nonces a live connection established.
+        """Remember the nonces a proved live connection established.
 
-        Only the SAS reads this.  Stored rather than passed through every caller
-        because the pairing card, the device row and the phone all ask the same
-        question at different times, and all of them must get the same answer
-        for the same connection.
+        The SAS reads this.  Passing an empty context clears a previous handshake
+        so an unproved replacement cannot reuse it.
         """
         with self._lock:
             if context:
@@ -703,33 +719,52 @@ class PairingManager:
         with self._lock:
             return self._pairing_contexts.get(peer_id, "")
 
+    def set_pairing_code_context(self, peer_id: str, context: str) -> None:
+        """Remember the nonces the shared pairing code may be bound to.
+
+        Separate from :meth:`set_pairing_context` because the two derivations
+        have different compatibility gates: the SAS has been nonce-bound since
+        handshake version 2, while the shared pairing code is nonce-bound only
+        for peers that advertised handshake version 3.  An empty context keeps
+        the legacy certificate-only code.
+        """
+        with self._lock:
+            if context:
+                self._pairing_code_contexts[peer_id] = str(context)
+            else:
+                self._pairing_code_contexts.pop(peer_id, None)
+
+    def get_pairing_code_context(self, peer_id: str) -> str:
+        with self._lock:
+            return self._pairing_code_contexts.get(peer_id, "")
+
     def remove_peer(self, peer_id: str):
         """Remove a peer entirely from both known and pending lists."""
         with self._lock:
             self._peers.pop(peer_id, None)
-            self._pending_pairings.pop(peer_id, None)
+            self._drop_pending_pairing_locked(peer_id)
             self._pairing_attempts.pop(peer_id, None)
             self._pairing_contexts.pop(peer_id, None)
+            self._pairing_code_contexts.pop(peer_id, None)
             self._clear_status_locked(peer_id)
 
     def restore_peer(self, peer_id: str, device_name: str, paired: bool = True):
-        """Re-add a peer restored from the removed-devices archive.
+        """Re-add a peer without replaying trust that cannot be authenticated.
 
-        The archived config entry carries the pinned key and last address; the
-        identity's certificate/fingerprint are re-pinned on the next handshake,
-        so they start empty here.
+        This archive carries no private key proof for the peer.  Restoring it as
+        paired would make the next arbitrary certificate a trusted replacement.
         """
         with self._lock:
             existing = self._peers.get(peer_id)
             if existing is not None:
                 existing.device_name = device_name
-                existing.paired = paired
+                existing.paired = bool(paired and existing.fingerprint)
                 return
             self._peers[peer_id] = PeerIdentity(
                 device_id=peer_id,
                 device_name=device_name,
                 certificate_pem="",
-                paired=paired,
+                paired=False,
                 fingerprint="",
             )
 
@@ -779,7 +814,7 @@ class PairingManager:
                 return current
             if current == PAIRING_STATUS_CONFIRMED_WAITING:
                 self._set_status_locked(peer_id, PAIRING_STATUS_PAIRED)
-                self._pending_pairings.pop(peer_id, None)
+                self._drop_pending_pairing_locked(peer_id)
                 if peer_id in self._peers:
                     self._peers[peer_id].paired = True
                 return PAIRING_STATUS_PAIRED
@@ -790,7 +825,7 @@ class PairingManager:
     def mark_peer_rejected(self, peer_id: str) -> None:
         """Peer sent ``pairing_reject`` — the pairing is cancelled."""
         with self._lock:
-            self._pending_pairings.pop(peer_id, None)
+            self._drop_pending_pairing_locked(peer_id)
             self._set_status_locked(peer_id, PAIRING_STATUS_CANCELLED)
             # Roll back a half-completed (single-sided) confirm so a rejected
             # pairing never lingers as a trusted "paired" peer.
@@ -804,7 +839,7 @@ class PairingManager:
             peer = self._peers.get(peer_id)
             if peer:
                 peer.paired = False
-            self._pending_pairings.pop(peer_id, None)
+            self._drop_pending_pairing_locked(peer_id)
             self._set_status_locked(peer_id, PAIRING_STATUS_CANCELLED)
 
     def get_pending_pairings(self) -> list[tuple[str, str, str, str]]:
@@ -827,7 +862,7 @@ class PairingManager:
                 status = self._pairing_status.get(pid, PAIRING_STATUS_PENDING)
                 result.append((pid, code, name, status))
             for pid in expired:
-                self._pending_pairings.pop(pid, None)
+                self._drop_pending_pairing_locked(pid)
                 self._set_status_locked(pid, PAIRING_STATUS_EXPIRED)
                 # Roll back a half-completed single-sided confirm on expiry,
                 # matching mark_peer_rejected.

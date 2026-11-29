@@ -30,7 +30,9 @@ from zeroconf import (
 # 12 and 1 into a query nobody can check.
 from zeroconf.const import _CLASS_IN, _FLAGS_QR_QUERY, _TYPE_PTR
 
+from internal.protocol.clipboard_limits import peer_clipboard_limit
 from internal.system.updater import running_shell
+from internal.transport.endpoints import MAX_PEER_ENDPOINTS, PeerEndpoint, parse_endpoint
 from internal.transport.ids import peer_id_hash
 from internal.transport.ids import sanitize_peer_str as _sanitize_peer_str
 from internal.version import __version__
@@ -114,6 +116,12 @@ SCAN_SETTLE_SECONDS = 1.5
 # the ten-second expiry sweep both deliver records whose ``created`` is old.
 PRESENCE_STALE_MILLIS = 2 * PRESENCE_INTERVAL_SECONDS * 1000
 
+# The presence listener sees every PTR on the wire, including unique names that
+# never resolve to a peer.  Keep its own stamp cache bounded as well as relying
+# on zeroconf's DNS cache limits; otherwise a noisy LAN can grow this dict for
+# as long as fresh names arrive faster than the presence sweep expires them.
+_MAX_HEARD_SERVICES = 1000
+
 # How long ``get_service_info`` may take when a peer's record is not in the
 # cache.  The library's own default is 3000 ms, and the presence round must not
 # be able to spend that per peer: a responder that sends a PTR without its
@@ -153,9 +161,7 @@ DEFAULT_SERVICE_TYPE = "_clipsync._tcp.local."
 # part of the service label, hyphens and digits are allowed by RFC 6763, and
 # the trailing dot is required by zeroconf (its own error message says
 # "must end with '._tcp.local.'").
-_SERVICE_TYPE_PATTERN = re.compile(
-    r"^(?:_[A-Za-z0-9_-]+\.)+_(?:tcp|udp)\.local\.$"
-)
+_SERVICE_TYPE_PATTERN = re.compile(r"^(?:_[A-Za-z0-9_-]+\.)+_(?:tcp|udp)\.local\.$")
 # A DNS-SD type label is at most 63 bytes, and the whole name is bounded by the
 # DNS wire format; anything longer is not a type zeroconf can pack.
 _MAX_SERVICE_TYPE_LENGTH = 255
@@ -242,56 +248,80 @@ def _is_resolvable_name(name: str) -> bool:
     return not lowered.endswith(".arpa") and lowered != "arpa"
 
 
+class _HostAddressResolver:
+    """One coalescing worker, so a stalled DNS lookup cannot pile up threads."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._active = False
+        self._found: list[str] = []
+        self._thread = threading.Thread(
+            target=self._run, name="clipsync-host-addresses", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._active)
+            found: list[str] = []
+            skipped: list[str] = []
+
+            def names():
+                yield socket.gethostname()
+                yield socket.getfqdn()
+
+            for name in names():
+                if not _is_resolvable_name(name):
+                    skipped.append(name)
+                    continue
+                try:
+                    for info in socket.getaddrinfo(name, None, family=socket.AF_INET):
+                        found.append(info[4][0])
+                except Exception as exc:
+                    logger.debug("Address lookup for %r failed: %s", name, exc)
+                with self._condition:
+                    self._found = list(found)
+            if skipped:
+                global _skipped_names_said
+                if not _skipped_names_said:
+                    _skipped_names_said = True
+                    logger.debug(
+                        "Skipped unresolvable names: %s",
+                        ", ".join(repr(n) for n in skipped),
+                    )
+            with self._condition:
+                self._found = found
+                self._active = False
+                self._condition.notify_all()
+
+    def resolve(self, timeout: float) -> list[str]:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            if not self._active:
+                self._found = []
+                self._active = True
+                self._condition.notify()
+            while self._active:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return list(self._found)
+                self._condition.wait(remaining)
+            return list(self._found)
+
+
+_host_address_resolver = _HostAddressResolver()
+
+
 def _resolved_host_addresses(timeout: float) -> list[str]:
-    """Every IPv4 address the host name and the FQDN resolve to, bounded.
+    """Every IPv4 address the host name and FQDN resolve to, bounded.
 
-    Both lookups share one worker thread and one deadline: the thread that
-    called us must never be the one sitting in the resolver.  ``getfqdn()`` is
-    in here rather than in the caller for the same reason -- it is a reverse
-    lookup of the host name, and on the machines this bound exists for it is
-    the slowest of the three.
-
-    The worker is a daemon and may outlive the wait, so what is returned is a
-    snapshot: an address it appends after the deadline is one this call does
-    not see, which is the same outcome as a lookup that failed.
+    Calls share one worker and one in-progress lookup. A resolver that outlives
+    the deadline therefore costs one thread, not one thread per polling round.
+    Results completed before the deadline are returned even when a later name
+    is still stalled.
     """
-    found: list[str] = []
-
-    def _worker() -> None:
-        skipped: list[str] = []
-        for name in (socket.gethostname(), socket.getfqdn()):
-            if not _is_resolvable_name(name):
-                skipped.append(name)
-                continue
-            try:
-                for info in socket.getaddrinfo(name, None, family=socket.AF_INET):
-                    found.append(info[4][0])
-            except Exception as exc:
-                # One line, not a traceback: this runs on every enumeration -- the network
-                # watcher alone calls it twice a minute -- and a four-frame traceback per
-                # minute said nothing the name and the errno do not, and buried the lines
-                # that mattered in a log the user is asked to send.  The macOS reverse-name
-                # case that used to arrive here no longer does: `_is_resolvable_name`
-                # filters it before the call, because a name no resolver can answer is not
-                # worth asking about 408 times in one log.
-                logger.debug("Address lookup for %r failed: %s", name, exc)
-        if skipped:
-            # Once per *process*, not once per enumeration.  It was written once per
-            # enumeration, which the network watcher runs twice a minute -- measured, 1078 lines in
-            # one Mac's log for a name that cannot change while the process lives.  The fact is
-            # about the machine, so it is learned once.
-            global _skipped_names_said
-            if not _skipped_names_said:
-                _skipped_names_said = True
-                logger.debug(
-                    "Skipped unresolvable names: %s",
-                    ", ".join(repr(n) for n in skipped),
-                )
-
-    worker = threading.Thread(target=_worker, daemon=True, name="lan-address-lookup")
-    worker.start()
-    worker.join(timeout)
-    return list(found)
+    return _host_address_resolver.resolve(timeout)
 
 
 def _primary_routable_address() -> str | None:
@@ -310,6 +340,73 @@ def _primary_routable_address() -> str | None:
         return None
     finally:
         sock.close()
+
+
+def _local_ipv6_endpoints() -> list[PeerEndpoint]:
+    """Usable IPv6 addresses paired with their local interface index."""
+    candidates: list[PeerEndpoint] = []
+    try:
+        adapters = list(ifaddr.get_adapters())
+    except Exception as exc:
+        logger.debug("Could not enumerate local IPv6 adapters: %s", exc)
+        return []
+    for adapter in adapters:
+        name = getattr(adapter, "name", "") or ""
+        scope_id = getattr(adapter, "index", None)
+        if not isinstance(scope_id, int) or isinstance(scope_id, bool) or scope_id <= 0:
+            try:
+                scope_id = socket.if_nametoindex(name)
+            except (OSError, ValueError):
+                scope_id = None
+        for entry in getattr(adapter, "ips", ()):
+            if not getattr(entry, "is_IPv6", False):
+                continue
+            endpoint = parse_endpoint(
+                getattr(entry, "ip", ""), source="local", last_seen=time.monotonic()
+            )
+            if endpoint is None or not _usable_ipv6(endpoint.address):
+                continue
+            candidates.append(
+                PeerEndpoint(
+                    endpoint.address,
+                    scope_id=scope_id,
+                    source="local",
+                    last_seen=endpoint.last_seen,
+                )
+            )
+    physical = [endpoint for endpoint in candidates if not _is_virtual_endpoint(endpoint, adapters)]
+    candidates = physical or candidates
+    candidates.sort(key=lambda endpoint: (_ipv6_priority(endpoint), endpoint.address))
+    return candidates[:MAX_PEER_ENDPOINTS]
+
+
+def _is_virtual_endpoint(endpoint: PeerEndpoint, adapters) -> bool:
+    for adapter in adapters:
+        name = getattr(adapter, "name", "") or ""
+        text = f"{getattr(adapter, 'nice_name', '') or ''} {name}"
+        if _kind_of(text, name) != "virtual":
+            continue
+        if any(
+            getattr(entry, "is_IPv6", False) and getattr(entry, "ip", "") == endpoint.address
+            for entry in getattr(adapter, "ips", ())
+        ):
+            return True
+    return False
+
+
+def _ipv6_priority(endpoint: PeerEndpoint) -> tuple[int, int]:
+    address = ipaddress.IPv6Address(endpoint.address)
+    return (1 if address.is_link_local else 0, 1 if address.is_global else 0)
+
+
+def get_all_local_endpoints() -> list[PeerEndpoint]:
+    """Every advertised local address, IPv4 first and then ranked IPv6."""
+    ipv4 = [
+        PeerEndpoint(address, source="local", last_seen=time.monotonic())
+        for address in get_all_local_addresses()
+    ]
+    remaining = max(0, MAX_PEER_ENDPOINTS - len(ipv4))
+    return [*ipv4, *_local_ipv6_endpoints()[:remaining]]
 
 
 def get_all_local_addresses():
@@ -363,10 +460,10 @@ def get_all_local_addresses():
     #    -- they block for the resolver's own timeout, which is tens of
     #    seconds, and this function is on the app's startup path.
     #
-    #    The bound costs no correctness: step 1 resolves no names at all, so
-    #    the primary routable address is already in hand by the time it
-    #    applies, and a lookup that misses the deadline contributes exactly
-    #    what one that fails contributes.
+    #    The bound costs no primary-address correctness: step 1 resolves no
+    #    names at all, so the primary routable address is already in hand by the
+    #    time it applies.  A stalled second lookup also keeps any addresses the
+    #    first lookup already returned.
     for ip in _resolved_host_addresses(HOSTNAME_LOOKUP_TIMEOUT):
         _add(ip)
 
@@ -690,16 +787,22 @@ def _is_usable_ipv4(ip: str) -> bool:
 def _usable_ipv6(ip: str) -> bool:
     """True if *ip* is an IPv6 address another host could plausibly dial.
 
-    Loopback (``::1``) and the unspecified address (``::``) are not.  Link-local
-    IPv6 is kept -- an IPv6-only peer may have nothing else, and the candidate
-    ranking puts it behind a routable address -- with the caveat that dialling
-    it needs the interface's scope, which this layer does not carry.
+    Loopback (``::1``), the unspecified address (``::``), multicast and
+    IPv4-mapped forms are not.  Link-local IPv6 is kept -- an IPv6-only peer may
+    have nothing else, and the candidate ranking puts it behind a routable
+    address.  Its interface scope is resolved on the receiving machine when it
+    dials.
     """
     try:
         address = ipaddress.IPv6Address(ip)
     except (ipaddress.AddressValueError, ValueError, TypeError):
         return False
-    return not (address.is_loopback or address.is_unspecified)
+    return not (
+        address.is_loopback
+        or address.is_unspecified
+        or address.is_multicast
+        or address.ipv4_mapped is not None
+    )
 
 
 def _address_text(raw) -> str | None:
@@ -765,6 +868,38 @@ def _route_source(ip: str) -> str | None:
         sock.close()
 
 
+def _address_rank(
+    ip: str,
+    our_ip: str,
+    virtual_ips: frozenset[str],
+    our_prefix: int | None,
+) -> tuple:
+    our_network = _our_network(our_ip, our_prefix)
+    if our_network is not None:
+        try:
+            if ipaddress.IPv4Address(ip) in our_network:
+                return (0,)
+        except (ipaddress.AddressValueError, ValueError):
+            pass
+    else:
+        parts = ip.split(".")
+        ours = our_ip.split(".")
+        if len(parts) == 4 and len(ours) == 4 and parts[:3] == ours[:3]:
+            return (0,)
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except (ipaddress.AddressValueError, ValueError):
+        return (4,)
+    if isinstance(parsed, ipaddress.IPv6Address):
+        return (1,) if not parsed.is_link_local else (3,)
+    if not _is_usable_ipv4(ip):
+        return (4,)
+    source = _route_source(ip)
+    if source is None:
+        return (3,)
+    return (2,) if source in virtual_ips else (1,)
+
+
 def _pick_best_address(
     candidates: list[str],
     our_ip: str,
@@ -773,78 +908,15 @@ def _pick_best_address(
 ) -> str:
     """Choose the remote address most likely reachable on the LAN.
 
-    Ranked, best first:
-
-      0. on our own subnet — a peer on this network.  The subnet comes from the
-         local interface's real netmask (``_local_network_prefixes``), not from
-         the first three octets: on a /16 -- or /8 -- network a peer on the same
-         wire can differ in the third octet, and the /24 guess ranked it as
-         not-local beside an interface that really was unreachable, then broke
-         the tie by the address string.  Devices were listed and could not be
-         dialled, at the same wrong address on every retry;
-      1. an address this machine would reach over a real interface;
-      2. an address it would reach through a tunnel of its own, which is right
-         for a peer that really is on the same VPN and wrong for one that is on
-         this network;
-      3. an address it has no route to at all (a link-local IPv6 lands here:
-         dialling it needs a scope this layer does not carry);
-      4. the rest, which is not an address anybody can dial.
-
-    Rank 1 against rank 2 is the one that matters with a VPN up.  Every private
-    address used to rank equally and the tie was broken by the *string*, so a
-    peer advertising both 192.168.1.238 and a tunnel's 10.8.0.2 was dialled at
-    the tunnel address — "10." sorts before "192." — from any machine not on its
-    own /24.  Which route a packet would leave by is the routing table's answer,
-    so the routing table is asked.
-
-    Falls back to the first candidate on a tie, and ties within a rank are still
-    broken by the address string: mDNS address order is unstable across
-    announcements, and index-based tie-breaking made the chosen address flap
-    between two same-rank interfaces.
+    Same-subnet addresses rank first, then real routes, then VPN routes and
+    addresses with no route.  Link-local IPv6 is retained but ranked last until
+    the dialer pairs it with a local interface.  Ties use the address string,
+    not unstable mDNS record order.
     """
-
-    our_network = _our_network(our_ip, our_prefix)
-
-    def _same_network(ip: str) -> bool:
-        if our_network is not None:
-            try:
-                return ipaddress.IPv4Address(ip) in our_network
-            except (ipaddress.AddressValueError, ValueError):
-                return False
-        # No mask for our own address (a test's stand-in, or an interface list
-        # that failed): fall back to the old /24 guess, which is right where it
-        # has always been right and only used when the real answer is missing.
-        parts = ip.split(".")
-        ours = our_ip.split(".")
-        return len(parts) == 4 and len(ours) == 4 and parts[:3] == ours[:3]
-
-    def rank(ip: str) -> tuple:
-        if _same_network(ip):
-            return (0,)
-        try:
-            is_v6 = isinstance(ipaddress.ip_address(ip), ipaddress.IPv6Address)
-        except (ipaddress.AddressValueError, ValueError):
-            return (4,)
-        if is_v6:
-            # A global or ULA IPv6 is a real address on a real path; a
-            # link-local one is not dialable without a scope, which is rank 3
-            # with the rest of the unreachable addresses.
-            address = ipaddress.IPv6Address(ip)
-            return (1,) if not address.is_link_local else (3,)
-        if not _is_usable_ipv4(ip):
-            return (4,)
-        source = _route_source(ip)
-        if source is None:
-            # Nowhere to send it: this machine cannot reach that address at all.
-            return (3,)
-        if source in virtual_ips:
-            return (2,)
-        return (1,)
-
-    # Tie-break by the address string, not the list index — mDNS address order
-    # is unstable across announcements, so index-based tie-breaking made the
-    # chosen address flap between two same-subnet interfaces.
-    return min(candidates, key=lambda ip: (rank(ip), ip))
+    return min(
+        candidates,
+        key=lambda ip: (_address_rank(ip, our_ip, virtual_ips, our_prefix), ip),
+    )
 
 
 def _our_network(our_ip: str, our_prefix: int | None = None) -> ipaddress.IPv4Network | None:
@@ -890,23 +962,41 @@ class _PresenceListener(RecordUpdateListener):
 
     def async_update_records(self, zc, now, records) -> None:
         owner = self._owner
-        service_type = owner._service_type.lower()
-        own = owner._instance_name
-        cutoff = now - PRESENCE_STALE_MILLIS
-        with owner._heard_lock:
-            for update in records:
-                record = update.new
-                if record.type != _TYPE_PTR or record.name.lower() != service_type:
-                    continue
-                # Two ways a record arrives without anybody having spoken:
-                # the registration replay (a record cached long ago, delivered
-                # with ``old is None`` so it is indistinguishable from a new
-                # one) and the ten-second sweep that delivers expired records.
-                if record.created < cutoff or record.is_expired(now):
-                    continue
-                alias = record.alias
-                if alias and alias != own:
-                    owner._heard[alias] = now / 1000.0
+        # Hold _lock through the stamp so opening/closing a browse cannot clear
+        # _heard between the identity check and this callback's write.
+        with owner._lock:
+            # remove_listener() is asynchronous.  A callback already queued on
+            # an old event loop must not stamp the new browse's presence window.
+            if (
+                owner._listener is not self
+                or owner._zc is not zc
+                or not owner._browse_wanted
+                or owner._netmon_stop.is_set()
+            ):
+                return
+            service_type = owner._service_type.lower()
+            own = owner._instance_name
+            cutoff = now - PRESENCE_STALE_MILLIS
+            with owner._heard_lock:
+                for update in records:
+                    record = update.new
+                    if record.type != _TYPE_PTR or record.name.lower() != service_type:
+                        continue
+                    # Two ways a record arrives without anybody having spoken:
+                    # the registration replay (a record cached long ago, delivered
+                    # with ``old is None`` so it is indistinguishable from a new
+                    # one) and the ten-second sweep that delivers expired records.
+                    if record.created < cutoff or record.is_expired(now):
+                        continue
+                    alias = record.alias
+                    if alias and alias != own:
+                        if alias not in owner._heard and len(owner._heard) >= _MAX_HEARD_SERVICES:
+                            # Dict order is arrival order: updates move their name
+                            # to the end below, so this drops the least recently
+                            # heard.
+                            owner._heard.pop(next(iter(owner._heard)))
+                        owner._heard.pop(alias, None)
+                        owner._heard[alias] = now / 1000.0
 
 
 class Discovery:
@@ -947,6 +1037,13 @@ class Discovery:
         # rebuild consults them and never overrides them.
         self._advertise_wanted = True
         self._browse_wanted = True
+        # Intent and socket generations make a late callback/registration prove
+        # it still belongs to the operation that started it.  A boolean alone
+        # cannot distinguish hide from hide-then-show while register_service()
+        # is blocked, nor one rebuild from a newer pause/stop.
+        self._advertise_generation = 0
+        self._browse_generation = 0
+        self._restart_generation = 0
         # Called when the *real* (enabled, visible) state changes, so the
         # runtime can publish ``discovery.changed`` and the settings page can
         # follow the truth instead of the switch it last wrote.  Receives
@@ -970,6 +1067,10 @@ class Discovery:
         self._lock = threading.Lock()
         self._known_peers: dict[str, dict] = {}  # peer_id -> info
         self._service_to_peer: dict[str, str] = {}  # service_name -> peer_id
+        # Incremented on every accepted sighting, including an unchanged one.
+        # The presence sweep uses it to avoid applying a loss/stale snapshot to
+        # a peer that answered while the sweep was checking links.
+        self._peer_revisions: dict[str, int] = {}
         self._our_ip = "127.0.0.1"
         # The netmask of ``_our_ip``, read where the advertisement is rebuilt;
         # None means "not known" and the ranking falls back to the /24 guess.
@@ -1060,6 +1161,16 @@ class Discovery:
             self._on_peer_found = on_found
             self._on_peer_lost = on_lost
 
+    def get_peer_endpoints(self, peer_id: str) -> list[dict]:
+        with self._lock:
+            row = self._known_peers.get(peer_id)
+            return [dict(endpoint) for endpoint in row.get("endpoints", [])] if row else []
+
+    def get_peer_clipboard_limit(self, peer_id: str) -> int:
+        with self._lock:
+            row = self._known_peers.get(peer_id)
+            return int(row.get("max_clip", 0) or 0) if row else 0
+
     def set_state_callback(self, callback: Callable[[dict], None] | None) -> None:
         """Be told when what this machine is *actually doing* changes.
 
@@ -1120,7 +1231,7 @@ class Discovery:
         except Exception:
             logger.debug("Discovery state callback failed", exc_info=True)
 
-    def _cached_service_names(self) -> list[str]:
+    def _cached_service_names(self, zc=None) -> list[str]:
         """The service instances the browser's cache still holds, minus our own.
 
         This is the counter-evidence the sweep and the repair need: a cache with
@@ -1128,7 +1239,7 @@ class Discovery:
         longer hear, not a network that emptied.  Read through the library's own
         cache API where the stand-in object has no cache.
         """
-        zc = self._zc
+        zc = self._zc if zc is None else zc
         cache = getattr(zc, "cache", None)
         lookup = getattr(cache, "get_all_by_details", None)
         if not callable(lookup):
@@ -1144,8 +1255,8 @@ class Discovery:
                 names.append(alias)
         return names
 
-    def _browser_cached_service_count(self) -> int:
-        return len(self._cached_service_names())
+    def _browser_cached_service_count(self, zc=None) -> int:
+        return len(self._cached_service_names(zc))
 
     @staticmethod
     def _label(device_name: str, device_id_hash: str) -> str:
@@ -1182,7 +1293,7 @@ class Discovery:
         # instead of a device that advertises.
         return _clip_bytes(_sanitize_peer_str(name), 200)
 
-    def advertised_facts(self) -> dict[str, str]:
+    def advertised_facts(self) -> dict[str, object]:
         """What this device says about itself, in the spellings the TXT record uses.
 
         Five strings that are said twice: in the mDNS record, which a peer reads
@@ -1233,13 +1344,23 @@ class Discovery:
             # to decide whether an update exchange is even possible.
             b"app": facts["app"].encode("utf-8"),
         }
+        if facts.get("max_clip"):
+            props[b"max_clip"] = str(facts["max_clip"]).encode("ascii")
         if facts["name"]:
             props[b"n"] = facts["name"].encode("utf-8")
         if addresses is None:
-            addresses = get_all_local_addresses()
+            addresses = [endpoint.address for endpoint in get_all_local_endpoints()]
         for i, ip in enumerate(addresses):
             props[f"alt_ip_{i}".encode()] = ip.encode()
         return props
+
+    def refresh_advertisement(self):
+        """Republish changed facts without changing the user's visibility intent."""
+        with self._lock:
+            advertising = self._service_info is not None and self._advertise_wanted
+        if advertising:
+            self._stop_advertising_now()
+            self.start_advertising()
 
     def set_device_name(self, device_name: str):
         """Rename this device's advertisement, live.
@@ -1322,7 +1443,6 @@ class Discovery:
             name="clipsync-presence",
         ).start()
 
-        self._registering.set()
         threading.Thread(
             target=self._register_soon,
             daemon=True,
@@ -1333,21 +1453,45 @@ class Discovery:
     def _register_soon(self):
         """Publish our service from a worker, once the sockets are up.
 
-        `_publish` reports a failure through `_on_error` itself, so this only has to make sure
-        the "registration in flight" flag is cleared whatever happens.
+        `_publish` reports a failure through `_on_error` itself and owns the
+        "registration in flight" flag, including a retry when hide/show lands
+        while zeroconf is blocked.
         """
         try:
-            if not self._advertise_wanted:
-                # Hidden before the worker got here (a toggle during startup):
-                # the user's answer outranks the startup registration.
-                logger.info("Not advertising on mDNS: this device was hidden during startup")
-                return
             self._publish()
         finally:
-            self._registering.clear()
             self._emit_state()
 
-    def _register_service(self) -> bool:
+    def _registration_current(self, zc, generation: int) -> bool:
+        """Whether a registration may still publish into the live state."""
+        with self._lock:
+            return (
+                self._zc is zc
+                and self._advertise_wanted
+                and self._advertise_generation == generation
+                and not self._netmon_stop.is_set()
+            )
+
+    def _browse_current(self, zc, generation: int) -> bool:
+        """Whether work captured from a browse still belongs to it."""
+        with self._lock:
+            return (
+                self._zc is zc
+                and self._browser is not None
+                and self._browse_wanted
+                and self._browse_generation == generation
+                and not self._netmon_stop.is_set()
+            )
+
+    @staticmethod
+    def _unregister_service(zc, info) -> None:
+        """Best-effort cleanup on the instance that accepted *info*."""
+        try:
+            zc.unregister_service(info)
+        except Exception as exc:
+            logger.debug("mDNS unregister failed: %s", exc)
+
+    def _register_service(self, zc: Zeroconf | None = None, generation: int | None = None) -> bool:
         """Build and publish our service record.  Requires ``start()``.
 
         Advertise ALL our LAN addresses (not just the "best" one) so peers on
@@ -1358,19 +1502,18 @@ class Discovery:
         tunnel's is the one address that must not (it is not reachable from
         this network at all; see get_all_local_addresses).
 
-        With nothing usable there is **no A record at all**, rather than the old
-        fallback to ``127.0.0.1``.  A loopback address in a record is worse than
+        With nothing usable there is **no address record at all**, rather than the
+        old fallback to ``127.0.0.1``.  A loopback address in a record is worse than
         no address: every peer's candidate filter discards ``127.*`` on sight,
         so the record looked like a device and resolved to nothing, and this
         machine's log said "registered" while no device could reach it.  The
         service is still registered -- its TXT name and port are real -- and the
         reason travels in ``address_policy()`` so the UI can explain it.
 
-        IPv6 is deliberately not advertised here yet: the record's AAAA half
-        would need local IPv6 enumeration and scope handling that this layer
-        does not do, and an AAAA nobody can dial is the same trap as a
-        ``127.0.0.1`` A record.  None is emitted, and no address of the wrong
-        family is ever packed into an A record.
+        IPv4 and IPv6 are packed into their matching A and AAAA records.  A
+        link-local address is advertised without the broadcaster's interface
+        index: that number has no meaning on another machine, so the dialer
+        pairs it with one of its own local interfaces.
 
         Shared with :meth:`start_advertising`, which is what an interface
         change and a hide/show cycle both go through.
@@ -1383,28 +1526,28 @@ class Discovery:
         the way they always were -- the retry below publishes under a
         distinguishing suffix.
         """
-        zc = self._zc
-        if zc is None:
+        with self._lock:
+            if zc is None:
+                zc = self._zc
+            if generation is None:
+                generation = self._advertise_generation
+        if zc is None or not self._registration_current(zc, generation):
             return False
-        all_ips = get_all_local_addresses()
+        all_endpoints = get_all_local_endpoints()
+        all_ips = [endpoint.address for endpoint in all_endpoints]
         props = self._service_props(all_ips)
         local_ip = _get_local_address()
         # The tunnels moved with the addresses, and this is the pass that
         # notices: a VPN coming up adds one, and every peer's candidate list is
         # ranked against the set from here on.
         virtual = frozenset(_virtual_addresses())
-        # Only real, usable IPv4 addresses become A records.  Anything the
-        # enumeration could not turn into four bytes is dropped rather than
-        # crashing the registration (an A record cannot carry an IPv6 address;
-        # that is a different record, and this module does not emit one).
         advertised: list[bytes] = []
-        for ip in all_ips:
+        for endpoint in all_endpoints:
             try:
-                packaged = socket.inet_aton(ip)
+                family = socket.AF_INET6 if endpoint.family == socket.AF_INET6 else socket.AF_INET
+                advertised.append(socket.inet_pton(family, endpoint.address))
             except OSError:
-                logger.debug("Skipping non-A-record address %r in the registration", ip)
-                continue
-            advertised.append(packaged)
+                logger.debug("Skipping invalid address %r in the registration", endpoint.address)
         if advertised:
             reason = ""
             logger.info("Registering mDNS on %s (all IPs: %s)", local_ip, all_ips)
@@ -1418,6 +1561,9 @@ class Discovery:
         # A truncated display name, so the real hostname is not broadcast in
         # plaintext on the LAN.
         registered = None
+        stale = None
+        info = None
+        retry_info = None
         try:
             info = ServiceInfo(
                 type_=self._service_type,
@@ -1426,10 +1572,18 @@ class Discovery:
                 port=self._port,
                 properties=props,
             )
+            if not self._registration_current(zc, generation):
+                return False
             zc.register_service(info, cooperating_responders=True)
             registered = info
-            logger.info("Registered mDNS service on port %d", self._port)
         except Exception as e:
+            # A failed call may have reached the registry before its broadcast
+            # timed out.  Remove that attempt before retrying under another
+            # name, otherwise repeated repairs accumulate stale services.
+            if info is not None:
+                self._unregister_service(zc, info)
+            if not self._registration_current(zc, generation):
+                return False
             # A registration failure must not leave us undiscoverable -- retry
             # once under a name with an extra distinguishing suffix instead of
             # only logging and giving up.
@@ -1442,29 +1596,46 @@ class Discovery:
                     port=self._port,
                     properties=props,
                 )
+                if not self._registration_current(zc, generation):
+                    return False
                 zc.register_service(retry_info, cooperating_responders=True)
                 registered = retry_info
-                logger.info("Registered mDNS service on retry name")
             except Exception as e2:
+                if retry_info is not None:
+                    self._unregister_service(zc, retry_info)
                 logger.warning("mDNS retry registration also failed: %s", e2)
                 # Both attempts failed -- leave _service_info None so
                 # is_advertising() reports False and start_advertising() can
                 # retry later, instead of believing we are still broadcasting.
         with self._lock:
-            # Published only once zeroconf has accepted it, so is_advertising()
-            # never claims we are discoverable while we are not.
-            self._service_info = registered
-            self._instance_name = registered.name if registered is not None else ""
-            if registered is not None:
-                self._our_ip = local_ip
-                self._our_prefix = _local_network_prefixes().get(local_ip)
-                self._advertised_ips = frozenset(all_ips)
-                self._virtual_ips = virtual
-            self._address_policy = {
-                "addresses": list(all_ips),
-                "advertised": list(all_ips) if advertised else [],
-                "reason": "" if advertised else reason,
-            }
+            # register_service() may have blocked while hide, a rename or a
+            # rebuild won the race.  Only the still-current intent may publish;
+            # anything else is removed from the instance that accepted it.
+            if (
+                self._zc is zc
+                and self._advertise_wanted
+                and self._advertise_generation == generation
+                and not self._netmon_stop.is_set()
+            ):
+                self._service_info = registered
+                self._instance_name = registered.name if registered is not None else ""
+                if registered is not None:
+                    logger.info("Registered mDNS service on port %d", self._port)
+                    self._our_ip = local_ip
+                    self._our_prefix = _local_network_prefixes().get(local_ip)
+                    self._advertised_ips = frozenset(all_ips)
+                    self._virtual_ips = virtual
+                self._address_policy = {
+                    "addresses": list(all_ips),
+                    "advertised": list(all_ips) if advertised else [],
+                    "reason": "" if advertised else reason,
+                }
+            else:
+                stale = registered
+                registered = None
+        if stale is not None:
+            self._unregister_service(zc, stale)
+            logger.info("Discarded a late mDNS registration after discovery intent changed")
         return registered is not None
 
     def _network_watch_loop(self):
@@ -1481,7 +1652,7 @@ class Discovery:
             if self._zc is None:
                 return
             try:
-                current = frozenset(get_all_local_addresses())
+                current = frozenset(endpoint.address for endpoint in get_all_local_endpoints())
             except Exception:
                 # A read that fails once on a machine with no usable adapter
                 # used to be indistinguishable from "nothing changed".  The
@@ -1529,28 +1700,31 @@ class Discovery:
             if self._browser is None:
                 continue
             try:
-                self._presence_round(
-                    announce=self._rounds % ANNOUNCE_EVERY_ROUNDS == 0
-                )
+                self._presence_round(announce=self._rounds % ANNOUNCE_EVERY_ROUNDS == 0)
             except Exception:
                 logger.debug("Presence round failed", exc_info=True)
 
     def _presence_round(self, announce=False):
         """One round: announce if it is due, ask, wait, read the answers back."""
         with self._scan_lock:
-            zc = self._zc
-            if zc is None or self._browser is None:
-                return
+            with self._lock:
+                zc = self._zc
+                browse_generation = self._browse_generation
+                if (
+                    zc is None
+                    or self._browser is None
+                    or not self._browse_wanted
+                    or self._netmon_stop.is_set()
+                ):
+                    return
+                since = self._answered_since or time.monotonic()
             self._rounds += 1
             if announce:
                 self._announce(zc)
-            round_start = time.monotonic()
             # Read back everyone heard since the last round stopped reading.
             # The window is what decides which answers a round acts on, so this
             # is what keeps a late answer from costing the device it came from:
             # one round, instead of a place on the list.
-            with self._lock:
-                since = self._answered_since or round_start
             # A question with no known answers, deliberately.  The library's own
             # service query carries the cached PTRs it is asking about, and a
             # responder that is entitled to suppress those answers sends
@@ -1579,16 +1753,20 @@ class Discovery:
             self._netmon_stop.wait(SCAN_SETTLE_SECONDS)
             window_end = time.monotonic()
             with self._lock:
+                if (
+                    self._zc is not zc
+                    or self._browser is None
+                    or not self._browse_wanted
+                    or self._browse_generation != browse_generation
+                    or self._netmon_stop.is_set()
+                ):
+                    # Paused, stopped or rebuilt while we waited.  In
+                    # particular, do not move the new browse's answer watermark
+                    # from this old session's snapshot.
+                    return
                 self._answered_since = window_end
-            if self._browser is None:
-                # Browsing was paused while we waited.
-                return
             with self._heard_lock:
-                answered = [
-                    name
-                    for name, when in self._heard.items()
-                    if when >= since
-                ]
+                answered = [name for name, when in self._heard.items() if when >= since]
             # Read back the peers that answered -- everyone heard since the last
             # round read, and only to refresh their row.  An answer carries SRV,
             # TXT and the addresses as additionals beside the PTR, so this comes
@@ -1598,7 +1776,7 @@ class Discovery:
             # answered nothing, so it costs nothing here either — the sweep is
             # what takes it off the list.
             for name in answered:
-                if self._netmon_stop.is_set():
+                if not self._browse_current(zc, browse_generation):
                     return
                 try:
                     self._handle_service_added(
@@ -1606,6 +1784,7 @@ class Discovery:
                         self._service_type,
                         name,
                         timeout=_SERVICE_INFO_TIMEOUT_MS,
+                        _browse_generation=browse_generation,
                     )
                 except Exception:
                     # A torn-down instance raises out of get_service_info
@@ -1613,6 +1792,14 @@ class Discovery:
                     # closes the Zeroconf this round is holding.
                     logger.debug("Presence re-read failed for %s", name, exc_info=True)
             with self._lock:
+                if (
+                    self._zc is not zc
+                    or self._browser is None
+                    or not self._browse_wanted
+                    or self._browse_generation != browse_generation
+                    or self._netmon_stop.is_set()
+                ):
+                    return
                 known = len(self._known_peers)
             # A peer this browse has heard is what makes an empty round a
             # fault rather than a quiet network (see _repair_deaf_browse).  It
@@ -1632,9 +1819,9 @@ class Discovery:
             elif sent:
                 self._empty_rounds += 1
             else:
-                # The send itself failed and warned; that is not the
-                # asked-but-nobody-answered state the repair is for.
-                self._empty_rounds = 0
+                # A question that never went out is just as empty as one nobody
+                # answered, and needs the same bounded rebuild recovery.
+                self._empty_rounds += 1
             logger.debug(
                 "Presence round %d: asked=%s answered=%d known=%d",
                 self._rounds,
@@ -1643,7 +1830,11 @@ class Discovery:
                 known,
             )
             self._report_discovery_state(asked=sent, answered=len(answered))
-            self._repair_deaf_browse(answered=len(answered))
+            if not self._browse_current(zc, browse_generation):
+                return
+            self._repair_deaf_browse(answered=len(answered), send_failed=not sent)
+            if not self._browse_current(zc, browse_generation):
+                return
             self._sweep_presence(answered_round=bool(answered))
 
     def _report_discovery_state(self, *, asked: bool, answered: int = 0) -> None:
@@ -1716,11 +1907,13 @@ class Discovery:
             logger.warning("Re-registering mDNS failed: %s: %s", type(exc).__name__, exc)
         self._emit_state()
 
-    def _repair_deaf_browse(self, answered: int = 0) -> bool:
+    def _repair_deaf_browse(self, answered: int = 0, *, send_failed: bool = False) -> bool:
         """Rebuild the browse when asking produces nothing for a minute.
 
         A query that raises is reported by the round itself (see
-        _presence_round), but a socket that has gone deaf does not raise:
+        _presence_round); repeated raises also trigger this rebuild, without the
+        peer/cache evidence a silently deaf socket needs.  A socket that has gone
+        deaf does not raise:
         ``zc.send`` succeeds into a socket with no route, every round logs
         ``asked=True answered=0``, and the device list silently empties.  That
         is what pc-zhao's log shows -- 1387 of 2742 rounds over six runs of
@@ -1746,65 +1939,123 @@ class Discovery:
         """
         if self._empty_rounds < BROWSE_REBUILD_AFTER_EMPTY_ROUNDS:
             return False
-        if self._netmon_stop.is_set() or self._zc is None:
-            return False
+        with self._lock:
+            zc = self._zc
+            generation = self._browse_generation
+            if (
+                zc is None
+                or self._browser is None
+                or not self._browse_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return False
         now = time.monotonic()
-        last_seen = self._last_peer_seen_at
-        if last_seen is None:
-            return False
-        if now - last_seen > PEER_MEMORY_SECONDS:
-            # The peers left long ago; this network is empty, not unheard.
-            return False
-        cached = self._browser_cached_service_count()
-        if cached <= 0:
-            # Nothing in the cache to be deaf about.  (The browser's cache is
-            # the evidence the field logs were missing: with it the state line
-            # says "we hold 3 services and heard 0 answers" instead of nothing.)
-            return False
+        if not send_failed:
+            last_seen = self._last_peer_seen_at
+            if last_seen is None:
+                return False
+            if now - last_seen > PEER_MEMORY_SECONDS:
+                # The peers left long ago; this network is empty, not unheard.
+                return False
+            cached = self._browser_cached_service_count(zc)
+            if cached <= 0:
+                # Nothing in the cache to be deaf about.  (The browser's cache is
+                # the evidence the field logs were missing: with it the state line
+                # says "we hold 3 services and heard 0 answers" instead of nothing.)
+                return False
+        else:
+            # The exception itself proves the asking path is broken; neither a
+            # remembered peer nor a nonempty browser cache is needed to repair it.
+            cached = self._browser_cached_service_count(zc)
         if now - self._last_browse_rebuild < self._browse_rebuild_backoff:
+            return False
+        if not self._browse_current(zc, generation):
             return False
         self._empty_rounds = 0
         self._last_browse_rebuild = now
-        logger.warning(
-            "Presence asked %d rounds in a row and heard nobody while the "
-            "browser cache still holds %d service(s) (answered this round: %d, "
-            "known peers: %d) — rebuilding mDNS browsing",
-            BROWSE_REBUILD_AFTER_EMPTY_ROUNDS,
-            cached,
-            answered,
-            len(self._known_peers),
-        )
+        if send_failed:
+            logger.warning(
+                "Presence could not send its query for %d rounds in a row "
+                "(browser cache: %d service(s)) — rebuilding mDNS browsing",
+                BROWSE_REBUILD_AFTER_EMPTY_ROUNDS,
+                cached,
+            )
+            rebuild_reason = "repeated mDNS query send failures"
+        else:
+            logger.warning(
+                "Presence asked %d rounds in a row and heard nobody while the "
+                "browser cache still holds %d service(s) (answered this round: %d, "
+                "known peers: %d) — rebuilding mDNS browsing",
+                BROWSE_REBUILD_AFTER_EMPTY_ROUNDS,
+                cached,
+                answered,
+                len(self._known_peers),
+            )
+            rebuild_reason = "a browse that stopped hearing answers"
         # The backoff doubles *before* the rebuild, so a rebuild that fails to
         # bring a peer back has already earned the longer wait.
         self._browse_rebuild_backoff = min(
             self._browse_rebuild_backoff * 2.0, BROWSE_REBUILD_MAX_BACKOFF_SECONDS
         )
         try:
-            self._restart_zeroconf("a browse that stopped hearing answers")
+            self._restart_zeroconf(rebuild_reason)
         except Exception:
             logger.warning("Rebuilding mDNS browsing failed", exc_info=True)
             return False
         return True
 
     def _publish(self) -> bool:
-        """Register the service once, and record the result.
+        """Register once, serializing attempts and rechecking intent afterwards.
 
-        Split out of `_register_soon` so the repair above can call the same path rather than a
-        second copy of it -- two registrations that drift apart is how "it works after a
-        restart" becomes "it works after a restart, sometimes".
+        A hide/show toggle that lands inside zeroconf changes the generation.
+        The late registration is discarded by ``_register_service``; if the
+        newest intent is still visible, this loop performs the requested new
+        registration instead of leaving the device hidden.
         """
-        try:
-            published = self._register_service()
-        except Exception:
-            # A registration that raised must not take the process down; the network watcher
-            # re-registers when the address set next changes, and this device's own state line
-            # reports the truth in the meantime.
-            logger.warning("mDNS registration failed", exc_info=True)
-            published = False
-        if not published and not self._netmon_stop.is_set() and self._on_error is not None:
-            with contextlib.suppress(Exception):
-                self._on_error()
-        return published
+        while True:
+            with self._lock:
+                if (
+                    self._registering.is_set()
+                    or not self._advertise_wanted
+                    or self._zc is None
+                    or self._service_info is not None
+                    or self._netmon_stop.is_set()
+                ):
+                    return False
+                self._registering.set()
+                zc = self._zc
+                generation = self._advertise_generation
+            try:
+                published = self._register_service(zc, generation)
+            except Exception:
+                # A registration that raised must not take the process down; the network watcher
+                # re-registers when the address set next changes, and this device's own state line
+                # reports the truth in the meantime.
+                logger.warning("mDNS registration failed", exc_info=True)
+                published = False
+            with self._lock:
+                retry = (
+                    not published
+                    and not self._netmon_stop.is_set()
+                    and self._advertise_wanted
+                    and self._zc is zc
+                    and self._service_info is None
+                    and self._advertise_generation != generation
+                )
+                report_error = (
+                    not published
+                    and not retry
+                    and not self._netmon_stop.is_set()
+                    and self._advertise_wanted
+                    and self._zc is zc
+                )
+                self._registering.clear()
+            if retry:
+                continue
+            if report_error and self._on_error is not None:
+                with contextlib.suppress(Exception):
+                    self._on_error()
+            return published
 
     def _sweep_presence(self, *, answered_round: bool = False):
         """Report every peer that has gone unheard for ``PRESENCE_TIMEOUT``.
@@ -1842,11 +2093,20 @@ class Discovery:
         how a device that was briefly unreachable returns within a round.
         """
         now = time.monotonic()
+        with self._lock:
+            zc = self._zc
+            browse_generation = self._browse_generation
+            browse_since = self._browse_since
+            if (
+                zc is None
+                or self._browser is None
+                or not self._browse_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return
         with self._heard_lock:
             for name in [
-                name
-                for name, when in self._heard.items()
-                if now - when > PRESENCE_TIMEOUT_SECONDS
+                name for name, when in self._heard.items() if now - when > PRESENCE_TIMEOUT_SECONDS
             ]:
                 del self._heard[name]
             heard = set(self._heard)
@@ -1863,6 +2123,7 @@ class Discovery:
             return
         with self._lock:
             known = dict(self._known_peers)
+            revisions = dict(self._peer_revisions)
             names_by_peer: dict[str, list[str]] = {}
             for name, pid in self._service_to_peer.items():
                 names_by_peer.setdefault(pid, []).append(name)
@@ -1899,6 +2160,40 @@ class Discovery:
                     continue
             lost.append(pid)
         with self._lock:
+            if (
+                self._zc is not zc
+                or self._browser is None
+                or not self._browse_wanted
+                or self._browse_generation != browse_generation
+                or self._netmon_stop.is_set()
+            ):
+                # A pause/rebuild won while link checks were running.  This
+                # snapshot belongs to the browse that just stopped listening.
+                return
+            # A peer may have answered while the link checker was running.
+            # Recheck both its revision and the live PTR stamps under the same
+            # lock order used by the listener before applying loss/stale state.
+            with self._heard_lock:
+                heard_now = set(self._heard)
+            names_now: dict[str, list[str]] = {}
+            for name, pid in self._service_to_peer.items():
+                names_now.setdefault(pid, []).append(name)
+            unchanged = [
+                pid
+                for pid in known
+                if pid in self._known_peers
+                and self._peer_revisions.get(pid, 0) == revisions.get(pid, 0)
+            ]
+            lost = [
+                pid
+                for pid in lost
+                if pid in unchanged and not self._still_heard(pid, heard_now, names_now)
+            ]
+            stale = [
+                pid
+                for pid in stale
+                if pid in unchanged and not self._still_heard(pid, heard_now, names_now)
+            ]
             for pid in stale:
                 row = self._known_peers.get(pid)
                 if row is not None:
@@ -1911,7 +2206,7 @@ class Discovery:
                         pid[:12],
                         not answered_round,
                     )
-            for pid in known:
+            for pid in unchanged:
                 if pid not in stale and pid not in lost:
                     # Heard again: no longer stale, and no longer awaiting proof.
                     self._stale_since.pop(pid, None)
@@ -1921,13 +2216,12 @@ class Discovery:
             for pid in lost:
                 self._stale_since.pop(pid, None)
                 self._known_peers.pop(pid, None)
+                self._peer_revisions.pop(pid, None)
             # Drop the names of the peers that just left: a name is how this
             # machine answers "is that peer still here", and one that still
             # names a peer it has already reported lost would vouch for it in
             # the next sweep and let a goodbye report the same loss twice.
-            for name in [
-                name for name, pid in self._service_to_peer.items() if pid in lost
-            ]:
+            for name in [name for name, pid in self._service_to_peer.items() if pid in lost]:
                 self._service_to_peer.pop(name, None)
             on_lost = self._on_peer_lost
         for pid in lost:
@@ -1987,8 +2281,13 @@ class Discovery:
         """
         with self._lock:
             info = self._service_info
-        if info is None:
-            return
+            if (
+                info is None
+                or self._zc is not zc
+                or not self._advertise_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return
         with contextlib.suppress(Exception):
             zc.send(zc.generate_service_broadcast(info, None))
 
@@ -2027,9 +2326,8 @@ class Discovery:
             for pid in ids:
                 self._known_peers.pop(pid, None)
                 self._stale_since.pop(pid, None)
-            names = [
-                name for name, pid in self._service_to_peer.items() if pid in ids
-            ]
+                self._peer_revisions.pop(pid, None)
+            names = [name for name, pid in self._service_to_peer.items() if pid in ids]
             for name in names:
                 self._service_to_peer.pop(name, None)
         if names:
@@ -2044,11 +2342,18 @@ class Discovery:
 
     def stop(self):
         self._netmon_stop.set()
+        with self._lock:
+            self._advertise_generation += 1
+            self._browse_generation += 1
+            self._restart_generation += 1
         self.stop_browsing()
         self.stop_advertising()
-        if self._zc:
-            self._zc.close()
-            self._zc = None
+        zc = self._zc
+        if zc:
+            zc.close()
+            with self._lock:
+                if self._zc is zc:
+                    self._zc = None
         with self._lock:
             self._stale_since.clear()
         self._emit_state()
@@ -2090,41 +2395,46 @@ class Discovery:
         This is the *user's* answer, recorded in ``_browse_wanted``, so no
         repair path re-opens the browse behind the settings page's back.
         """
-        self._browse_wanted = False
+        with self._lock:
+            self._browse_wanted = False
+            self._browse_generation += 1
         self._stop_browsing_now()
         self._emit_state()
 
     def start_browsing(self):
         """Resume discovering new peers. Requires start() to have been called."""
-        self._browse_wanted = True
-        if self._browser is not None:
-            return
-        if self._zc is None:
-            return
         with self._lock:
-            # The new browser re-fires Added for every live service, so the
-            # name→id mapping is rebuilt from scratch.  Until a peer answers
-            # the new browse nothing here vouches for it, which is deliberate:
-            # the mapping is the evidence a sweep reads (see _still_heard), and
-            # a peer whose evidence predates the pause is a peer this machine
-            # has not heard from since it started listening again.  The round
-            # that follows re-reads everyone who answers it, so a device that
-            # is there is back in the mapping before the sweep asks.
-            self._service_to_peer.clear()
+            if not self._browse_wanted:
+                self._browse_wanted = True
+                self._browse_generation += 1
+            if self._browser is not None:
+                return
+            zc = self._zc
+        if zc is None:
+            return
         self._open_browser()
 
     def _open_browser(self):
         """Browse, and listen for the answers to the browsing.
 
-        One place because the browser is built from two call sites — ``start``
-        and ``start_browsing``, the second of which is also how
-        ``_restart_zeroconf`` recovers after a network change — and the presence
-        listener has to be attached on both.  It was two identical constructions
-        before, which is exactly how one path ends up without the listener.
+        The user's intent is checked before construction and again before the
+        browser is published.  A pause/stop or rebuild that wins while
+        ServiceBrowser is being built gets to cancel that late browser.
         """
+        with self._lock:
+            zc = self._zc
+            generation = self._browse_generation
+            if (
+                zc is None
+                or not self._browse_wanted
+                or self._browser is not None
+                or self._netmon_stop.is_set()
+            ):
+                return
+        browser = None
         try:
-            self._browser = ServiceBrowser(
-                self._zc,
+            browser = ServiceBrowser(
+                zc,
                 self._service_type,
                 handlers=[self._on_service_state_change],
             )
@@ -2135,7 +2445,6 @@ class Discovery:
             # library that refused for some other reason: say so and leave
             # browsing off rather than crash.  The presence loop is gated on the
             # browser, so nothing downstream mistakes this for an empty network.
-            self._browser = None
             logger.error(
                 "Could not browse for mDNS service type %r: %s: %s",
                 self._service_type,
@@ -2144,35 +2453,57 @@ class Discovery:
             )
             self._emit_state()
             return
-        self._listener = _PresenceListener(self)
+        listener = _PresenceListener(self)
         with self._lock:
-            # The clock the sweep measures silence against starts here, with the
-            # mapping this browse is about to rebuild (see _sweep_presence):
-            # until it has run for a timeout, nothing this side has not heard
-            # from yet can be reported lost.  Reading answers starts here too --
-            # a stamp older than this browse is a peer this side has not heard
-            # since it started listening again, whatever the cache still holds.
+            current = (
+                self._zc is zc
+                and self._browse_wanted
+                and self._browse_generation == generation
+                and self._browser is None
+                and not self._netmon_stop.is_set()
+            )
+            if not current:
+                browser.cancel()
+                return
+            self._browser = browser
+            self._listener = listener
+            self._browse_generation += 1
+            # A new browse re-fires Added for every live service.  Old name
+            # mappings and PTR stamps cannot vouch for this session; the next
+            # presence round reads the fresh answers back before any sweep.
+            self._service_to_peer.clear()
+            with self._heard_lock:
+                self._heard.clear()
             self._browse_since = self._answered_since = time.monotonic()
-        with contextlib.suppress(Exception):
-            # No question: every record, and no replay of what the cache
-            # already holds.  The listener's freshness test rejects a replayed
-            # record anyway, so there is nothing to gain by asking for one.
-            self._zc.add_listener(self._listener, None)
+            with contextlib.suppress(Exception):
+                # No question: every record, and no replay of what the cache
+                # already holds.  The listener's freshness test rejects a
+                # replayed record anyway, so there is nothing to gain by asking
+                # for one.  Adding under _lock orders this before a concurrent
+                # pause's remove_listener().
+                zc.add_listener(listener, None)
         logger.info("Started browsing for peers")
         self._emit_state()
 
     def _close_browser(self):
-        if self._browser is not None:
-            self._browser.cancel()
+        with self._lock:
+            browser = self._browser
+            listener = self._listener
+            zc = self._zc
             self._browser = None
-            logger.info("Stopped browsing for peers")
-        if self._listener is not None:
-            # Removed from the instance it was added to: _restart_zeroconf
-            # calls this before it swaps _zc, so ``self._zc`` is still the one
-            # that holds the listener.
-            with contextlib.suppress(Exception):
-                self._zc.remove_listener(self._listener)
             self._listener = None
+            if browser is not None or listener is not None:
+                self._browse_generation += 1
+                with self._heard_lock:
+                    self._heard.clear()
+        if browser is not None:
+            browser.cancel()
+            logger.info("Stopped browsing for peers")
+        if listener is not None and zc is not None:
+            # Removed from the instance it was added to, never from a newer
+            # Zeroconf that happened to be assigned while cancel() ran.
+            with contextlib.suppress(Exception):
+                zc.remove_listener(listener)
 
     def _stop_browsing_now(self):
         """Stop the browse without touching the user's intent bit.
@@ -2189,7 +2520,9 @@ class Discovery:
         ``_advertise_wanted``; repairs and rebuilds consult it and leave a
         hidden device hidden.
         """
-        self._advertise_wanted = False
+        with self._lock:
+            self._advertise_wanted = False
+            self._advertise_generation += 1
         self._stop_advertising_now()
         self._emit_state()
 
@@ -2197,33 +2530,28 @@ class Discovery:
         """Unregister the service without touching the user's intent bit."""
         with self._lock:
             info, self._service_info = self._service_info, None
-        if self._zc is None or info is None:
+            zc = self._zc
+            if info is not None:
+                self._instance_name = ""
+        if zc is None or info is None:
             return
-        try:
-            self._zc.unregister_service(info)
-        except Exception as e:
-            # zeroconf raises if the service was already gone (or the socket
-            # died with the interface).  _service_info is cleared either way --
-            # swallowing it here is what lets start_advertising() re-register.
-            logger.debug("mDNS unregister failed: %s", e)
+        self._unregister_service(zc, info)
         logger.info("Stopped advertising this device")
 
     def start_advertising(self):
         """Re-register mDNS service. Requires start() to have been called."""
         with self._lock:
-            self._advertise_wanted = True
+            if not self._advertise_wanted:
+                self._advertise_wanted = True
+                self._advertise_generation += 1
             if self._service_info is not None:
                 return
-        if self._zc is None:
+            zc = self._zc
+        if zc is None:
             return
-        if self._registering.is_set():
-            # The startup worker is already inside register_service(); it
-            # publishes into _service_info itself.  Racing it here would
-            # register the same instance twice.
-            return
-        # Rebuild service info (IPs may have changed, and ServiceInfo
-        # can't be re-registered after unregistration).
-        if self._register_service():
+        # _publish serializes with the startup worker and retries if a newer
+        # hide/show generation landed while zeroconf was blocked.
+        if self._publish():
             logger.info("Resumed advertising this device on port %d", self._port)
         self._emit_state()
 
@@ -2270,30 +2598,67 @@ class Discovery:
         if self._netmon_stop.is_set() or self._zc is None:
             return
         with self._lock:
-            advertise_wanted = self._advertise_wanted
-            browse_wanted = self._browse_wanted
+            if self._netmon_stop.is_set() or self._zc is None:
+                return
+            old = self._zc
+            self._restart_generation += 1
+            generation = self._restart_generation
         try:
             fresh = Zeroconf()
         except Exception as e:
             logger.warning("Could not rebuild mDNS after %s: %s", reason, e)
             return
-        if self._netmon_stop.is_set():
-            # stop() ran while we were constructing; do not leave it behind.
+        with self._lock:
+            # A newer rebuild or stop owns the lifecycle now.  Never install
+            # this constructor's late result over that newer decision.
+            if (
+                self._netmon_stop.is_set()
+                or self._restart_generation != generation
+                or self._zc is not old
+            ):
+                stale = True
+                browser = listener = info = None
+            else:
+                stale = False
+                browser = self._browser
+                listener = self._listener
+                info = self._service_info
+                self._browser = None
+                self._listener = None
+                self._service_info = None
+                self._instance_name = ""
+                self._browse_generation += 1
+                self._zc = fresh
+        if stale:
             with contextlib.suppress(Exception):
                 fresh.close()
             return
-        self._stop_browsing_now()
-        self._stop_advertising_now()  # unregisters on the instance we are leaving
-        old, self._zc = self._zc, fresh
+        if browser is not None:
+            browser.cancel()
+        if listener is not None:
+            with contextlib.suppress(Exception):
+                old.remove_listener(listener)
+        if info is not None:
+            self._unregister_service(old, info)
         with contextlib.suppress(Exception):
             old.close()
-        if advertise_wanted:
-            self.start_advertising()
-        else:
+        with self._lock:
+            if (
+                self._netmon_stop.is_set()
+                or self._restart_generation != generation
+                or self._zc is not fresh
+            ):
+                return
+        # These internal starts consult the latest intent themselves.  No
+        # advertise/browse snapshot from before construction is reused.
+        self._publish()
+        self._open_browser()
+        with self._lock:
+            advertise_wanted = self._advertise_wanted
+            browse_wanted = self._browse_wanted
+        if not advertise_wanted:
             logger.info("Rebuilt mDNS sockets after %s, staying hidden as asked", reason)
-        if browse_wanted:
-            self.start_browsing()
-        else:
+        if not browse_wanted:
             logger.info("Rebuilt mDNS sockets after %s, browsing stays off as asked", reason)
         if advertise_wanted or browse_wanted:
             logger.info("Rebuilt mDNS sockets after %s", reason)
@@ -2301,12 +2666,33 @@ class Discovery:
 
     def _on_service_state_change(self, zeroconf, service_type, name, state_change):
         """Handle mDNS service add/update/remove events."""
+        with self._lock:
+            if zeroconf is not self._zc or not self._browse_wanted or self._netmon_stop.is_set():
+                return
+            generation = self._browse_generation
         if state_change.name in ("Added", "Updated"):
-            self._handle_service_added(zeroconf, service_type, name)
+            self._handle_service_added(
+                zeroconf,
+                service_type,
+                name,
+                _browse_generation=generation,
+            )
         elif state_change.name == "Removed":
-            self._handle_service_removed(name)
+            self._handle_service_removed(
+                name,
+                _zeroconf=zeroconf,
+                _browse_generation=generation,
+            )
 
-    def _handle_service_added(self, zeroconf, service_type, name, timeout=3000):
+    def _handle_service_added(
+        self,
+        zeroconf,
+        service_type,
+        name,
+        timeout=3000,
+        *,
+        _browse_generation: int | None = None,
+    ):
         """Take one peer's answer and put it on the list.
 
         ``timeout`` bounds the cache miss: the library's ``get_service_info``
@@ -2316,6 +2702,15 @@ class Discovery:
         that sends its PTR without the SRV/TXT additionals is what makes that
         path reachable at all.
         """
+        if _browse_generation is not None:
+            with self._lock:
+                if (
+                    zeroconf is not self._zc
+                    or self._browse_generation != _browse_generation
+                    or not self._browse_wanted
+                    or self._netmon_stop.is_set()
+                ):
+                    return
         info = zeroconf.get_service_info(service_type, name, timeout=timeout)
         if info is None:
             return
@@ -2354,6 +2749,18 @@ class Discovery:
         # any build that predates the field, which is not the same as this
         # one's shell -- an unknown peer is one whose answer cannot be read.
         peer_app = props.get(b"app", b"").decode("utf-8", errors="replace")
+        raw_max_clip = props.get(b"max_clip")
+        peer_max_clip = 0
+        if raw_max_clip is not None:
+            try:
+                text = (
+                    raw_max_clip.decode("ascii")
+                    if isinstance(raw_max_clip, bytes)
+                    else str(raw_max_clip)
+                )
+                peer_max_clip = peer_clipboard_limit(text)
+            except (UnicodeDecodeError, ValueError, TypeError):
+                peer_max_clip = 0
 
         # Collect every candidate address: all mDNS A/AAAA records plus the
         # alt_ip_N TXT records we advertise. mDNS may list them in any order
@@ -2364,7 +2771,9 @@ class Discovery:
 
         def _add_candidate(ip: str) -> None:
             ip = (ip or "").strip()
-            if not ip:
+            if not ip or "%" in ip:
+                # Interface indices are local to the advertiser.  Link-local
+                # scope is selected on this machine when it dials.
                 return
             if ":" in ip:
                 # IPv6 (an AAAA record, or a peer that started publishing one):
@@ -2432,13 +2841,33 @@ class Discovery:
         # built the advertisement — the same events that move it.  The prefix is
         # the netmask of ``our_ip``, so "same subnet" is the kernel's answer
         # rather than a /24 guess (see _pick_best_address).
-        address = _pick_best_address(
-            candidates, our_ip, self._virtual_ips, self._our_prefix
+        ordered_candidates = sorted(
+            candidates,
+            key=lambda ip: (
+                _address_rank(ip, our_ip, self._virtual_ips, self._our_prefix),
+                ip,
+            ),
         )
+        address = ordered_candidates[0]
+        endpoints = [
+            endpoint
+            for ip in ordered_candidates
+            if (endpoint := parse_endpoint(ip, port, source="mdns", last_seen=time.monotonic()))
+            is not None
+        ]
+        endpoint_records = [endpoint.to_dict() for endpoint in endpoints]
 
         with self._lock:
+            if _browse_generation is not None and (
+                zeroconf is not self._zc
+                or self._browse_generation != _browse_generation
+                or not self._browse_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return
             existing = self._known_peers.get(peer_id_hash)
             self._service_to_peer[name] = peer_id_hash
+            self._peer_revisions[peer_id_hash] = self._peer_revisions.get(peer_id_hash, 0) + 1
             # A sighting is evidence that this network has a peer to miss, which
             # is what the browse repair's "did I have anyone" memory is for.  It
             # is recorded for unchanged re-announcements too -- a packet
@@ -2461,6 +2890,7 @@ class Discovery:
                 if (
                     existing.get("address") == address
                     and existing.get("port") == port
+                    and existing.get("endpoints") == endpoint_records
                     and existing.get("name") == peer_display
                     and existing.get("named") == named
                     # The version is part of "changed": a peer that upgrades
@@ -2480,17 +2910,20 @@ class Discovery:
                     and existing.get("os") == peer_os
                     and existing.get("arch") == peer_arch
                     and existing.get("app") == peer_app
+                    and existing.get("max_clip", 0) == peer_max_clip
                     and not existing.get("stale")
                 ):
                     return
                 existing["address"] = address
                 existing["port"] = port
+                existing["endpoints"] = endpoint_records
                 existing["name"] = peer_display
                 existing["named"] = named
                 existing["version"] = peer_version
                 existing["os"] = peer_os
                 existing["arch"] = peer_arch
                 existing["app"] = peer_app
+                existing["max_clip"] = peer_max_clip
                 existing["stale"] = False
             else:
                 self._known_peers[peer_id_hash] = {
@@ -2498,10 +2931,12 @@ class Discovery:
                     "named": named,
                     "address": address,
                     "port": port,
+                    "endpoints": endpoint_records,
                     "version": peer_version,
                     "os": peer_os,
                     "arch": peer_arch,
                     "app": peer_app,
+                    "max_clip": peer_max_clip,
                     "stale": False,
                 }
             # It answered, so it is not stale any more whatever the row says.
@@ -2559,7 +2994,13 @@ class Discovery:
                 named,
             )
 
-    def _handle_service_removed(self, name):
+    def _handle_service_removed(
+        self,
+        name,
+        *,
+        _zeroconf=None,
+        _browse_generation: int | None = None,
+    ):
         """A peer said goodbye (an mDNS removal), so stop counting it as here.
 
         The other door out is ``_sweep_presence``, which is what decides a peer
@@ -2568,7 +3009,15 @@ class Discovery:
         range never sends one.
         """
         with self._lock:
+            if _browse_generation is not None and (
+                _zeroconf is not self._zc
+                or self._browse_generation != _browse_generation
+                or not self._browse_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return
             peer_id = self._service_to_peer.get(name)
+            revision = self._peer_revisions.get(peer_id, 0)
         if peer_id is None:
             return
         # A Removed record is not proof that the device left.  The browser
@@ -2593,7 +3042,17 @@ class Discovery:
                 )
                 return
         with self._lock:
-            if self._service_to_peer.get(name) != peer_id:
+            if _browse_generation is not None and (
+                _zeroconf is not self._zc
+                or self._browse_generation != _browse_generation
+                or not self._browse_wanted
+                or self._netmon_stop.is_set()
+            ):
+                return
+            if (
+                self._service_to_peer.get(name) != peer_id
+                or self._peer_revisions.get(peer_id, 0) != revision
+            ):
                 # A re-announcement overtook the Removed; that Added is the
                 # newer truth and the mapping is already repaired.
                 return
@@ -2612,10 +3071,10 @@ class Discovery:
                 return
             if peer_id in self._known_peers:
                 del self._known_peers[peer_id]
+            self._peer_revisions.pop(peer_id, None)
             self._stale_since.pop(peer_id, None)
             on_lost = self._on_peer_lost
         if peer_id:
             logger.info("Peer lost: %s", peer_id)
             if on_lost:
                 on_lost(peer_id)
-

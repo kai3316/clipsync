@@ -21,6 +21,7 @@ indentation rules.
 """
 
 import json
+import plistlib
 import re
 from pathlib import Path
 
@@ -244,9 +245,7 @@ def test_a_branch_push_still_runs_the_suite():
     assert "pull_request" in events, "the test workflow does not run on a pull request"
     # Every branch, not just the default one: a feature branch is where the
     # mistakes are.
-    assert "branches: ['**']" in events["push"], (
-        "the test workflow only runs on some branches"
-    )
+    assert "branches: ['**']" in events["push"], "the test workflow only runs on some branches"
     assert "tags:" not in events["push"], (
         "the test workflow is tag-only, which is the gap it exists to close"
     )
@@ -321,6 +320,16 @@ def test_the_test_workflow_cannot_publish_anything():
         assert GATE not in job["if"], f"{name} is gated on a tag, which this workflow never has"
 
 
+def test_the_macos_bundle_declares_local_network_and_bonjour_access():
+    """Without these keys macOS can refuse discovery before the sidecar starts."""
+    config = json.loads(
+        (ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
+    )
+    info_path = ROOT / "desktop" / "src-tauri" / config["bundle"]["macOS"]["infoPlist"]
+    with info_path.open("rb") as stream:
+        info = plistlib.load(stream)
+    assert info["NSLocalNetworkUsageDescription"].strip()
+    assert "_clipsync._tcp" in info["NSBonjourServices"]
 
 
 def test_the_standard_tauri_entry_generates_the_version_override():
@@ -340,8 +349,6 @@ def test_the_standard_tauri_entry_generates_the_version_override():
     wrapper = (ROOT / "scripts" / "tauri.mjs").read_text(encoding="utf-8")
     assert "make-package-config.py" in wrapper, "the wrapper does not run the generator"
     assert '"--config"' in wrapper, "the wrapper does not point tauri at the generated config"
-
-
 
 
 def test_the_package_config_generator_writes_the_version_override(tmp_path, monkeypatch):

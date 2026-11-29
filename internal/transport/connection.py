@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import ipaddress
 import logging
 import os
 import socket
@@ -27,11 +28,17 @@ from internal.protocol.codec import (
 from internal.security.encryption import is_encrypted
 from internal.security.handshake import (
     exchange_identity,
+    pairing_code_transcript,
     pairing_transcript,
     proof_state,
     should_refuse_unproven,
 )
 from internal.security.pairing import CertificateChangedError, PairingManager, fingerprint_pem
+from internal.transport.endpoints import (
+    PeerEndpoint,
+    merge_endpoints,
+    normalize_endpoints,
+)
 from internal.transport.ids import peer_id_hash
 from internal.transport.ids import sanitize_peer_str as _sanitize_peer_str
 
@@ -120,6 +127,8 @@ MAX_RECONNECT_BACKOFF = 300
 MIN_RECONNECT_DELAY = (
     3  # minimum 3s before first reconnect to allow accept_loop to resolve bidirectional races
 )
+ENDPOINT_CONNECT_TIMEOUT = 4.0
+ENDPOINT_CONNECT_BUDGET = 20.0
 MAX_IDLE_SECONDS = 120.0  # max time with no received bytes before a connection is declared dead
 KEEPALIVE_IDLE = 30  # TCP keepalive: idle seconds before probes start
 KEEPALIVE_INTERVAL = 10  # TCP keepalive: seconds between probes
@@ -131,6 +140,12 @@ KEEPALIVE_COUNT = 6  # TCP keepalive: failed probes before declaring the connect
 # with silent TLS connections (they pass health checks: healthy TCP keeps
 # SO_ERROR clear).
 ANON_CONN_MAX_LIFE = 60
+
+# Authenticated but unpaired peers may legitimately keep a pairing or nearby
+# chat alive.  Bound both their number and how long they may stay silent; any
+# frame admitted by the unpaired receive gate refreshes the latter deadline.
+MAX_UNPAIRED_CONNECTIONS = 32
+UNPAIRED_CONN_MAX_IDLE = 300.0
 
 # Rejection frame sent after identity exchange when the accepting side
 # refuses the connection (peer in _rejected_peer_ids, or a pinned device that
@@ -228,10 +243,9 @@ NAME_PREFIX = "#clipsync-name="
 # signature over it cannot be a recording of an earlier handshake.
 NONCE_PREFIX = "#clipsync-nonce="
 PROOF_PREFIX = "#clipsync-proof="
-# The handshake version this frame was written by, so a peer can tell a build
-# that promises a proof from one that predates the field.  A gate keyed on
-# "did the proof arrive" is a gate an attacker opens by omitting it; a gate
-# keyed on the *claim* is not.  See `handshake.PROOF_VERSION`.
+# The handshake version this frame was written by. It helps diagnostics and
+# pairing-context negotiation, but trust decisions verify the proof itself and
+# never treat an older version claim as permission to skip it.
 HANDSHAKE_VERSION_PREFIX = "#clipsync-v="
 
 # The first release that reads the marker above, and therefore the floor for
@@ -311,10 +325,13 @@ class PeerConnection:
         pairing_mgr=None,
         pending_recv: bytes = b"",
         is_anonymous: bool = False,
+        frame_decoder: Callable | None = None,
+        identity_proved: bool = True,
     ):
         self.device_id = device_id
         self.device_name = device_name
         self.is_anonymous = is_anonymous
+        self.identity_proved = bool(identity_proved)
         self._sock = sock
         self._sock.settimeout(DATA_TIMEOUT)
         self._send_lock = threading.Lock()
@@ -325,9 +342,11 @@ class PeerConnection:
         self._peer_fingerprint = peer_fingerprint
         self._enc_mgr = enc_mgr
         self._pairing_mgr = pairing_mgr
+        self._frame_decoder = frame_decoder or decode_message
         self._last_recv_time = time.monotonic()
         self._remote_closed = False
         self.created_at = time.monotonic()
+        self._unpaired_activity = self.created_at
         self._rejected_by_peer = False
         self._auth_failures = 0
         # Consecutive frames that arrived in an unexpected form while app-layer
@@ -356,7 +375,6 @@ class PeerConnection:
 
     def set_on_disconnect(self, callback: Callable):
         self._on_disconnect = callback
-
 
     def start(self):
         self._running = True
@@ -615,7 +633,7 @@ class PeerConnection:
                     )
 
                 try:
-                    msg = decode_message(payload)
+                    msg = self._frame_decoder(payload)
                     if msg and self._on_message:
                         # Incoming pairing gate: only paired peers may send app-level
                         # messages. Pairing happens via the connection's own identity
@@ -650,14 +668,25 @@ class PeerConnection:
                             # clipboard transfers still cannot be initiated by
                             # unpaired peers). Every other app frame from an
                             # unpaired peer is dropped.
-                            if getattr(msg, "msg_type", "clipboard") not in UNPAIRED_GATE_MSG_TYPES:
+                            msg_type = getattr(msg, "msg_type", "clipboard")
+                            if msg_type == "pairing_confirm" and not self.identity_proved:
+                                logger.warning(
+                                    "[%s] dropping pairing confirmation from an unproved identity",
+                                    self.device_name,
+                                )
+                                continue
+                            if msg_type not in UNPAIRED_GATE_MSG_TYPES:
                                 logger.warning(
                                     "[%s] dropping %s frame from unpaired peer (device_id=%s)",
                                     self.device_name,
-                                    getattr(msg, "msg_type", "clipboard"),
+                                    msg_type,
                                     self.device_id[:12],
                                 )
                                 continue
+                            # Pairing and nearby chat are allowed before pairing,
+                            # so an absolute lifetime would disconnect active users.
+                            # Only authenticated, admitted frames renew the idle lease.
+                            self._unpaired_activity = time.monotonic()
                         # Pass this connection's peer id so handlers can respond to
                         # the sender (e.g. file-transfer acks/chunks) instead of
                         # broadcasting to every peer.
@@ -788,12 +817,15 @@ class TransportManager:
         port: int,
         pairing_mgr: PairingManager,
         max_reconnect_attempts: int = MAX_RECONNECT_ATTEMPTS,
+        frame_decoder: Callable | None = None,
     ):
         self._device_id = device_id
         self._device_name = device_name
         self._port = port
         self._pairing_mgr = pairing_mgr
+        self._frame_decoder = frame_decoder or decode_message
         self._server_sock: socket.socket | None = None
+        self._server_socks: list[socket.socket] = []
         self._server_thread: threading.Thread | None = None
         self._health_thread: threading.Thread | None = None
         self._peers: dict[str, PeerConnection] = {}
@@ -811,6 +843,7 @@ class TransportManager:
         self._last_health_tick = 0.0
         self._last_health_mono = 0.0
         self._peer_addresses: dict[str, tuple[str, str, int]] = {}
+        self._peer_endpoints: dict[str, list[PeerEndpoint]] = {}
         # peer_id -> (name, address, port) for peers that dialed US, learned
         # from the call itself.  Kept apart from _peer_addresses because the
         # two answer different questions: that map is where auto-reconnect
@@ -961,9 +994,7 @@ class TransportManager:
         """
         self._on_crypto_mismatch = callback
 
-    def _notify_crypto_mismatch(
-        self, peer_name: str, peer_id: str, reason_code: str
-    ) -> None:
+    def _notify_crypto_mismatch(self, peer_name: str, peer_id: str, reason_code: str) -> None:
         cb = self._on_crypto_mismatch
         if cb is None:
             return
@@ -1099,6 +1130,66 @@ class TransportManager:
             raise last
         raise OSError(f"No address for {address}:{port}")
 
+    def _dial_candidates(self, address, port, candidates):
+        """Try ordered endpoints within one budget, stopping on the first TCP success."""
+        if not candidates:
+            return self._dial(address, port, 10), None
+        deadline = time.monotonic() + ENDPOINT_CONNECT_BUDGET
+        last_error = None
+        for endpoint in candidates:
+            scoped = [endpoint]
+            if (
+                endpoint.family == socket.AF_INET6
+                and ipaddress.IPv6Address(endpoint.address).is_link_local
+            ):
+                # A saved peer scope can become stale after a restart. Prefer it
+                # only while it still names one of our link-local interfaces.
+                from internal.transport.discovery import _local_ipv6_endpoints
+
+                local_scope_ids = list(
+                    dict.fromkeys(
+                        local.scope_id
+                        for local in _local_ipv6_endpoints()
+                        if local.scope_id is not None
+                    )
+                )
+                scope_ids = local_scope_ids
+                if endpoint.scope_id in scope_ids:
+                    scope_ids = [endpoint.scope_id, *scope_ids]
+                    scope_ids = list(dict.fromkeys(scope_ids))
+                scoped = [
+                    PeerEndpoint(
+                        endpoint.address,
+                        endpoint.port,
+                        scope_id=scope_id,
+                        source=endpoint.source,
+                        last_seen=endpoint.last_seen,
+                    )
+                    for scope_id in scope_ids
+                ] or [endpoint]
+            for candidate in scoped:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    sock = self._dial(
+                        candidate.host,
+                        candidate.port,
+                        min(ENDPOINT_CONNECT_TIMEOUT, remaining),
+                    )
+                except OSError as exc:
+                    if not self._running:
+                        raise OSError("Transport stopped") from exc
+                    last_error = exc
+                    logger.debug("Endpoint %s failed: %s", candidate.label, exc)
+                    continue
+                return sock, candidate
+            if time.monotonic() >= deadline:
+                break
+        if last_error is not None:
+            raise last_error
+        raise TimeoutError("peer endpoint connection budget exhausted")
+
     def _forget_socket(self, sock):
         with self._lock:
             group = self._pending_sockets.get(threading.current_thread())
@@ -1120,11 +1211,34 @@ class TransportManager:
             raise
         return wrapped
 
-    def _start_peer(self, conn):
+    def _is_unpaired(self, conn) -> bool:
+        return (
+            self._pairing_mgr is not None
+            and not conn.is_anonymous
+            and bool(conn.device_id)
+            and not self._pairing_mgr.is_peer_paired(conn.device_id)
+        )
+
+    def _start_peer(self, conn, *, unpaired: bool = False):
         with self._lock:
             if not self._running:
                 conn.stop()
                 return False
+            self._prune_workers()
+            if unpaired:
+                # Count started-but-not-yet-installed connections too.  The check
+                # and insertion share the lock, so concurrent handshakes cannot all
+                # pass a check against _peers and then exceed the ceiling.
+                active = self._connections | set(self._peers.values())
+                unpaired_count = sum(self._is_unpaired(item) for item in active)
+                if unpaired_count >= MAX_UNPAIRED_CONNECTIONS:
+                    logger.warning(
+                        "[%s] refusing unpaired connection: %d already active",
+                        conn.device_name,
+                        unpaired_count,
+                    )
+                    conn.stop()
+                    return False
             conn.set_on_message(lambda *args: self._invoke_callback(self._on_peer_message, *args))
             conn.set_on_disconnect(self._on_peer_disconnected)
             self._connections.add(conn)
@@ -1304,12 +1418,12 @@ class TransportManager:
 
     def _check_rejection(
         self, sock: ssl.SSLSocket, timeout: float = 0.25, max_wait: float = 1.0
-    ) -> tuple[int, bytes]:
+    ) -> tuple[int | None, bytes]:
         """Check whether the server sent the application-level rejection
         marker right after its identity frame.
 
         Returns ``(reason, leftover_bytes)`` -- *reason* being one of the
-        ``REJECT_*`` codes, zero when this was not a rejection -- where
+        ``REJECT_*`` codes, or ``None`` when this was not a rejection -- where
         *leftover_bytes* holds
         anything read during the probe that was NOT part of a rejection —
         the caller must hand it to the new PeerConnection so the first
@@ -1366,10 +1480,37 @@ class TransportManager:
                 len(data),
             )
             return REJECT_UNSPECIFIED, b""
-        return 0, data
+        if data and _REJECT_MARKER.startswith(data):
+            logger.debug(
+                "[%s] incomplete reject marker (%d bytes) — treating as unspecified",
+                self._device_name,
+                len(data),
+            )
+            return REJECT_UNSPECIFIED, b""
+        return None, data
+
+    def _new_listener(self, family: int, address: str, port: int) -> socket.socket:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        if os.name == "nt":
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                except OSError:
+                    logger.debug("SO_EXCLUSIVEADDRUSE could not be set", exc_info=True)
+            else:  # pragma: no cover - every supported Python defines it on Windows
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((address, port))
+        except BaseException:
+            sock.close()
+            raise
+        return sock
 
     def _bind_server_socket(self) -> None:
-        """Create the listening socket and make a double-bind fail on Windows.
+        """Create IPv4 and, when available, an independent IPv6 listener.
 
         ``SO_REUSEADDR`` means two different things.  On POSIX it is what makes
         a restart able to rebind a port whose old socket is in TIME_WAIT, and it
@@ -1381,24 +1522,36 @@ class TransportManager:
         POSIX meaning — bind fails when anyone else holds the port — so it is
         used there and the POSIX behaviour is left alone.
         """
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if os.name == "nt":
-            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-            if exclusive is not None:
-                try:
-                    self._server_sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-                except OSError:
-                    # Best effort: without it Windows binds permissively, which
-                    # is the old behaviour rather than a reason not to start.
-                    logger.debug("SO_EXCLUSIVEADDRUSE could not be set", exc_info=True)
-            else:  # pragma: no cover - every supported Python defines it on Windows
-                self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        else:
-            self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server_socks = []
         try:
-            self._server_sock.bind(("0.0.0.0", self._port))
+            ipv4 = self._new_listener(socket.AF_INET, "0.0.0.0", self._port)
         except OSError as e:
             raise PortInUseError(self._port) from e
+        self._server_sock = ipv4
+        self._server_socks.append(ipv4)
+        if not hasattr(socket, "AF_INET6") or not hasattr(socket, "IPV6_V6ONLY"):
+            return
+        port = ipv4.getsockname()[1]
+        try:
+            ipv6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            try:
+                ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                if os.name == "nt":
+                    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                    if exclusive is not None:
+                        ipv6.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                    else:  # pragma: no cover
+                        ipv6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                else:
+                    ipv6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ipv6.bind(("::", port))
+            except BaseException:
+                ipv6.close()
+                raise
+        except OSError as e:
+            logger.warning("IPv6 listener unavailable on port %d: %s", port, e)
+        else:
+            self._server_socks.append(ipv6)
 
     def start_server(self):
         attempted = False
@@ -1423,15 +1576,20 @@ class TransportManager:
                 # unconditionally, so a real port reads as itself and only the
                 # ephemeral case learns something.
                 self._port = self._server_sock.getsockname()[1]
-                self._server_sock.listen(5)
-                self._server_sock.settimeout(1.0)
+                for listener in self._server_socks:
+                    listener.listen(5)
+                    listener.settimeout(1.0)
                 self._stopped.clear()
                 self._running = True
                 # Wall time advances across sleep; monotonic is immune to NTP.
                 self._last_health_tick = time.time()
                 self._last_health_mono = time.monotonic()
                 self._health_thread = self._start_worker(self._health_check_loop)
-                self._server_thread = self._start_worker(self._accept_loop, (ssl_context,))
+                accept_threads = [
+                    self._start_worker(self._accept_loop, (ssl_context, listener))
+                    for listener in self._server_socks
+                ]
+                self._server_thread = accept_threads[0]
         except BaseException:
             if attempted:
                 self.stop_server()
@@ -1454,6 +1612,9 @@ class TransportManager:
             self._running = False
             self._stopped.set()
             server, self._server_sock = self._server_sock, None
+            servers, self._server_socks = self._server_socks, []
+            if server is not None and server not in servers:
+                servers.append(server)
             peers = set(self._peers.values()) | self._connections
             self._peers.clear()
             timers = list(self._reconnect_timers.values())
@@ -1468,8 +1629,8 @@ class TransportManager:
         try:
             for timer in timers:
                 timer.cancel()
-            if server is not None:
-                self._close_socket(server)
+            for listener in servers:
+                self._close_socket(listener)
             for sock in sockets:
                 self._close_socket(sock)
             for conn in peers:
@@ -1526,7 +1687,14 @@ class TransportManager:
             logger.warning("  %s is in: %s", worker.name, where)
 
     def connect_to_peer(
-        self, peer_id: str, peer_name: str, address: str, port: int, no_auto_pairing: bool = False
+        self,
+        peer_id: str,
+        peer_name: str,
+        address: str,
+        port: int,
+        no_auto_pairing: bool = False,
+        *,
+        explicit: bool = True,
     ):
         """Connect to *peer_id* at (address, port).
 
@@ -1535,23 +1703,28 @@ class TransportManager:
         shared pairing code (chat has its own invite/accept + fingerprint
         consent).  Default connections (clipboard sync, explicit pairing) keep
         the auto shared-code pairing offer.
+
+        ``explicit`` marks a user's request to connect.  It defaults to True for
+        API compatibility; discovery, wake recovery and reconnect timers pass
+        False so their background dials cannot lift a manual-disconnect hold.
         """
         with self._lock:
             if not self._running:
                 return
-            # Clear rejected status — user explicitly wants to connect now.
-            # Also clear any related IDs (hashed or real) so the incoming
-            # side of the connection won't be refused.
-            ids_to_clear = {peer_id}
-            real_id = self._hash_to_real_id.get(peer_id)
-            if real_id:
-                ids_to_clear.add(real_id)
-            for h, r in list(self._hash_to_real_id.items()):
-                if r == peer_id:
-                    ids_to_clear.add(h)
-            for pid in ids_to_clear:
-                self._rejected_peer_ids.discard(pid)
-                self._connect_holds.pop(pid, None)
+            if explicit:
+                # Clear rejected status — the user explicitly wants to connect.
+                # Related IDs (hashed or real) must be cleared together so the
+                # incoming side cannot refuse the connection under an alias.
+                ids_to_clear = {peer_id}
+                real_id = self._hash_to_real_id.get(peer_id)
+                if real_id:
+                    ids_to_clear.add(real_id)
+                for h, r in list(self._hash_to_real_id.items()):
+                    if r == peer_id:
+                        ids_to_clear.add(h)
+                for pid in ids_to_clear:
+                    self._rejected_peer_ids.discard(pid)
+                    self._connect_holds.pop(pid, None)
             if peer_id in self._peers:
                 logger.debug(
                     "[%s] connect_to_peer: already connected (peer_id=%s), skipping",
@@ -1590,6 +1763,15 @@ class TransportManager:
                 )
                 return
             self._dialing.add(dial_id)
+            try:
+                requested = PeerEndpoint(address, port, source="dial")
+            except (TypeError, ValueError):
+                requested = None
+            if requested is not None:
+                address, port = requested.address, requested.port
+                self._peer_endpoints[peer_id] = merge_endpoints(
+                    [requested], self._peer_endpoints.get(peer_id, [])
+                )
             self._peer_addresses[peer_id] = (peer_name, address, port)
         logger.info("[%s] connecting to %s:%d (peer_id=%s)", peer_name, address, port, peer_id[:12])
 
@@ -1599,7 +1781,7 @@ class TransportManager:
             # label this dial carried is rebound below — keeping every later log
             # line, the stored record and the connection's own name on what the
             # peer actually calls itself.
-            nonlocal peer_name
+            nonlocal peer_name, address, port
             sock = None
             ssl_sock = None
             peer_cert_pem = ""
@@ -1610,7 +1792,16 @@ class TransportManager:
                 # Through `_dial`, not `socket.create_connection`: the socket has
                 # to be registered before it connects, or a stop during the dial
                 # has nothing to close and this thread outlives the teardown.
-                sock = self._dial(address, port, 10)
+                sock, connected_endpoint = self._dial_candidates(
+                    address, port, self.get_peer_endpoints(peer_id)
+                )
+                if connected_endpoint is not None:
+                    address, port = connected_endpoint.address, connected_endpoint.port
+                    with self._lock:
+                        self._peer_endpoints[peer_id] = merge_endpoints(
+                            [connected_endpoint], self._peer_endpoints.get(peer_id, [])
+                        )
+                        self._peer_addresses[peer_id] = (peer_name, address, port)
                 logger.info("[%s] TCP connected, starting TLS handshake", peer_name)
 
                 # Peers are stored under their real device id, but discovery may
@@ -1632,9 +1823,7 @@ class TransportManager:
                 # passive observer exactly what mDNS goes out of its way to
                 # broadcast only in hashed form, and it is never a hostname
                 # anyone could validate anyway.
-                ssl_sock = self._wrap_socket(
-                    ssl_context, sock, server_hostname=_TLS_SNI_HOSTNAME
-                )
+                ssl_sock = self._wrap_socket(ssl_context, sock, server_hostname=_TLS_SNI_HOSTNAME)
                 logger.info("[%s] TLS handshake complete", peer_name)
 
                 # Exchange identity at application level.  The flag has to travel
@@ -1673,14 +1862,13 @@ class TransportManager:
                     peer_cert = x509.load_pem_x509_certificate(peer_cert_pem.encode())
                     logger.info("[%s] sent identity frame", peer_name)
                     if not exchange["proved"]:
-                        # Reported, not fatal.  The TLS layer already refused
-                        # anything that cannot chain to this device's pinned
-                        # certificate, so an impostor is stopped there; what this
-                        # adds is the application-layer half of the same question,
-                        # and a peer older than the field cannot answer it at all.
-                        # An empty proof is the peer's own silence after it sent an
-                        # identity, which reads the same here as a proof that did
-                        # not check out: neither is a device this one can trust.
+                        # Reported, not fatal on a first contact: without a pin,
+                        # the self-signed TLS certificate proves only that the
+                        # peer owns its key, not that it owns the key named by
+                        # this application-layer identity. A pinned peer's TLS
+                        # certificate is checked separately below. An empty proof
+                        # is silence after an identity claim; neither it nor an
+                        # invalid signature can authorize a pairing upgrade.
                         logger.debug(
                             "[%s] no verifiable handshake proof (own_nonce=%s "
                             "peer_nonce=%s proof_len=%d)",
@@ -1700,7 +1888,7 @@ class TransportManager:
                 # is replayed into the connection below so the first application
                 # frame stays intact.
                 reject_reason, probe_leftover = self._check_rejection(ssl_sock)
-                if reject_reason:
+                if reject_reason is not None:
                     logger.info(
                         "[%s] peer rejected this connection (%s) — clearing saved "
                         "address to prevent auto-reconnect",
@@ -1709,6 +1897,7 @@ class TransportManager:
                     )
                     with self._lock:
                         self._peer_addresses.pop(peer_id, None)
+                        self._peer_endpoints.pop(peer_id, None)
                         self._reconnect_attempts.pop(peer_id, None)
                     # Surface the refusal to the app layer (e.g. a web toast) —
                     # otherwise a "Connect" click on a peer that removed us
@@ -1794,28 +1983,26 @@ class TransportManager:
                     # is the one frozen when the peer's identity was minted.
                     peer_name = server_device_name
 
-                was_paired = self._pairing_mgr.is_peer_paired(real_peer_id)
-                logger.info(
-                    "[%s] cert extracted: real_peer_id=%s, was_paired=%s, peer_id=%s",
-                    peer_name,
-                    real_peer_id[:12],
-                    was_paired,
-                    peer_id[:12],
-                )
-                self._pairing_mgr.add_peer(
+                paired = self._pairing_mgr.observe_peer_handshake(
                     real_peer_id,
                     peer_name,
                     peer_cert_pem,
-                    paired=was_paired,
+                )
+                logger.info(
+                    "[%s] cert extracted: real_peer_id=%s, paired=%s, peer_id=%s",
+                    peer_name,
+                    real_peer_id[:12],
+                    paired,
+                    peer_id[:12],
                 )
                 context = pairing_transcript(exchange)
-                if context:
-                    self._pairing_mgr.set_pairing_context(real_peer_id, context)
-                if not was_paired and not no_auto_pairing:
+                self._pairing_mgr.set_pairing_context(real_peer_id, context)
+                self._pairing_mgr.set_pairing_code_context(
+                    real_peer_id, pairing_code_transcript(exchange)
+                )
+                if not paired and not no_auto_pairing and exchange["proved"]:
                     try:
-                        shared_code = self._pairing_mgr.generate_shared_pairing_code(
-                            real_peer_id
-                        )
+                        shared_code = self._pairing_mgr.generate_shared_pairing_code(real_peer_id)
                         logger.info(
                             "[%s] pairing code: %s**** — verify on both devices",
                             peer_name,
@@ -1837,6 +2024,8 @@ class TransportManager:
                     enc_mgr=self._enc_mgr,
                     pairing_mgr=self._pairing_mgr,
                     pending_recv=probe_leftover,
+                    frame_decoder=self._frame_decoder,
+                    identity_proved=bool(exchange["proved"]),
                 )
                 # Started here, before the tiebreaker below, and that ordering
                 # is load-bearing — two attempts to move it behind the race
@@ -1858,7 +2047,11 @@ class TransportManager:
                 # belong to the same peer.  Closing it needs the race itself to
                 # be made symmetric — settling it on a rule both ends reach
                 # from the same evidence — not this line moved.
-                if not self._start_peer(conn):
+                if not self._start_peer(
+                    conn,
+                    unpaired=bool(real_peer_id)
+                    and not self._pairing_mgr.is_peer_paired(real_peer_id),
+                ):
                     return
 
                 # Socket shutdown/close and health checks do I/O — collect the
@@ -1885,6 +2078,7 @@ class TransportManager:
                     if real_peer_id and (
                         real_peer_id in self._rejected_peer_ids
                         or self._hold_active(real_peer_id)
+                        or (paired and not self._pairing_mgr.is_peer_paired(real_peer_id))
                     ):
                         logger.info(
                             "[%s] peer was disconnected or removed while this dial was "
@@ -1915,6 +2109,11 @@ class TransportManager:
                         addr_info = self._peer_addresses.pop(peer_id, None)
                         if addr_info:
                             self._peer_addresses[real_peer_id] = addr_info
+                        endpoints = self._peer_endpoints.pop(peer_id, None)
+                        if endpoints:
+                            self._peer_endpoints[real_peer_id] = merge_endpoints(
+                                endpoints, self._peer_endpoints.get(real_peer_id, [])
+                            )
                         # Remember mapping so UI can deduplicate
                         self._hash_to_real_id[peer_id] = real_peer_id
                     # Bidirectional connection race resolution:
@@ -2029,9 +2228,7 @@ class TransportManager:
                         sock.close()
             except Exception as e:
                 self._log_connect_failure(peer_id, peer_name, e)
-                self._notify_connect_failed(
-                    peer_name, peer_id, _connect_failure_reason(e)
-                )
+                self._notify_connect_failed(peer_name, peer_id, _connect_failure_reason(e))
                 if ssl_sock:
                     with contextlib.suppress(Exception):
                         ssl_sock.close()
@@ -2115,9 +2312,9 @@ class TransportManager:
             # Outgoing pairing gate: never leak clipboard content to unpaired
             # or anonymous peers. Pairing is done via the connection's own
             # identity frames, not broadcast, so this is safe to skip.
-            if not self._pairing_mgr.is_peer_paired(conn.device_id):
+            if not conn.identity_proved or not self._pairing_mgr.is_peer_paired(conn.device_id):
                 logger.debug(
-                    "[%s] broadcast: skipping unpaired peer",
+                    "[%s] broadcast: skipping unproved or unpaired peer",
                     conn.device_id[:12],
                 )
                 continue
@@ -2140,10 +2337,36 @@ class TransportManager:
             return False
         return conn.send(data)
 
+    def peer_identity_proved(self, peer_id: str) -> bool:
+        """Whether the current LAN connection proved its claimed identity."""
+        with self._lock:
+            real_id = self._hash_to_real_id.get(peer_id, peer_id)
+            conn = self._peers.get(real_id)
+        return bool(conn and conn.identity_proved)
+
+    def send_pairing_to_peer(self, peer_id: str, data: bytes) -> bool:
+        """Send a trust-upgrade frame only over a proved identity connection."""
+        with self._lock:
+            real_id = self._hash_to_real_id.get(peer_id, peer_id)
+            conn = self._peers.get(real_id)
+        if conn is None or not conn.identity_proved:
+            logger.debug("send_pairing_to_peer: peer %s has no proved connection", peer_id[:12])
+            return False
+        return conn.send(data)
+
     def get_connected_peers_with_names(self) -> list[tuple[str, str]]:
         """Return list of (peer_id, device_name) for all connected peers."""
         with self._lock:
             return [(pid, conn.device_name) for pid, conn in self._peers.items()]
+
+    def invalidate_peer(self, peer_id: str):
+        """Close a half-open peer so its normal disconnect path can reconnect it."""
+        with self._lock:
+            real_id = self._hash_to_real_id.get(peer_id, peer_id)
+            conn = self._peers.get(real_id)
+        if conn is not None:
+            logger.warning("[%s] invalidating unresponsive connection", peer_id[:12])
+            conn.stop()
 
     def disconnect_peer(self, peer_id: str, reject: bool = False):
         """Disconnect a peer and optionally hold its reconnections off.
@@ -2256,6 +2479,7 @@ class TransportManager:
             for pid in ids_to_reject:
                 self._rejected_peer_ids.add(pid)
                 self._peer_addresses.pop(pid, None)
+                self._peer_endpoints.pop(pid, None)
                 # A removal takes the way back with it: the address this peer's
                 # own call taught us would otherwise keep it dialable in the
                 # list the user just removed it from.
@@ -2410,6 +2634,25 @@ class TransportManager:
         with self._lock:
             return dict(self._hash_to_real_id)
 
+    def set_peer_endpoints(self, peer_id: str, endpoints) -> None:
+        """Replace a peer's ordered dial candidates with one fresh bounded set."""
+        parsed = normalize_endpoints(endpoints)
+        with self._lock:
+            if parsed:
+                self._peer_endpoints[peer_id] = parsed
+            else:
+                self._peer_endpoints.pop(peer_id, None)
+
+    def get_peer_endpoints(self, peer_id: str) -> list[PeerEndpoint]:
+        with self._lock:
+            for key in (peer_id, peer_id_hash(peer_id)):
+                if key in self._peer_endpoints:
+                    return list(self._peer_endpoints[key])
+            for hashed, real in self._hash_to_real_id.items():
+                if real == peer_id and hashed in self._peer_endpoints:
+                    return list(self._peer_endpoints[hashed])
+        return []
+
     def get_peer_addresses(self) -> dict[str, tuple[str, str, int]]:
         """Return a copy of all last-known peer addresses (real-id → tuple).
 
@@ -2474,9 +2717,7 @@ class TransportManager:
             ids.add(peer_id_hash(peer_id))
             ids.add(peer_id_hash(real_id))
         except Exception:
-            logger.debug(
-                "forget_saved_address: could not hash %s", peer_id[:12], exc_info=True
-            )
+            logger.debug("forget_saved_address: could not hash %s", peer_id[:12], exc_info=True)
         for h, r in list(self._hash_to_real_id.items()):
             if r in ids:
                 ids.add(h)
@@ -2485,6 +2726,18 @@ class TransportManager:
             for pid in ids:
                 if self._peer_addresses.pop(pid, None) is not None:
                     removed = True
+                endpoints = self._peer_endpoints.get(pid, [])
+                if endpoints:
+                    kept = (
+                        [endpoint for endpoint in endpoints if endpoint.source == "callback"]
+                        if not include_callback
+                        else []
+                    )
+                    if kept:
+                        self._peer_endpoints[pid] = kept
+                    else:
+                        self._peer_endpoints.pop(pid, None)
+                    removed = removed or len(kept) != len(endpoints)
                 if include_callback and self._callback_addresses.pop(pid, None) is not None:
                     removed = True
         if removed:
@@ -2582,6 +2835,7 @@ class TransportManager:
             )
             with self._lock:
                 self._peer_addresses.pop(peer_id, None)
+                self._peer_endpoints.pop(peer_id, None)
                 self._reconnect_attempts.pop(peer_id, None)
                 self._connect_failures.pop(peer_id, None)
             return
@@ -2713,9 +2967,7 @@ class TransportManager:
             # difference — the delay is already the steady interval by then —
             # and "69/10" in the log reads as a counter that escaped its
             # ceiling.  Staying one above keeps every comparison here correct.
-            self._reconnect_attempts[peer_id] = min(
-                attempts + 1, self._max_reconnect_attempts + 1
-            )
+            self._reconnect_attempts[peer_id] = min(attempts + 1, self._max_reconnect_attempts + 1)
             if attempts < self._max_reconnect_attempts:
                 logger.debug(
                     "[%s] scheduling reconnect attempt %d/%d in %.0fs",
@@ -2729,8 +2981,7 @@ class TransportManager:
                 # in the log reads as a counter that escaped its ceiling rather
                 # than as the slow retry it is.
                 logger.debug(
-                    "[%s] retrying slowly (attempt %d, %d fast attempts spent) "
-                    "in %.0fs",
+                    "[%s] retrying slowly (attempt %d, %d fast attempts spent) in %.0fs",
                     peer_id[:12],
                     attempts + 1,
                     self._max_reconnect_attempts,
@@ -2798,7 +3049,7 @@ class TransportManager:
         logger.info(
             "[%s] reconnect timer fired — reconnecting to %s:%d", peer_id[:12], address, port
         )
-        self.connect_to_peer(peer_id, peer_name, address, port)
+        self.connect_to_peer(peer_id, peer_name, address, port, explicit=False)
 
     def _health_check_loop(self):
         """Periodically check connection health and detect sleep/wake events."""
@@ -2840,39 +3091,59 @@ class TransportManager:
                         logger.debug("on_wake callback error: %s", e)
             else:
                 self._recheck_cert_pin_blocks()
+                self._check_peer_health()
+
+    def _check_peer_health(self) -> None:
+        """Enforce connection lifetimes, then check the surviving links."""
+        with self._lock:
+            peers = list(self._peers.items())
+        for peer_id, conn in peers:
+            # Unauthenticated ("anonymous") connections must not live forever:
+            # they never sent an identity frame, so they can never carry sync
+            # traffic.  Silent TLS connections must not exhaust threads/fds.
+            if peer_id.startswith("__anon__"):
+                if time.monotonic() - conn.created_at > ANON_CONN_MAX_LIFE:
+                    logger.info(
+                        "[__anon__] connection from %s exceeded %ds "
+                        "lifetime without identity — closing",
+                        peer_id[len("__anon__") :][:21],
+                        int(ANON_CONN_MAX_LIFE),
+                    )
+                    conn.set_on_disconnect(None)
+                    conn.stop()
+                    with self._lock:
+                        if self._peers.get(peer_id) is conn:
+                            self._peers.pop(peer_id, None)
+                continue
+            # An identity alone does not make a peer trusted.  Bound silent
+            # authenticated-but-unpaired sessions without cutting off active
+            # pairing or nearby chat, whose admitted frames renew the lease.
+            if (
+                self._is_unpaired(conn)
+                and time.monotonic() - conn._unpaired_activity > UNPAIRED_CONN_MAX_IDLE
+            ):
+                logger.info(
+                    "[%s] unpaired connection idle for %ds — closing",
+                    peer_id[:12],
+                    int(UNPAIRED_CONN_MAX_IDLE),
+                )
+                conn.set_on_disconnect(None)
+                conn.stop()
                 with self._lock:
-                    peers = list(self._peers.items())
-                for peer_id, conn in peers:
-                    # Unauthenticated ("anonymous") connections must not live
-                    # forever: they never sent an identity frame, so they can
-                    # never carry sync traffic — reap them once past their
-                    # lifetime so silent TLS connections can't exhaust
-                    # threads/fds and block legitimate peers.
-                    if peer_id.startswith("__anon__"):
-                        if time.monotonic() - conn.created_at > ANON_CONN_MAX_LIFE:
-                            logger.info(
-                                "[__anon__] connection from %s exceeded %ds "
-                                "lifetime without identity — closing",
-                                peer_id[len("__anon__") :][:21],
-                                int(ANON_CONN_MAX_LIFE),
-                            )
-                            conn.set_on_disconnect(None)
-                            conn.stop()
-                            with self._lock:
-                                if self._peers.get(peer_id) is conn:
-                                    self._peers.pop(peer_id, None)
-                        continue
-                    if not conn.health_check():
-                        logger.warning(
-                            "[%s] health check FAILED — disconnecting",
-                            peer_id[:12],
-                        )
-                        conn.set_on_disconnect(None)
-                        conn.stop()
-                        # Clean up and schedule reconnect — we bypassed
-                        # _on_peer_disconnected so the stale entry won't
-                        # linger in _peers and cause repeated failures.
-                        self._on_peer_disconnected(peer_id, conn)
+                    if self._peers.get(peer_id) is conn:
+                        self._peers.pop(peer_id, None)
+                    continue
+            if not conn.health_check():
+                logger.warning(
+                    "[%s] health check FAILED — disconnecting",
+                    peer_id[:12],
+                )
+                conn.set_on_disconnect(None)
+                conn.stop()
+                # Clean up and schedule reconnect — we bypassed
+                # _on_peer_disconnected so the stale entry won't
+                # linger in _peers and cause repeated failures.
+                self._on_peer_disconnected(peer_id, conn)
 
     def _recheck_cert_pin_blocks(self) -> None:
         """Re-arm reconnects for peers whose refused pin has since changed.
@@ -2938,13 +3209,14 @@ class TransportManager:
                 logger.debug("Wake recovery: skipping unpaired peer %s", name)
                 continue
             logger.info("Wake recovery: reconnecting to %s", name)
-            self.connect_to_peer(peer_id, name, address, port)
+            self.connect_to_peer(peer_id, name, address, port, explicit=False)
 
-    def _accept_loop(self, ssl_context: ssl.SSLContext):
+    def _accept_loop(self, ssl_context: ssl.SSLContext, server_sock: socket.socket | None = None):
+        listener = server_sock or self._server_sock
         failures = 0
-        while self._running:
+        while self._running and listener is not None:
             try:
-                client_sock, addr = self._server_sock.accept()
+                client_sock, addr = listener.accept()
             except TimeoutError:
                 continue
             except Exception as e:
@@ -2997,6 +3269,8 @@ class TransportManager:
         peer_id = ""
         peer_name = ""
         peer_cert_pem = ""
+        paired = False
+        proved = False
         try:
             self._track_socket(client_sock)
             client_sock.settimeout(15)  # TLS handshake timeout
@@ -3023,9 +3297,7 @@ class TransportManager:
                         if entry and entry[1] == addr[0]
                     )
                     active = len(self._peers)
-                    on_this_thread = len(
-                        self._pending_sockets.get(threading.current_thread(), ())
-                    )
+                    on_this_thread = len(self._pending_sockets.get(threading.current_thread(), ()))
                 logger.warning(
                     "TLS handshake failed from %s:%d: %s "
                     "(established peers=%d, dialed addresses from this host=%d, "
@@ -3050,6 +3322,7 @@ class TransportManager:
             # otherwise leave the peer blocking on a frame that never comes.  See
             # `internal/security/handshake.py`.
             exchange = self._identity_exchange(ssl_sock, server_side=True)
+            proved = False
             if exchange is not None:
                 peer_cert_pem = exchange["peer_cert_pem"]
                 peer_no_auto_pairing = exchange["peer_no_auto_pairing"]
@@ -3081,14 +3354,10 @@ class TransportManager:
                 except Exception:
                     pass
 
-                # What the exchange established, said in the log.  A pinned peer
-                # that could not prove itself is worth naming: it is either a
-                # build from before this feature or an attempt to be that device
-                # with a copied certificate, and the two cannot be told apart from
-                # here.  The pin check below is what refuses the attack -- a copied
-                # certificate is not the pinned one -- and a peer that *is* pinned
-                # and merely old keeps working, which is what stops one side
-                # upgrading from breaking every pairing it has.
+                # A pinned peer that cannot prove itself is either an older build
+                # or a host copying its public certificate; the claimed version
+                # cannot distinguish them. Refusal therefore depends on the pin
+                # and the verified proof, never on the version claim.
                 pinned = bool(peer_id and self._pairing_mgr.get_peer_certificate(peer_id))
                 if not proved:
                     logger.info(
@@ -3216,17 +3485,17 @@ class TransportManager:
                     )
                     ssl_sock.close()
                     return
-                was_paired = self._pairing_mgr.is_peer_paired(peer_id)
-                self._pairing_mgr.add_peer(
+                paired = self._pairing_mgr.observe_peer_handshake(
                     peer_id,
                     peer_name,
                     peer_cert_pem,
-                    paired=was_paired,
                 )
                 context = pairing_transcript(exchange)
-                if context:
-                    self._pairing_mgr.set_pairing_context(peer_id, context)
-                if not was_paired and peer_id and not peer_no_auto_pairing:
+                self._pairing_mgr.set_pairing_context(peer_id, context)
+                self._pairing_mgr.set_pairing_code_context(
+                    peer_id, pairing_code_transcript(exchange)
+                )
+                if not paired and peer_id and not peer_no_auto_pairing and proved:
                     try:
                         shared_code = self._pairing_mgr.generate_shared_pairing_code(peer_id)
                         logger.info(
@@ -3236,11 +3505,11 @@ class TransportManager:
                         )
                     except Exception as e:
                         logger.debug("Could not generate shared pairing code: %s", e)
-                elif not was_paired and peer_id:
-                    # The dialer said this connection is not a pairing request,
-                    # so no code — and no card or notice asking to compare one.
+                elif not paired and peer_id:
+                    # No code when the dialer declined auto-pairing or the
+                    # application-layer identity did not prove key possession.
                     logger.info(
-                        "[%s] connected without a pairing request — no code generated",
+                        "[%s] connected without an eligible pairing request — no code generated",
                         peer_name or peer_id,
                     )
             else:
@@ -3258,11 +3527,16 @@ class TransportManager:
                 enc_mgr=self._enc_mgr,
                 pairing_mgr=self._pairing_mgr,
                 is_anonymous=not bool(peer_id),
+                frame_decoder=self._frame_decoder,
+                identity_proved=bool(peer_id and proved),
             )
             # Started before the tiebreaker, for the reason spelled out on the
             # outbound path: moving it behind the race is what broke pairing
             # between two real sidecars, reproducibly.
-            if not self._start_peer(conn):
+            if not self._start_peer(
+                conn,
+                unpaired=bool(peer_id) and not self._pairing_mgr.is_peer_paired(peer_id),
+            ):
                 return
             # Prevent the outer except handler from closing client_sock
             # now that PeerConnection owns the ssl_sock (which wraps it).
@@ -3281,6 +3555,19 @@ class TransportManager:
                     conn.stop()
                     return
                 if peer_id:
+                    if (
+                        peer_id in self._rejected_peer_ids
+                        or self._hold_active(peer_id)
+                        or (paired and not self._pairing_mgr.is_peer_paired(peer_id))
+                    ):
+                        logger.info(
+                            "[%s] peer was disconnected, removed or unpaired while this "
+                            "handshake was in flight — discarding the connection",
+                            peer_name or peer_id,
+                        )
+                        conn.set_on_disconnect(None)
+                        conn.stop()
+                        return
                     # Remember how to reach this peer.  It dialed us, so the
                     # address it came from is one we can dial back — with the
                     # port its own server listens on, which is the half the
@@ -3293,6 +3580,15 @@ class TransportManager:
                             peer_name,
                             addr[0],
                             peer_listen_port,
+                        )
+                        callback_endpoint = PeerEndpoint(
+                            addr[0],
+                            peer_listen_port,
+                            scope_id=addr[3] if len(addr) > 3 else None,
+                            source="callback",
+                        )
+                        self._peer_endpoints[peer_id] = merge_endpoints(
+                            self._peer_endpoints.get(peer_id, []), [callback_endpoint]
                         )
                     # Cancel any pending reconnect — the peer is reaching out
                     # to us, so we don't need to reconnect to them.

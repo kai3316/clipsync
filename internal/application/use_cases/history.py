@@ -20,6 +20,7 @@ from typing import Protocol
 from internal.application.errors import ApplicationError
 from internal.application.use_cases.search import matcher as query_matcher
 from internal.clipboard import file_ref
+from internal.clipboard.dedup import labels_to_types, make_dedup_key
 from internal.clipboard.format import (
     HISTORY_ONLY_TYPES,
     ClipboardContent,
@@ -384,6 +385,12 @@ def remote_kind(entry: dict) -> str:
     return "file"
 
 
+def _content_key(entry: dict) -> str:
+    """A payload-derived identity for display-only adjacent deduplication."""
+    types = labels_to_types(entry.get("types"))
+    return make_dedup_key(ClipboardContent(types=types)) if types else ""
+
+
 def row_dto(entry: dict, source_label=None, preview_limit: int = 1000) -> dict:
     """One stored entry as a window reads it.
 
@@ -406,6 +413,7 @@ def row_dto(entry: dict, source_label=None, preview_limit: int = 1000) -> dict:
         "timestamp": entry.get("timestamp", 0),
         "preview": str(entry.get("text_preview", ""))[:preview_limit],
         "content_type": str(entry.get("content_type", "")),
+        "content_key": _content_key(entry),
         "pinned": bool(entry.get("pinned", False)),
         # Where the clip came from, which the legacy row showed and a window
         # with no other source of it cannot work out: the *device* it synced

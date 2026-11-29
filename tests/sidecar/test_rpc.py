@@ -1,3 +1,4 @@
+import ast
 import io
 import json
 import logging
@@ -92,8 +93,13 @@ def test_a_result_may_not_claim_the_transports_session():
     rpc.validate_result({"chat_session_id": "abcdef0123456789"}, session)
     rpc.validate_result({"session_id": session}, session)
     rpc.validate_result({"seq": 0}, session)
-    for refused in ({"session_id": "abcdef0123456789"}, {"seq": "later"},
-                    {"seq": -1}, {"seq": True}, {"seq": 2 ** 64}):
+    for refused in (
+        {"session_id": "abcdef0123456789"},
+        {"seq": "later"},
+        {"seq": -1},
+        {"seq": True},
+        {"seq": 2**64},
+    ):
         with pytest.raises(ApplicationError) as failure:
             rpc.validate_result(refused, session)
         assert failure.value.code == "INVALID_RESULT", refused
@@ -115,6 +121,22 @@ def test_a_result_that_is_not_an_object_is_refused():
         assert failure.value.code == "INVALID_RESULT", refused
 
 
+def test_delivery_status_is_an_event_cursor_snapshot(app, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        app,
+        "runtime",
+        SimpleNamespace(relay_delivery_status=lambda peer_id="": {"pending": 0, "items": []}),
+    )
+    cursor = app.events.snapshot(lambda: {})["seq"]
+    result = Dispatcher(app).call("relay.delivery_status", {"peer_id": "remote"})
+    assert result["session_id"] == app.events.session_id
+    assert result["seq"] == cursor
+    assert result["pending"] == 0
+    assert result["items"] == []
+
+
 def test_the_dispatcher_names_a_handler_that_kept_the_request_thread(app, monkeypatch, caplog):
     """A handler that waits is caught here rather than reported by a user.
 
@@ -131,6 +153,7 @@ def test_the_dispatcher_names_a_handler_that_kept_the_request_thread(app, monkey
     reader finds out that the wait was a decision.  The answer comes back either
     way: making a slow handler fail would trade a spinner for an error message.
     """
+
     def slow_status():
         time.sleep(0.05)
         return {}
@@ -176,9 +199,7 @@ def test_a_chat_invite_names_its_conversation_something_else(app, monkeypatch):
             return Runtime.session
 
     monkeypatch.setattr(app, "runtime", Runtime())
-    result = Dispatcher(app).call(
-        "chat.invite", {"peer_id": "remote", "peer_name": "Remote"}
-    )
+    result = Dispatcher(app).call("chat.invite", {"peer_id": "remote", "peer_name": "Remote"})
     assert invited == [("remote", "Remote")]
     assert result == {"chat_session_id": "abcdef0123456789", "connecting": False}
     rpc.validate_result(result, app.events.session_id)
@@ -189,9 +210,7 @@ def test_a_chat_invite_names_its_conversation_something_else(app, monkeypatch):
     # null under the reserved key would have been refused for the reason another
     # id was -- `{"session_id": null}` is not a session either.
     Runtime.session = None
-    waiting = Dispatcher(app).call(
-        "chat.invite", {"peer_id": "remote", "peer_name": "Remote"}
-    )
+    waiting = Dispatcher(app).call("chat.invite", {"peer_id": "remote", "peer_name": "Remote"})
     assert waiting == {"chat_session_id": None, "connecting": True}
     rpc.validate_result(waiting, app.events.session_id)
 
@@ -212,9 +231,10 @@ def test_reveal_chat_file_forwards_the_pair_and_never_a_path(app, monkeypatch):
 
     monkeypatch.setattr(app, "runtime", Runtime())
     dispatcher = Dispatcher(app)
-    assert dispatcher.call(
-        "chat.reveal_file", {"session_id": "s1", "transfer_id": "t1"}
-    ) == {"ok": True, "folder": "/tmp/downloads"}
+    assert dispatcher.call("chat.reveal_file", {"session_id": "s1", "transfer_id": "t1"}) == {
+        "ok": True,
+        "folder": "/tmp/downloads",
+    }
     assert revealed == [("s1", "t1")]
 
     with pytest.raises(ApplicationError) as error:
@@ -263,12 +283,13 @@ def test_settings_round_trip_and_unknown_field_rejection(app):
     assert Dispatcher(app).call("settings.get", {})["settings"]["notify_transfer"] is False
     assert app._repository.MAX_ENTRIES == 125
     assert Dispatcher(app).call("settings.get", {})["settings"]["history_max_age_days"] == 7
-    assert Dispatcher(app).call("settings.get", {})["settings"][
-        "relay_max_message_bytes"
-    ] == 64 * 1024
-    assert Dispatcher(app).call("settings.get", {})["settings"][
-        "relay_max_bytes_per_second"
-    ] == 128 * 1024
+    assert (
+        Dispatcher(app).call("settings.get", {})["settings"]["relay_max_message_bytes"] == 64 * 1024
+    )
+    assert (
+        Dispatcher(app).call("settings.get", {})["settings"]["relay_max_bytes_per_second"]
+        == 128 * 1024
+    )
     with pytest.raises(ApplicationError):
         Dispatcher(app).call("settings.update", {"history_max_entries": 0})
     with pytest.raises(ApplicationError):
@@ -314,6 +335,17 @@ def test_settings_numeric_bounds_are_derived_from_the_config_schema():
         assert not constraint(low - 1) and not constraint(high + 1), name
 
 
+def test_clipboard_sync_limit_uses_the_shared_numeric_bounds(app):
+    rpc = Dispatcher(app)
+    assert rpc.call("settings.get", {})["settings"]["max_clipboard_sync_mb"] == 10
+    for value in (1, 1.5, 64):
+        assert rpc.call("settings.update", {"max_clipboard_sync_mb": value})["ok"]
+        assert rpc.call("settings.get", {})["settings"]["max_clipboard_sync_mb"] == value
+    for value in (0.9, 64.1, True, "24"):
+        with pytest.raises(ApplicationError):
+            rpc.call("settings.update", {"max_clipboard_sync_mb": value})
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -349,29 +381,66 @@ def test_every_field_the_window_settings_form_sends_is_accepted(app):
     has to be added here too, and this test then says why.
     """
     form_fields = {
-        "device_name", "appearance_mode", "plain_text_only", "chat_open_to_all",
-        "file_open_to_all", "log_sharing", "app_filter_enabled", "app_filter_mode",
-        "app_filter_list", "filter_enabled_categories", "history_max_entries",
-        "history_max_age_days", "translate_url", "sound_enabled",
-        "ui_animation_enabled", "source_tracking_enabled", "paste_to_top",
-        "internet_sync_enabled", "relay_brokers", "relay_private_brokers",
-        "relay_username", "relay_password", "relay_max_message_bytes",
-        "relay_max_bytes_per_second", "port", "service_type", "web_history_limit",
-        "sync_debounce", "clipboard_poll_interval", "file_receive_dir",
-        "transfer_timeout", "max_reconnect_attempts", "log_level", "low_memory_mode",
-        "retry_capture_enabled", "dedup_method", "data_dir", "auto_start",
+        "device_name",
+        "appearance_mode",
+        "plain_text_only",
+        "chat_open_to_all",
+        "file_open_to_all",
+        "log_sharing",
+        "app_filter_enabled",
+        "app_filter_mode",
+        "app_filter_list",
+        "filter_enabled_categories",
+        "history_max_entries",
+        "history_max_age_days",
+        "translate_url",
+        "sound_enabled",
+        "ui_animation_enabled",
+        "source_tracking_enabled",
+        "paste_to_top",
+        "internet_sync_enabled",
+        "relay_brokers",
+        "relay_private_brokers",
+        "relay_username",
+        "relay_password",
+        "relay_max_message_bytes",
+        "relay_max_bytes_per_second",
+        "port",
+        "service_type",
+        "web_history_limit",
+        "sync_debounce",
+        "clipboard_poll_interval",
+        "file_receive_dir",
+        "transfer_timeout",
+        "max_reconnect_attempts",
+        "log_level",
+        "low_memory_mode",
+        "retry_capture_enabled",
+        "dedup_method",
+        "data_dir",
+        "auto_start",
         # 1.3.0 paste behaviour / recording rules: saveSettings submits them with
         # the rest of the form, so a missing table entry would refuse the whole
         # save -- the same failure this test exists for.
-        "auto_paste_enabled", "skip_password_manager_clips",
-        "skip_prelaunch_clipboard", "max_non_file_paste_mb",
+        "auto_paste_enabled",
+        "skip_password_manager_clips",
+        "skip_prelaunch_clipboard",
+        "max_non_file_paste_mb",
+        "max_clipboard_sync_mb",
         "source_exclusion_patterns",
         # 1.3.1 file transfer limits: same whole-form rule, and each 0 is a real
         # value (protocol ceiling / never ask / no extra relay cap).
-        "max_file_mb", "confirm_large_file_mb", "relay_paste_max_mb",
+        "max_file_mb",
+        "confirm_large_file_mb",
+        "relay_paste_max_mb",
         # Per-type sync switches: six real booleans the settings form submits
         # with everything else.
-        "sync_text", "sync_url", "sync_html", "sync_rtf", "sync_image", "sync_file",
+        "sync_text",
+        "sync_url",
+        "sync_html",
+        "sync_rtf",
+        "sync_image",
+        "sync_file",
     }
     # Sent conditionally, when the control was touched rather than on every
     # submit, and each one goes on its own for a reason: the password is not
@@ -383,28 +452,59 @@ def test_every_field_the_window_settings_form_sends_is_accepted(app):
     # frame, because that is how the window sends it -- and the point is that no
     # member of it is refused.
     payload = {
-        "device_name": "Desk", "appearance_mode": "dark", "plain_text_only": False,
-        "chat_open_to_all": True, "file_open_to_all": False, "log_sharing": True,
-        "app_filter_enabled": False, "app_filter_mode": "blacklist",
-        "app_filter_list": [], "filter_enabled_categories": ["password"],
-        "history_max_entries": 200, "history_max_age_days": 30,
-        "translate_url": "", "sound_enabled": True, "ui_animation_enabled": True,
-        "source_tracking_enabled": True, "paste_to_top": True,
-        "internet_sync_enabled": False, "relay_brokers": [],
-        "relay_private_brokers": [], "relay_username": "", "relay_password": "",
+        "device_name": "Desk",
+        "appearance_mode": "dark",
+        "plain_text_only": False,
+        "chat_open_to_all": True,
+        "file_open_to_all": False,
+        "log_sharing": True,
+        "app_filter_enabled": False,
+        "app_filter_mode": "blacklist",
+        "app_filter_list": [],
+        "filter_enabled_categories": ["password"],
+        "history_max_entries": 200,
+        "history_max_age_days": 30,
+        "translate_url": "",
+        "sound_enabled": True,
+        "ui_animation_enabled": True,
+        "source_tracking_enabled": True,
+        "paste_to_top": True,
+        "internet_sync_enabled": False,
+        "relay_brokers": [],
+        "relay_private_brokers": [],
+        "relay_username": "",
+        "relay_password": "",
         "relay_max_message_bytes": 256 * 1024,
-        "relay_max_bytes_per_second": 512 * 1024, "port": 19990,
-        "service_type": "_clipsync._tcp.local.", "web_history_limit": 100,
-        "sync_debounce": 0.3, "clipboard_poll_interval": 1.0, "file_receive_dir": "",
-        "transfer_timeout": 120, "max_reconnect_attempts": 10, "log_level": "INFO",
-        "low_memory_mode": False, "retry_capture_enabled": True,
-        "dedup_method": "sha256", "data_dir": "", "auto_start": False,
-        "auto_paste_enabled": False, "skip_password_manager_clips": False,
-        "skip_prelaunch_clipboard": False, "max_non_file_paste_mb": 4,
+        "relay_max_bytes_per_second": 512 * 1024,
+        "port": 19990,
+        "service_type": "_clipsync._tcp.local.",
+        "web_history_limit": 100,
+        "sync_debounce": 0.3,
+        "clipboard_poll_interval": 1.0,
+        "file_receive_dir": "",
+        "transfer_timeout": 120,
+        "max_reconnect_attempts": 10,
+        "log_level": "INFO",
+        "low_memory_mode": False,
+        "retry_capture_enabled": True,
+        "dedup_method": "sha256",
+        "data_dir": "",
+        "auto_start": False,
+        "auto_paste_enabled": False,
+        "skip_password_manager_clips": False,
+        "skip_prelaunch_clipboard": False,
+        "max_non_file_paste_mb": 4,
+        "max_clipboard_sync_mb": 24,
         "source_exclusion_patterns": ["keepass"],
-        "max_file_mb": 100, "confirm_large_file_mb": 0, "relay_paste_max_mb": 25,
-        "sync_text": True, "sync_url": False, "sync_html": True,
-        "sync_rtf": True, "sync_image": False, "sync_file": True,
+        "max_file_mb": 100,
+        "confirm_large_file_mb": 0,
+        "relay_paste_max_mb": 25,
+        "sync_text": True,
+        "sync_url": False,
+        "sync_html": True,
+        "sync_rtf": True,
+        "sync_image": False,
+        "sync_file": True,
     }
     assert set(payload) == form_fields
     assert not conditional_fields & set(payload)
@@ -421,6 +521,7 @@ def test_every_field_the_window_settings_form_sends_is_accepted(app):
     assert saved["skip_password_manager_clips"] is False
     assert saved["skip_prelaunch_clipboard"] is False
     assert saved["max_non_file_paste_mb"] == 4.0
+    assert saved["max_clipboard_sync_mb"] == 24.0
     assert saved["source_exclusion_patterns"] == ["keepass"]
     assert saved["max_file_mb"] == 100
     assert saved["confirm_large_file_mb"] == 0
@@ -429,12 +530,8 @@ def test_every_field_the_window_settings_form_sends_is_accepted(app):
     assert saved["sync_url"] is False
     assert saved["sync_image"] is False
     # The conditional three, on their own as the window sends them.
-    assert Dispatcher(app).call(
-        "settings.update", {"encryption_enabled": False}
-    )["ok"] is True
-    assert Dispatcher(app).call(
-        "settings.update", {"password": "Str0ng-Passw0rd!"}
-    )["ok"] is True
+    assert Dispatcher(app).call("settings.update", {"encryption_enabled": False})["ok"] is True
+    assert Dispatcher(app).call("settings.update", {"password": "Str0ng-Passw0rd!"})["ok"] is True
 
 
 @pytest.mark.parametrize(
@@ -511,6 +608,7 @@ def test_paste_verbs_are_routed_with_their_own_parameter_checks(app):
         {"entry_id": ""},
         {"entry_id": "x" * 129},
         {"entry_id": "12", "confirmed": "yes"},
+        {"entry_id": "12", "as_archive": "yes"},
         {"entry_id": "12", "unexpected": 1},
     ):
         with pytest.raises(ApplicationError) as refused:
@@ -520,6 +618,27 @@ def test_paste_verbs_are_routed_with_their_own_parameter_checks(app):
         with pytest.raises(ApplicationError) as refused:
             rpc.call("transfers.cancel_paste", bad)
         assert refused.value.code == "VALIDATION_ERROR"
+
+
+def test_prepare_paste_forwards_the_archive_choice_and_its_defaults(app, monkeypatch):
+    calls = []
+
+    class Runtime:
+        def prepare_paste_entry(self, entry_id, confirmed=False, as_archive=False):
+            calls.append((entry_id, confirmed, as_archive))
+            return {"requested": True, "entry_id": entry_id}
+
+    monkeypatch.setattr(app, "runtime", Runtime())
+    dispatcher = Dispatcher(app)
+    assert dispatcher.call("transfers.prepare_paste", {"entry_id": "12"}) == {
+        "requested": True,
+        "entry_id": "12",
+    }
+    dispatcher.call(
+        "transfers.prepare_paste",
+        {"entry_id": "12", "confirmed": True, "as_archive": True},
+    )
+    assert calls == [("12", False, False), ("12", True, True)]
 
 
 def test_notification_switches_round_trip_but_the_unread_one_is_refused(app):
@@ -591,11 +710,14 @@ def test_security_password_round_trip_rewires_live_encryption(app, tmp_path):
     assert rpc.call("settings.get", {})["settings"]["password_set"] is False
 
 
-@pytest.mark.parametrize("values", [
-    {"password": "NoSpecials12345"},
-    {"password": 123},
-    {"encryption_enabled": "true"},
-])
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"password": "NoSpecials12345"},
+        {"password": 123},
+        {"encryption_enabled": "true"},
+    ],
+)
 def test_security_settings_reject_invalid_values(app, values):
     with pytest.raises(ApplicationError):
         Dispatcher(app).call("settings.update", values)
@@ -614,8 +736,12 @@ def test_factory_reset_deletes_data_and_arms_the_web_markers(app, tmp_path):
     result = Dispatcher(app).call("app.factory_reset", {})
     assert result["ok"] is True and result["factory_reset"] is True and result["deleted"] >= 1
     for name in (
-        "config.json", "clipboard_history.db", "clipboard_history.db-wal",
-        "clipboard_history.db-shm", "favorites.json", "clipsync.log",
+        "config.json",
+        "clipboard_history.db",
+        "clipboard_history.db-wal",
+        "clipboard_history.db-shm",
+        "favorites.json",
+        "clipsync.log",
     ):
         assert not (tmp_path / name).exists(), f"{name} survived the factory reset"
     assert not (tmp_path / "config.json.corrupt-1700000000").exists()
@@ -645,7 +771,8 @@ def test_filter_categories_preserve_explicit_empty_selection(app):
     rpc = Dispatcher(app)
     rpc.call("settings.update", {"filter_enabled_categories": ["email", "api_key"]})
     assert rpc.call("settings.get", {})["settings"]["filter_enabled_categories"] == [
-        "email", "api_key",
+        "email",
+        "api_key",
     ]
     # An explicit empty selection is a selection, not an absent field.
     rpc.call("settings.update", {"filter_enabled_categories": []})
@@ -678,13 +805,32 @@ def test_backup_restore_reports_malformed_history_instead_of_success(app, tmp_pa
 
     backup = tmp_path / "invalid-history.zip"
     with zipfile.ZipFile(backup, "w") as archive:
+        archive.writestr("config.json", json.dumps({"device_name": "Must not apply"}))
         archive.writestr("history.json", "{invalid-json")
     before = app._repository.get_all()
+    before_name = app.config.device_name
     with pytest.raises(ApplicationError) as error:
         app.restore_backup(str(backup))
     assert error.value.code == "RESTORE_PARTIAL_FAILED"
     assert "history" in str(error.value)
     assert app._repository.get_all() == before
+    assert app.config.device_name == before_name
+
+
+def test_backup_restore_rejects_an_empty_archive(app, tmp_path):
+    import zipfile
+
+    backup = tmp_path / "empty.zip"
+    with zipfile.ZipFile(backup, "w"):
+        pass
+    before = app._repository.get_all()
+    before_name = app.config.device_name
+    with pytest.raises(ApplicationError) as error:
+        app.restore_backup(str(backup))
+    assert error.value.code == "RESTORE_PARTIAL_FAILED"
+    assert "archive" in str(error.value)
+    assert app._repository.get_all() == before
+    assert app.config.device_name == before_name
 
 
 def test_real_backup_round_trip_restores_history_content_and_pin(app):
@@ -705,6 +851,72 @@ def test_real_backup_round_trip_restores_history_content_and_pin(app):
     assert rows[0]["text_preview"] == "backup round trip"
 
 
+def test_desktop_history_export_accepts_the_save_dialog_path(app, tmp_path, monkeypatch):
+    import internal.config.config as config_module
+    from internal.web.api.settings import export_data
+
+    # Keep the trusted desktop destination outside both HTTP export roots.
+    monkeypatch.setattr(config_module, "_config_dir", lambda: tmp_path / "config")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    target = tmp_path / "chosen" / "history.json"
+    target.parent.mkdir()
+    app._repository.add(ClipboardContent(types={ContentType.TEXT: b"desktop export"}))
+    body = json.dumps({"format": "json", "path": str(target)}).encode("utf-8")
+
+    data, status = export_data(body, app.config, app._repository)
+    assert status == 400
+    assert not target.exists()
+
+    result = Dispatcher(app).call("history.export", {"format": "json", "path": str(target)})
+    assert result["ok"] is True
+    assert result["filepath"] == str(target)
+    assert result["count"] == 1
+    assert "desktop export" in target.read_text(encoding="utf-8")
+
+
+def test_desktop_history_export_accepts_the_hosts_null_path(app, tmp_path, monkeypatch):
+    downloads = tmp_path / "home" / "Downloads"
+    downloads.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    app._repository.add(ClipboardContent(types={ContentType.TEXT: b"default export"}))
+
+    # main.rs serializes Option<String> as a path or null; both are valid.
+    result = Dispatcher(app).call("history.export", {"format": "markdown", "path": None})
+
+    assert result["ok"] is True
+    assert Path(result["filepath"]).parent == downloads
+    assert Path(result["filepath"]).is_file()
+
+
+@pytest.mark.parametrize("path", [1, False, [], {}, "", "   ", "x" * 4097])
+def test_history_export_rejects_invalid_save_path_types_and_lengths(app, path):
+    with pytest.raises(ApplicationError) as error:
+        Dispatcher(app).call("history.export", {"format": "json", "path": path})
+    assert error.value.code == "VALIDATION_ERROR"
+
+
+def test_sidecar_application_marks_desktop_export_paths_as_trusted(app, tmp_path, monkeypatch):
+    import internal.web.api.settings as settings_api
+
+    captured = {}
+    target = str(tmp_path / "chosen.json")
+
+    def fake_export(body, cfg, history, allow_custom_path=False):
+        captured.update(
+            body=json.loads(body), allow_custom_path=allow_custom_path, cfg=cfg, history=history
+        )
+        return {"ok": True, "filepath": target}, 200
+
+    monkeypatch.setattr(settings_api, "export_data", fake_export)
+    result = app.export_history("json", target)
+
+    assert result["filepath"] == target
+    assert captured["body"] == {"format": "json", "path": target}
+    assert captured["allow_custom_path"] is True
+    assert captured["cfg"] is app.config
+    assert captured["history"] is app._repository
+
+
 def test_restored_configuration_is_persisted(app, tmp_path):
     import zipfile
 
@@ -712,13 +924,80 @@ def test_restored_configuration_is_persisted(app, tmp_path):
 
     archive_path = tmp_path / "config-restore.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.writestr("config.json", json.dumps({
-            "device_name": "Restored name", "history_max_entries": 125,
-        }))
+        archive.writestr(
+            "config.json",
+            json.dumps(
+                {
+                    "device_name": "Restored name",
+                    "history_max_entries": 125,
+                }
+            ),
+        )
     assert app.restore_backup(str(archive_path))["config"] is True
     assert app.config.device_name == "Restored name"
     assert load().device_name == "Restored name"
     assert app._repository.MAX_ENTRIES == 125
+
+
+def test_restore_persists_the_config_only_once(app, tmp_path, monkeypatch):
+    import zipfile
+
+    import internal.config.config as config_module
+
+    archive_path = tmp_path / "single-save.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("config.json", json.dumps({"device_name": "Restored once"}))
+
+    calls = []
+    real_save = config_module.save
+
+    def record_save(cfg, enc_mgr=None):
+        calls.append(cfg.device_name)
+        real_save(cfg, enc_mgr)
+
+    monkeypatch.setattr(config_module, "save", record_save)
+    assert app.restore_backup(str(archive_path))["config"] is True
+    assert calls == ["Restored once"]
+
+
+def test_backup_restore_persistence_failure_rolls_back_all_stores(app, tmp_path, monkeypatch):
+    import zipfile
+
+    import internal.config.config as config_module
+
+    archive_path = tmp_path / "persistence-failure.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("config.json", json.dumps({"device_name": "Archive"}))
+        archive.writestr(
+            "history.json",
+            json.dumps([{"timestamp": 2, "text_preview": "archive history"}]),
+        )
+        archive.writestr(
+            "favorites.json",
+            json.dumps([{"id": "new", "title": "new", "content": "new"}]),
+        )
+
+    history = app._repository
+    history.add(ClipboardContent(types={ContentType.TEXT: b"before"}))
+    app.favorites.add("Before", "before")
+    history_before = history.get_all()
+    favorites_before = app.favorites.list(limit=100)
+    name_before = app.config.device_name
+
+    def fail_save(*_args, **_kwargs):
+        raise OSError("disk failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(config_module, "save", fail_save)
+        with pytest.raises(ApplicationError) as error:
+            app.restore_backup(str(archive_path))
+
+    assert error.value.code == "RESTORE_PARTIAL_FAILED"
+    assert "config persistence" in str(error.value)
+    assert app.config.device_name == name_before
+    assert history.get_all() == history_before
+    assert app.favorites.list(limit=100) == favorites_before
+    assert config_module.load().device_name == name_before
 
 
 def test_translation_key_update_clear_and_failed_save(app, monkeypatch):
@@ -728,8 +1007,10 @@ def test_translation_key_update_clear_and_failed_save(app, monkeypatch):
     assert app.config.translate_api_key == "secret-test-key"
     assert "secret-test-key" not in json.dumps(dispatcher.call("settings.get", {}))
     with monkeypatch.context() as patch:
+
         def fail(*args):
             raise OSError("disk failed")
+
         patch.setattr("internal.application.bootstrap.save", fail)
         with pytest.raises(ApplicationError, match="Could not save"):
             dispatcher.call("settings.update", {"clear_translate_key": True})
@@ -737,14 +1018,19 @@ def test_translation_key_update_clear_and_failed_save(app, monkeypatch):
     with pytest.raises(ApplicationError):
         dispatcher.call("settings.update", {"set_translate_key": "new", "device_name": "Other"})
     assert dispatcher.call("settings.update", {"clear_translate_key": True}) == {
-        "ok": True, "translate_key_set": False,
+        "ok": True,
+        "translate_key_set": False,
     }
     assert app.config.translate_api_key == ""
 
 
-@pytest.mark.parametrize("service_reply", [
-    {"translatedText": "translated fixture"}, {"translatedText": 42},
-])
+@pytest.mark.parametrize(
+    "service_reply",
+    [
+        {"translatedText": "translated fixture"},
+        {"translatedText": 42},
+    ],
+)
 def test_translation_rpc_calls_configured_http_service(app, service_reply):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -752,11 +1038,13 @@ def test_translation_rpc_calls_configured_http_service(app, service_reply):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            received.append({
-                "path": self.path,
-                "authorization": self.headers.get("Authorization"),
-                "body": json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
-            })
+            received.append(
+                {
+                    "path": self.path,
+                    "authorization": self.headers.get("Authorization"),
+                    "body": json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                }
+            )
             body = json.dumps(service_reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -772,9 +1060,12 @@ def test_translation_rpc_calls_configured_http_service(app, service_reply):
     worker.start()
     try:
         dispatcher = Dispatcher(app)
-        dispatcher.call("settings.update", {
-            "translate_url": f"http://127.0.0.1:{server.server_port}/translate",
-        })
+        dispatcher.call(
+            "settings.update",
+            {
+                "translate_url": f"http://127.0.0.1:{server.server_port}/translate",
+            },
+        )
         dispatcher.call("settings.update", {"set_translate_key": "fixture-key"})
         params = {"text": "fixture text", "source_lang": "en", "target_lang": "zh"}
         if isinstance(service_reply, dict) and isinstance(service_reply.get("translatedText"), str):
@@ -782,11 +1073,13 @@ def test_translation_rpc_calls_configured_http_service(app, service_reply):
         else:
             with pytest.raises(ApplicationError, match="Invalid response"):
                 dispatcher.call("translate.text", params)
-        assert received == [{
-            "path": "/translate",
-            "authorization": "Bearer fixture-key",
-            "body": {"q": "fixture text", "source": "en", "target": "zh", "format": "text"},
-        }]
+        assert received == [
+            {
+                "path": "/translate",
+                "authorization": "Bearer fixture-key",
+                "body": {"q": "fixture text", "source": "en", "target": "zh", "format": "text"},
+            }
+        ]
     finally:
         server.shutdown()
         server.server_close()
@@ -871,28 +1164,101 @@ def test_update_status_starts_idle(app):
     # `source` is empty until something starts an update, and it is what tells
     # the host whether the archive it is looking at is this machine's own
     # download or one a peer sent.  `verified` is empty beside it: neither word
-    # means anything until there is an archive to say it about.
+    # means anything until there is an archive to say it about.  The signature
+    # first appears when a download starts; the initial idle state has none.
     assert Dispatcher(app).call("update.status", {}) == {
         "state": {
-            "phase": "idle", "fraction": 0, "downloaded": 0, "total": 0,
-            "error": "", "version": "", "path": "", "source": "", "verified": "",
+            "phase": "idle",
+            "fraction": 0,
+            "downloaded": 0,
+            "total": 0,
+            "error": "",
+            "version": "",
+            "path": "",
+            "source": "",
+            "verified": "",
         }
     }
+
+
+def test_update_check_keeps_the_failure_reason_and_detail(app, monkeypatch):
+    monkeypatch.setattr(
+        bootstrap.updater,
+        "check_for_update",
+        lambda timeout=0: {
+            "available": False,
+            "latest": "",
+            "current": "test",
+            "url": "",
+            "error": "offline",
+            "reason": "network_error",
+            "detail": "connection reset",
+        },
+    )
+    assert Dispatcher(app).call("update.check", {}) == {
+        "available": False,
+        "latest": "",
+        "current": "test",
+        "url": "",
+        "error": "offline",
+        "reason": "network_error",
+        "detail": "connection reset",
+    }
+
+
+def test_update_cache_asset_accepts_and_caches_the_manifest_signature(app, monkeypatch, tmp_path):
+    from internal.system import updater
+
+    source = tmp_path / "download" / "ClipSync_1.0.66_x64-setup.exe"
+    source.parent.mkdir()
+    source.write_bytes(b"installer")
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(updater, "_cache_dir", lambda: str(cache))
+    monkeypatch.setattr(
+        updater, "_asset_matchers", lambda: [re.compile(r"^ClipSync_.*_x64-setup\.exe$")]
+    )
+    result = Dispatcher(app).call(
+        "update.cache_asset",
+        {"path": str(source), "name": source.name, "signature": "minisign-text"},
+    )
+    assert result == {"ok": True, "cached": source.name}
+    assert updater.get_cached_signature(source.name) == "minisign-text"
+
+    dispatcher = Dispatcher(app)
+    for bad in (
+        {"path": str(source), "name": source.name, "signature": 3},
+        {"path": str(source), "name": source.name, "signature": "x" * 8193},
+    ):
+        with pytest.raises(ApplicationError) as refused:
+            dispatcher.call("update.cache_asset", bad)
+        assert refused.value.code == "VALIDATION_ERROR"
 
 
 def test_history_dtos_do_not_expose_raw_payloads_or_paths(app):
     app._repository.add(ClipboardContent(types={ContentType.TEXT: b"sample"}))
     dispatcher = Dispatcher(app)
     page = dispatcher.call("history.list", {})
+    assert page["kind"] == "all"
+    assert page["sort"] == "newest"
+    assert page["counts"] == {"all": 1, "text": 1, "image": 0, "file": 0, "link": 0}
+    assert page["has_history"] is True
     assert len(page["items"]) == 1
     item = page["items"][0]
     assert set(item) == {
-        "id", "preview", "timestamp", "content_type", "pinned",
+        "id",
+        "preview",
+        "timestamp",
+        "content_type",
+        "content_key",
+        "pinned",
         # Provenance the legacy row showed: which device it synced from, the
         # application it was copied in, that window's title, and the count. None
         # of it is a stored payload or a filesystem path — the title is what the
         # legacy panel and the phone were already given.
-        "source_name", "source_app", "source_title", "paste_count",
+        "source_name",
+        "source_app",
+        "source_title",
+        "paste_count",
         # ...and which link carried it (or, for a push from the panel, that it
         # came in over this machine's own web server), which is a word this
         # build records rather than anything the entry stores.
@@ -915,6 +1281,7 @@ def test_history_dtos_do_not_expose_raw_payloads_or_paths(app):
         "remote_kind",
     }
     assert item["preview"] == "sample"
+    assert item["content_key"].startswith("text:")
     # A text row holds no offer, so there is nothing to name and no download to
     # offer. The empty string is that answer, and it is why the window disables
     # the action rather than sending this row's own id to the peer.
@@ -929,6 +1296,53 @@ def test_history_dtos_do_not_expose_raw_payloads_or_paths(app):
     assert exc.value.code == "NOT_FOUND"
 
 
+def test_history_content_keys_match_copies_but_not_lookalike_images_or_files(app, monkeypatch):
+    repository = app._repository
+    monkeypatch.setattr(repository, "DEDUP_WINDOW", 0)
+    monkeypatch.setattr(repository, "FLAVOR_MERGE_WINDOW", 0)
+    text_ids = [
+        str(repository.add(ClipboardContent(types={ContentType.TEXT: b"same words"}))),
+        str(repository.add(ClipboardContent(types={ContentType.TEXT: b"same words"}))),
+    ]
+    image_ids = [
+        str(repository.add(ClipboardContent(types={ContentType.IMAGE_PNG: b"first image"}))),
+        str(repository.add(ClipboardContent(types={ContentType.IMAGE_PNG: b"second image"}))),
+    ]
+    file_ids = [
+        str(repository.add(ClipboardContent(types={ContentType.FILE: b"/one/report.pdf"}))),
+        str(repository.add(ClipboardContent(types={ContentType.FILE: b"/two/report.pdf"}))),
+    ]
+
+    dispatcher = Dispatcher(app)
+    items = {item["id"]: item for item in dispatcher.call("history.list", {"limit": 100})["items"]}
+    assert items[text_ids[0]]["content_key"] == items[text_ids[1]]["content_key"]
+    assert items[image_ids[0]]["preview"] == items[image_ids[1]]["preview"] == "[Image]"
+    assert items[image_ids[0]]["content_key"] != items[image_ids[1]]["content_key"]
+    assert items[file_ids[0]]["preview"] == items[file_ids[1]]["preview"] == "report.pdf"
+    assert items[file_ids[0]]["content_key"] != items[file_ids[1]]["content_key"]
+    assert all("/one/" not in item["content_key"] and "/two/" not in item["content_key"] for item in items.values())
+    repeated = {item["id"]: item for item in dispatcher.call("history.list", {"limit": 100})["items"]}
+    assert {key: item["content_key"] for key, item in repeated.items()} == {
+        key: item["content_key"] for key, item in items.items()
+    }
+
+
+def test_history_filter_and_sort_are_forwarded_and_echoed(app):
+    dispatcher = Dispatcher(app)
+    first = app._repository.add(ClipboardContent(types={ContentType.TEXT: b"first"}))
+    second = app._repository.add(ClipboardContent(types={ContentType.TEXT: b"second"}))
+    newest = dispatcher.call("history.list", {"kind": "text", "sort": "newest"})
+    oldest = dispatcher.call("history.list", {"kind": "text", "sort": "oldest"})
+    assert newest["kind"] == oldest["kind"] == "text"
+    assert newest["sort"] == "newest" and oldest["sort"] == "oldest"
+    assert [item["id"] for item in newest["items"]] == [str(second), str(first)]
+    assert [item["id"] for item in oldest["items"]] == [str(first), str(second)]
+    for bad in ({"kind": "unknown"}, {"sort": "unknown"}):
+        with pytest.raises(ApplicationError) as refused:
+            dispatcher.call("history.list", bad)
+        assert refused.value.code == "VALIDATION_ERROR"
+
+
 def test_reading_a_clip_returns_its_text_and_not_its_stored_payloads(app):
     # The read exists so a window can show or translate a whole clip without
     # copying it, so the text comes back as words rather than as the stored
@@ -939,7 +1353,9 @@ def test_reading_a_clip_returns_its_text_and_not_its_stored_payloads(app):
     dispatcher = Dispatcher(app)
     item = dispatcher.call("history.list", {})["items"][0]
     assert dispatcher.call("history.text", {"entry_id": item["id"]}) == {
-        "id": item["id"], "text": "sample", "truncated": False,
+        "id": item["id"],
+        "text": "sample",
+        "truncated": False,
     }
     with pytest.raises(ApplicationError) as exc:
         dispatcher.call("history.text", {"entry_id": "gone"})
@@ -962,7 +1378,8 @@ def test_opening_a_clip_opens_the_row_and_takes_no_url_from_the_caller(app):
 
     app.history._open_url = record
     assert dispatcher.call("history.open_link", {"entry_id": item["id"]}) == {
-        "opened": True, "url": "https://example.com/page",
+        "opened": True,
+        "url": "https://example.com/page",
     }
     assert opened == ["https://example.com/page"]
     with pytest.raises(ApplicationError) as exc:
@@ -973,7 +1390,9 @@ def test_opening_a_clip_opens_the_row_and_takes_no_url_from_the_caller(app):
     with pytest.raises(ApplicationError, match="parameter"):
         # A URL parameter is not part of this route, so a caller cannot smuggle
         # one in beside the id.
-        dispatcher.call("history.open_link", {"entry_id": item["id"], "url": "https://evil.example"})
+        dispatcher.call(
+            "history.open_link", {"entry_id": item["id"], "url": "https://evil.example"}
+        )
 
 
 def test_clear_history_removes_every_entry_and_publishes_the_change(app):
@@ -993,13 +1412,13 @@ def test_batch_history_operates_by_stable_id_and_reports_missing_as_unmatched(ap
     dispatcher = Dispatcher(app)
     ids = [item["id"] for item in dispatcher.call("history.list", {})["items"]]
     assert len(ids) == 2
-    assert dispatcher.call(
-        "history.batch_set_pinned", {"entry_ids": ids, "pinned": True}
-    ) == {"updated": 2}
+    assert dispatcher.call("history.batch_set_pinned", {"entry_ids": ids, "pinned": True}) == {
+        "updated": 2
+    }
     assert all(item["pinned"] for item in dispatcher.call("history.list", {})["items"])
-    assert dispatcher.call(
-        "history.batch_delete", {"entry_ids": [ids[0], "missing"]}
-    ) == {"deleted": 1}
+    assert dispatcher.call("history.batch_delete", {"entry_ids": [ids[0], "missing"]}) == {
+        "deleted": 1
+    }
     remaining = dispatcher.call("history.list", {})["items"]
     assert [item["id"] for item in remaining] == [ids[1]]
 
@@ -1289,11 +1708,10 @@ def test_every_advertised_capability_names_a_method_the_dispatcher_routes(app):
     dispatched, prefixes = dispatched_methods()
     assert len(dispatched) > 80, f"only {len(dispatched)} dispatched methods read"
     unrouted = [
-        name
-        for name in capabilities
-        if name not in dispatched and not name.startswith(prefixes)
+        name for name in capabilities if name not in dispatched and not name.startswith(prefixes)
     ]
     assert not unrouted, f"advertised but not routed by the dispatcher: {unrouted}"
+
 
 def capability_blocks() -> tuple[set[str], set[str]]:
     """The two halves of the advertised capability list, read from its source.
@@ -1306,10 +1724,24 @@ def capability_blocks() -> tuple[set[str], set[str]]:
     drifted from the code could not pass quietly.
     """
     source = Path(bootstrap.__file__).read_text(encoding="utf-8")
-    block = source[source.index('"capabilities": ['):source.index("def read_logs")]
-    always, _, while_running = block.partition("] + ([")
-    pattern = r'"([a-z][a-z0-9_]*\.[a-z0-9_.]+)"'
-    return (set(re.findall(pattern, always)), set(re.findall(pattern, while_running)))
+    tree = ast.parse(source)
+    status = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "status"
+    )
+    for node in ast.walk(status):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if isinstance(key, ast.Constant) and key.value == "capabilities":
+                assert isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add)
+                assert isinstance(value.right, ast.IfExp)
+                return (
+                    set(ast.literal_eval(value.left)),
+                    set(ast.literal_eval(value.right.body)),
+                )
+    raise AssertionError("status has no split capability list")
 
 
 def dispatch_blocks(source: str) -> list[tuple[list[str], list[str], list[str], str]]:
@@ -1325,33 +1757,33 @@ def dispatch_blocks(source: str) -> list[tuple[list[str], list[str], list[str], 
     blocks = []
     for index, line in enumerate(lines):
         comparison = re.match(r"\s*(?:if|elif) method (?:==|!=|in) (.+?):", line)
-        family = re.match(
-            r'\s*(?:if|elif) method\.startswith\("([a-z][a-z0-9_.]*)"\)', line
-        )
+        family = re.match(r'\s*(?:if|elif) method\.startswith\("([a-z][a-z0-9_.]*)"\)', line)
         if not comparison and not family:
             continue
         indent = len(line) - len(line.lstrip())
         body = []
-        for later in lines[index + 1:]:
+        for later in lines[index + 1 :]:
             if later.strip() and (len(later) - len(later.lstrip())) <= indent:
                 break
             body.append(later)
         test = comparison.group(1) if comparison else ""
-        blocks.append((
-            re.findall(r'"([a-z][a-z0-9_.]*)"', test),
-            [family.group(1)] if family else [],
-            re.findall(r"\b([a-z_]+_commands)\b", test),
-            "\n".join(body),
-        ))
+        blocks.append(
+            (
+                re.findall(r'"([a-z][a-z0-9_.]*)"', test),
+                [family.group(1)] if family else [],
+                re.findall(r"\b([a-z_]+_commands)\b", test),
+                "\n".join(body),
+            )
+        )
     return blocks
 
 
 def dispatch_table(source: str, name: str) -> str:
     """The variable of the dispatch table that carries this method name."""
     for start in re.finditer(r"\n(\s*)([a-z_]+) = \{\n", source):
-        tail = source[start.end():]
+        tail = source[start.end() :]
         end = re.search(r"\n\s*\}", tail)
-        body = tail[:end.start()] if end else tail
+        body = tail[: end.start()] if end else tail
         if re.search('"' + re.escape(name) + r'"\s*:', body):
             return start.group(2)
     return ""
@@ -1364,8 +1796,7 @@ def routing_bodies(name: str) -> list[str]:
     blocks = dispatch_blocks(rpc_source) + dispatch_blocks(favorites_source)
     bodies = []
     for names, families, _, body in blocks:
-        if name in names or any(name.startswith(family.rstrip(".") + ".")
-                                for family in families):
+        if name in names or any(name.startswith(family.rstrip(".") + ".") for family in families):
             bodies.append(body)
     table = dispatch_table(rpc_source, name)
     if table:
@@ -1385,7 +1816,7 @@ def application_methods() -> dict[str, str]:
             if not definition or definition.group(1) in bodies:
                 continue
             body = []
-            for later in lines[index + 1:]:
+            for later in lines[index + 1 :]:
                 if re.match(r"    def ", later):
                     break
                 body.append(later)
@@ -1425,8 +1856,9 @@ def split_by_runtime(names: set[str]) -> tuple[set[str], list[str]]:
 def host_calls() -> set[str]:
     """The methods the desktop host sends, read from its own source."""
     source = HOST_SOURCE.read_text(encoding="utf-8")
-    return set(re.findall(r'"([a-z][a-z0-9_]*\.[a-z0-9_]+)"',
-                          source[:source.index("#[cfg(test)]")]))
+    return set(
+        re.findall(r'"([a-z][a-z0-9_]*\.[a-z0-9_]+)"', source[: source.index("#[cfg(test)]")])
+    )
 
 
 def test_the_capability_split_follows_the_dispatchers_runtime_requirement(app):
@@ -1448,7 +1880,8 @@ def test_the_capability_split_follows_the_dispatchers_runtime_requirement(app):
     # this fixture has no engine up, so it advertises exactly the first block.
     assert set(app.status()["capabilities"]) == always, "the parsed first block is not the live one"
     assert len(always) > 30 and len(while_running) > 30, (
-        f"only {len(always)} always and {len(while_running)} while running")
+        f"only {len(always)} always and {len(while_running)} while running"
+    )
 
     runtime_bound, unread = split_by_runtime(always | while_running)
     # A route this reader does not know would be skipped in silence, which is
@@ -1494,8 +1927,8 @@ def result_keys(body: str) -> set[str]:
                     if body[end] == character:
                         break
                     end += 1
-                if depth == 1 and body[end + 1:].lstrip().startswith(":"):
-                    keys.add(body[index + 1:end])
+                if depth == 1 and body[end + 1 :].lstrip().startswith(":"):
+                    keys.add(body[index + 1 : end])
                 index = end + 1
                 continue
             if character in "{[(":
@@ -1511,7 +1944,7 @@ def result_keys(body: str) -> set[str]:
 def test_the_result_key_reader_sees_only_the_top_level():
     """Its own guard: a scanner that read nothing would pass the sweep below."""
     assert result_keys('return {"copied": True}') == {"copied"}
-    assert result_keys('return {}') == set()
+    assert result_keys("return {}") == set()
     assert result_keys('return {"items": [{"session_id": one}]}') == {"items"}
     assert result_keys('return {"session_id": one}') == {"session_id"}
     # A key of the right name inside a string or a comment is not one, and a
@@ -1541,9 +1974,7 @@ def test_no_dispatch_result_claims_a_name_the_envelope_reserves():
     # Guard the reading: a scanner that found no blocks at all would pass on
     # anything, which is the one failure mode a guard must not have.
     assert scanned > 50, f"only {scanned} dispatch blocks read"
-    assert not offenders, (
-        f"a result may not carry these at its top level: {offenders}"
-    )
+    assert not offenders, f"a result may not carry these at its top level: {offenders}"
 
 
 # --- auto-reconnect progress on the device rows -------------------------------

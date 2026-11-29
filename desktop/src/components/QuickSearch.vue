@@ -144,6 +144,13 @@ function handOver() {
   if (!term.value) return;
   emit("open", scope.value, term.value);
 }
+function handOverKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    handOver();
+  }
+}
 
 watch(query, schedule);
 onUnmounted(() => clearTimeout(timer));
@@ -175,7 +182,7 @@ defineExpose({ reset });
         autofocus
         :aria-label="t('搜索历史与收藏')"
         :placeholder="t('搜索历史与收藏…')"
-        @keydown.enter.prevent="handOver"
+        @keydown="handOverKeydown"
       />
     </label>
     <div class="quick-search-scopes" role="group" :aria-label="t('搜索范围')">

@@ -294,6 +294,12 @@ function clearSearch() {
   if (state.query) queueSearch("");
   searchInput.value?.focus();
 }
+function clearFilters() {
+  clearTimeout(searchTimer);
+  searchText.value = "";
+  props.store.search("", "");
+  searchInput.value?.focus();
+}
 onUnmounted(() => clearTimeout(searchTimer));
 /** The window's Ctrl/Cmd+F lands here, the way it lands on the settings
  * search when the reader is on that page: a page that has a box of its own
@@ -393,12 +399,6 @@ function favoriteMenu(event: MouseEvent, item: FavoriteSummary) {
 
 const dragging = ref("");
 const dragOver = ref("");
-
-/** Touch and other coarse pointers cannot start an HTML5 drag, so a phone or
- * a tablet gets the arrows the legacy panel gave them instead. */
-const coarse = ref(
-  typeof window !== "undefined" && !!window.matchMedia
-    && window.matchMedia("(pointer: coarse)").matches);
 
 function dragStart(event: DragEvent, item: FavoriteSummary) {
   if (busy.value) { event.preventDefault(); return; }
@@ -523,18 +523,14 @@ function report(saved: boolean) {
                  menu keeps both — the row is still the thing they act on — and
                  the button beside it is the way in that can be seen. -->
             <div v-for="group in state.groups" :key="group" class="group-line">
-              <button class="group-row" :class="{ active: state.group === group }" :disabled="busy"
+              <button v-if="renaming !== group" class="group-row" :class="{ active: state.group === group }" :disabled="busy"
                 @click="selectGroup(group)" @contextmenu.prevent="groupMenu($event, group)">
-                <template v-if="renaming === group">
-                  <input :ref="setRenameInput" class="group-input" :aria-label="t('重命名分组 {name}', { name: group })"
-                    :value="renameValue" maxlength="128" @click.stop @input="renameValue = ($event.target as HTMLInputElement).value"
-                    @keydown.enter="saveRename" @keydown.escape="cancelRename" @blur="saveRename" />
-                </template>
-                <template v-else>
-                  <span class="group-name">{{ group }}</span>
-                  <span class="group-count">{{ state.groupCounts[group] ?? 0 }}</span>
-                </template>
+                <span class="group-name">{{ group }}</span>
+                <span class="group-count">{{ state.groupCounts[group] ?? 0 }}</span>
               </button>
+              <input v-else :ref="setRenameInput" class="group-input" :aria-label="t('重命名分组 {name}', { name: group })"
+                :value="renameValue" maxlength="128" @input="renameValue = ($event.target as HTMLInputElement).value"
+                @keydown.enter="saveRename" @keydown.escape="cancelRename" @blur="saveRename" />
               <button v-if="renaming !== group" class="group-more" type="button"
                 :aria-label="t('分组操作 {name}', { name: group })" :title="t('重命名或删除分组')"
                 :disabled="busy" @click="groupMenu($event, group)"><MoreHorizontal :size="15" /></button>
@@ -548,11 +544,15 @@ function report(saved: boolean) {
             <!-- Loading and empty are different states that used to share this
                  one box; the loading half gets a sentence and no button, and
                  the empty half says what a favourite is and how to make one. -->
-            <EmptyState v-if="!state.items.length" :icon="Star"
-              :title="state.loading ? t('正在读取收藏') : t('暂无收藏')"
-              :description="state.loading ? '' : t('收藏是长期保存的片段：在历史记录里点星标存一条，或者在这里直接写一条。')"
-              :action="state.loading ? '' : t('新建收藏')" :disabled="busy"
-              @action="editHere(store.create)" />
+            <EmptyState v-if="state.loading && !state.items.length" size="inset" loading
+              :title="t('正在读取收藏…')" />
+            <EmptyState v-else-if="!state.items.length" :icon="Star" size="inset"
+              :title="state.libraryTotal ? t('没有符合当前筛选条件的收藏') : t('暂无收藏')"
+              :description="state.libraryTotal
+                ? (state.query ? t('没有找到“{query}”', { query: state.query }) : t('换个分组或清除筛选条件试试。'))
+                : t('收藏是长期保存的片段：在历史记录里点星标存一条，或者在这里直接写一条。')"
+              :action="state.libraryTotal ? t('清除筛选') : t('新建收藏')" :disabled="busy"
+              @action="state.libraryTotal ? clearFilters() : editHere(store.create)" />
             <article v-for="(item, index) in state.items" :key="item.id" class="favorite-row"
               :class="{ selected: state.selectedId === item.id, dragging: dragging === item.id, 'drag-over': dragOver === item.id,
                 picking: state.selecting, picked: state.selected.includes(item.id) }"
@@ -577,12 +577,11 @@ function report(saved: boolean) {
                      follow it — the editor's own 位置 field, spelled out in the
                      middle of a list that already shows the order by being in it,
                      and reading as a mystery to anyone who had not opened the
-                     editor.  Placement is what the handle and, on a touch screen,
-                     the arrows are for. -->
+                     editor.  Placement is what the handle and the arrow buttons are for. -->
                 <span class="note">{{ item.group || t('未分组') }}<template v-if="item.created"> · {{ shortTime(item.created) }}</template></span></div>
-              <div v-if="coarse && !state.selecting" class="row-step">
-                <button class="icon-button" :aria-label="t('上移')" :title="t('上移')" :disabled="busy || index === 0" @click="step(index, -1)"><ChevronUp :size="16" /></button>
-                <button class="icon-button" :aria-label="t('下移')" :title="t('下移')" :disabled="busy || index === state.items.length - 1" @click="step(index, 1)"><ChevronDown :size="16" /></button>
+              <div v-if="!state.selecting" class="row-step">
+                <button type="button" class="icon-button" :aria-label="t('上移')" :title="t('上移')" :disabled="busy || index === 0" @click="step(index, -1)"><ChevronUp :size="16" /></button>
+                <button type="button" class="icon-button" :aria-label="t('下移')" :title="t('下移')" :disabled="busy || index === state.items.length - 1" @click="step(index, 1)"><ChevronDown :size="16" /></button>
               </div>
               <div v-if="!state.selecting" class="row-actions">
                 <button class="icon-button" :aria-label="t('编辑收藏 {title}', { title: favoriteTitle(item) })" :title="t('编辑收藏')" :disabled="busy" @click="editHere(() => props.store.open(item.id))"><Pencil :size="17" /></button>
@@ -637,8 +636,7 @@ function report(saved: boolean) {
                  the three things a favourite is (title, group, content), and a
                  zero-based counter sitting between 分组 and 内容 read as a fourth
                  fact the reader had to decide about.  Placement is what the
-                 handle and, on a touch screen, the arrows are for; the number is
-                 what they write.  See U62. -->
+                 handle and arrow buttons write.  See U62. -->
             <details v-if="state.selectedId" class="editor-advanced">
               <summary>{{ t("高级") }}</summary>
               <p class="note">{{ t("位置是从 0 开始的排序号：数字小的排在前面。拖动列表里的手柄会改写它。") }}</p>

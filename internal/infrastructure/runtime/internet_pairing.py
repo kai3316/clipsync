@@ -7,9 +7,11 @@ Clipboard delivery is intentionally supplied by the runtime callbacks.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from internal.application.errors import ApplicationError
+from internal.protocol.clipboard_limits import configured_clipboard_limit
 from internal.transport.relay import (
     decode_netpair_code,
     generate_netpair_code,
@@ -69,8 +71,10 @@ def is_provisional_key(peer_id) -> bool:
     """
     from internal.transport.relay import NETPAIR_ALPHABET
 
-    return isinstance(peer_id, str) and len(peer_id) == 4 and all(
-        c in NETPAIR_ALPHABET for c in peer_id
+    return (
+        isinstance(peer_id, str)
+        and len(peer_id) == 4
+        and all(c in NETPAIR_ALPHABET for c in peer_id)
     )
 
 
@@ -83,9 +87,7 @@ def is_provisional_owner(owner) -> bool:
     sender's real id.  A real 12-hex device id matches neither shape, which is
     what separates a confirmed channel from a pairing still in flight.
     """
-    return isinstance(owner, str) and (
-        owner.startswith("pending:") or is_provisional_key(owner)
-    )
+    return isinstance(owner, str) and (owner.startswith("pending:") or is_provisional_key(owner))
 
 
 class InternetPairingService:
@@ -145,6 +147,8 @@ class InternetPairingService:
         # while we feed a confirmation reply / password-change hello to a peer.
         # See ``_schedule_hello`` and ``tick``.
         self._hellos: dict[str, dict] = {}
+        self._hellos_lock = threading.RLock()
+        self._state_lock = threading.RLock()
         # Peers that have sent a frame under the channel's *agreed* key (or any
         # frame we could decrypt at all): from that moment their code-keyed
         # ordinary frames are refused again (``accepts_code_key``).
@@ -162,7 +166,6 @@ class InternetPairingService:
         # hello out on that first look would ignore the backoff it was started
         # with.  Afterwards, False→True is the retransmission trigger.
         self._relay_online_seen: bool | None = None
-
 
     def attach_relay(self, relay):
         self.relay = relay
@@ -255,9 +258,7 @@ class InternetPairingService:
         maintenance tick, and doing it from a read would make ``channels()``
         re-enter itself.
         """
-        merged = {
-            f"pending:{code}": secret for code, secret in self._live_pending().items()
-        }
+        merged = {f"pending:{code}": secret for code, secret in self._live_pending().items()}
         merged.update(dict(self.config.netpair_secrets or {}))
         return merged
 
@@ -493,9 +494,7 @@ class InternetPairingService:
         if enrolled:
             my_secret = self.ensure_relay_secret()
             for _pid, peer_secret in enrolled:
-                channels[derive_topic(my_secret, peer_secret)] = derive_key(
-                    my_secret, peer_secret
-                )
+                channels[derive_topic(my_secret, peer_secret)] = derive_key(my_secret, peer_secret)
         return channels
 
     def topic_identity(self, topic: str) -> str | None:
@@ -712,9 +711,7 @@ class InternetPairingService:
         where the peer's identity is pinned by a certificate rather than by a
         key both ends already share.
         """
-        if self.send_enroll is None or not getattr(
-            self.config, "internet_sync_enabled", False
-        ):
+        if self.send_enroll is None or not getattr(self.config, "internet_sync_enabled", False):
             return False
         if peer_id in (getattr(self.config, "relay_unpaired_peers", None) or ()):
             # The user ended this device's internet pairing.  Its LAN pairing
@@ -729,9 +726,7 @@ class InternetPairingService:
         try:
             sent = bool(self.send_enroll(peer_id, payload))
         except Exception:
-            logger.warning(
-                "relay enroll to %s failed", str(peer_id)[:12], exc_info=True
-            )
+            logger.warning("relay enroll to %s failed", str(peer_id)[:12], exc_info=True)
             return False
         if sent:
             self._enrolled.add(peer_id)
@@ -849,9 +844,7 @@ class InternetPairingService:
         # there half-done forever — the user would see a paired device that
         # never syncs.  Refuse instead of writing it.
         if self.relay is None or getattr(self.relay, "state", "online") != "online":
-            raise ApplicationError(
-                "RELAY_OFFLINE", "Relay is not connected", retryable=True
-            )
+            raise ApplicationError("RELAY_OFFLINE", "Relay is not connected", retryable=True)
         now = time.time()
         self.config.netpair_secrets[peer_id] = secret
         # The age of an existing wait is not reset by entering the same code
@@ -883,9 +876,7 @@ class InternetPairingService:
                     "netpair enter: rolling back an undeliverable wait failed",
                     exc_info=True,
                 )
-            raise ApplicationError(
-                "RELAY_OFFLINE", "Relay is not connected", retryable=True
-            )
+            raise ApplicationError("RELAY_OFFLINE", "Relay is not connected", retryable=True)
         # Only the first half is done: the partner's reply is what turns this
         # tag-keyed entry into a device.  The caller reports the wait rather
         # than a success, because at this instant the pairing does not exist
@@ -916,13 +907,18 @@ class InternetPairingService:
 
         topic = netpair_topic(secret)
         frame = encode_frame(
-            {"msg_type": "netpair_hello", "peer_id": target_peer_id,
-             # The public half of our key-agreement key.  This frame is the
-             # only place it is ever published, and it is what the peer needs
-             # to derive the channel key that this frame itself cannot be
-             # protected by.
-             "dh_pub": self.netpair_public_key(),
-             "device_name": getattr(self.config, "device_name", "") or "", "ts": time.time()},
+            {
+                "msg_type": "netpair_hello",
+                "peer_id": target_peer_id,
+                # The public half of our key-agreement key.  This frame is the
+                # only place it is ever published, and it is what the peer needs
+                # to derive the channel key that this frame itself cannot be
+                # protected by.
+                "dh_pub": self.netpair_public_key(),
+                "device_name": getattr(self.config, "device_name", "") or "",
+                "max_clip": configured_clipboard_limit(self.config),
+                "ts": time.time(),
+            },
             source_device=self.config.device_id,
         )
         # The code-derived key, and only it.  This frame is the handshake: it
@@ -955,36 +951,39 @@ class InternetPairingService:
         peer arrives — that is the proof it is on the channel.
         """
         now = time.time() if now is None else now
-        self._hellos[target] = {
-            "secret": secret,
-            "role": role,
-            "attempts": 1,
-            "next_at": now + HELLO_BACKOFF[0],
-            "deadline": now + timeout,
-            "created_at": now,
-        }
+        with self._hellos_lock:
+            self._hellos[target] = {
+                "secret": secret,
+                "role": role,
+                "attempts": 1,
+                "next_at": now + HELLO_BACKOFF[0],
+                "deadline": now + timeout,
+                "created_at": now,
+            }
 
     def _forget_hello(self, target):
-        self._hellos.pop(target, None)
+        with self._hellos_lock:
+            self._hellos.pop(target, None)
 
     def _ack_hellos(self, peer_id):
         """A frame arrived from *peer_id*: the hello it was owed has landed."""
         if not isinstance(peer_id, str):
             return
-        for target in [
-            key
-            for key, state in self._hellos.items()
-            if key == peer_id or state.get("role") == "enter"
-        ]:
-            # An enter wait is not settled by just any frame — the hello it waits
-            # for is the one that re-keys the tag, and that is handled where the
-            # wait is expired or the tag disappears.
-            if self._hellos[target].get("role") == "enter":
-                if target in (self.config.netpair_secrets or {}):
+        with self._hellos_lock:
+            for target in [
+                key
+                for key, state in self._hellos.items()
+                if key == peer_id or state.get("role") == "enter"
+            ]:
+                state = self._hellos.get(target)
+                if state is None:
+                    continue
+                # An enter wait is not settled by just any frame — the hello it waits
+                # for is the one that re-keys the tag, and that is handled where the
+                # wait is expired or the tag disappears.
+                if state.get("role") == "enter" and target in (self.config.netpair_secrets or {}):
                     continue
                 self._hellos.pop(target, None)
-                continue
-            self._hellos.pop(target, None)
 
     def tick(self, now=None) -> list[dict]:
         """Maintenance pass; returns the user-visible events it produced.
@@ -1022,28 +1021,38 @@ class InternetPairingService:
         """Retransmit every outstanding hello on its backoff schedule."""
         events = []
         secrets = self.config.netpair_secrets or {}
-        for target, state in list(self._hellos.items()):
-            role = state.get("role")
-            if role == "enter" and target not in secrets:
-                # The wait ended (the tag was confirmed, cancelled or expired).
-                self._hellos.pop(target, None)
-                continue
-            if role in ("confirm", "refresh") and target not in secrets:
-                self._hellos.pop(target, None)
-                continue
-            if now >= state.get("deadline", 0):
-                # The reply is worth re-sending only for a bounded time; after
-                # that the pairing stands on our side and the peer's own hello
-                # retry is what re-drives it.
-                self._hellos.pop(target, None)
-                continue
-            if now < state.get("next_at", 0) and not came_online:
-                continue
-            sent = self._publish_hello(target, state.get("secret", ""), qos=1)
-            attempts = int(state.get("attempts", 0)) + 1
-            state["attempts"] = attempts
-            step = HELLO_BACKOFF[min(attempts - 1, len(HELLO_BACKOFF) - 1)]
-            state["next_at"] = now + step
+        with self._hellos_lock:
+            targets = list(self._hellos)
+        for target in targets:
+            with self._hellos_lock:
+                state = self._hellos.get(target)
+                if state is None:
+                    continue
+                role = state.get("role")
+                if role == "enter" and target not in secrets:
+                    # The wait ended (the tag was confirmed, cancelled or expired).
+                    self._hellos.pop(target, None)
+                    continue
+                if role in ("confirm", "refresh") and target not in secrets:
+                    self._hellos.pop(target, None)
+                    continue
+                if now >= state.get("deadline", 0):
+                    # The reply is worth re-sending only for a bounded time; after
+                    # that the pairing stands on our side and the peer's own hello
+                    # retry is what re-drives it.
+                    self._hellos.pop(target, None)
+                    continue
+                if now < state.get("next_at", 0) and not came_online:
+                    continue
+                secret = state.get("secret", "")
+            sent = self._publish_hello(target, secret, qos=1)
+            with self._hellos_lock:
+                if self._hellos.get(target) is not state:
+                    continue
+                attempts = int(state.get("attempts", 0)) + 1
+                state["attempts"] = attempts
+                step = HELLO_BACKOFF[min(attempts - 1, len(HELLO_BACKOFF) - 1)]
+                state["next_at"] = now + step
             if not sent and role == "enter":
                 # A refusal is not the end of the wait: the relay may be back
                 # before the deadline, and the tick is what keeps trying.  The
@@ -1065,19 +1074,17 @@ class InternetPairingService:
                 self._waiting_since.pop(tag, None)
                 self._forget_hello(tag)
         now = time.time() if now is None else now
-        for tag in [
-            pid for pid in secrets if is_provisional_key(pid)
-        ]:
+        for tag in [pid for pid in secrets if is_provisional_key(pid)]:
             since = self._waiting_since.get(tag)
             if since is None:
                 # Resumed after a restart: the clock this wait started on died
                 # with the process, so give it the same window from now.
                 since = now
                 self._waiting_since[tag] = since
-                if tag not in self._hellos:
-                    self._schedule_hello(
-                        tag, secrets[tag], "enter", WAIT_TIMEOUT, now=now
-                    )
+                with self._hellos_lock:
+                    has_hello = tag in self._hellos
+                if not has_hello:
+                    self._schedule_hello(tag, secrets[tag], "enter", WAIT_TIMEOUT, now=now)
             deadline = since + WAIT_TIMEOUT
             if now < deadline:
                 continue
@@ -1200,6 +1207,10 @@ class InternetPairingService:
             logger.debug("netpair channel refresh failed", exc_info=True)
 
     def handle_hello(self, source_device, incoming_tag, name="", topic="", dh_pub=""):
+        with self._state_lock:
+            return self._handle_hello(source_device, incoming_tag, name, topic, dh_pub)
+
+    def _handle_hello(self, source_device, incoming_tag, name="", topic="", dh_pub=""):
         """One ``netpair_hello`` off the relay, resolved into a pairing step.
 
         Two halves, told apart by the identity the hello addresses rather than
@@ -1290,13 +1301,17 @@ class InternetPairingService:
             return ignored
         if not pinned and not provisional and not dh_pub_valid and role != "enterer":
             return ignored
+        current_owner, current_secret = self._channel_for_topic(topic)
+        if (current_owner, current_secret) != (owner, secret):
+            return ignored
         # Accepted from here on: only now is state allowed to change.
         if role == "generator":
             # The code has been answered: retire it, or a second device could
             # enter the same code and pair as well.
             records = self._pending_records()
             for code in [
-                c for c, record in records.items()
+                c
+                for c, record in records.items()
                 if isinstance(record, dict) and record.get("secret") == secret
             ]:
                 records.pop(code, None)
@@ -1534,11 +1549,12 @@ class InternetPairingService:
         fixes that; a pairing still waiting has no partner to tell yet, so it is
         dropped locally, which is exactly what cancelling the wait means.
         """
-        if peer_id not in (self.config.netpair_secrets or {}):
-            raise ApplicationError("NOT_FOUND", "Internet peer not found")
-        self._publish_unpair_notice(peer_id)
-        self._drop_state(peer_id)
-        self._save()
+        with self._state_lock:
+            if peer_id not in (self.config.netpair_secrets or {}):
+                raise ApplicationError("NOT_FOUND", "Internet peer not found")
+            self._publish_unpair_notice(peer_id)
+            self._drop_state(peer_id)
+            self._save()
         return {"ok": True}
 
     def interrupt_waiting(self, peer_id) -> bool:
@@ -1548,12 +1564,13 @@ class InternetPairingService:
         a real peer would raise: the panel's Cancel button is clicking on a row
         the peers list does not contain.
         """
-        if not is_provisional_key(peer_id) or peer_id not in (
-            self.config.netpair_secrets or {}
-        ):
-            return False
-        self._drop_state(peer_id)
-        self._save()
+        with self._state_lock:
+            if not is_provisional_key(peer_id) or peer_id not in (
+                self.config.netpair_secrets or {}
+            ):
+                return False
+            self._drop_state(peer_id)
+            self._save()
         return True
 
     def handle_unpair_notice(self, peer_id) -> dict | None:
@@ -1563,20 +1580,17 @@ class InternetPairingService:
         publishes the panel event and refreshes the device list), or None when
         there was nothing of that id to drop.
         """
-        if not isinstance(peer_id, str) or peer_id not in (
-            self.config.netpair_secrets or {}
-        ):
-            return None
-        name = self._names.get(peer_id, "") or (
-            getattr(self.config, "netpair_names", None) or {}
-        ).get(peer_id, "")
-        self._drop_state(peer_id)
-        try:
-            self._save()
-        except Exception:
-            logger.warning(
-                "netpair unpair notice: saving the removal failed", exc_info=True
-            )
+        with self._state_lock:
+            if not isinstance(peer_id, str) or peer_id not in (self.config.netpair_secrets or {}):
+                return None
+            name = self._names.get(peer_id, "") or (
+                getattr(self.config, "netpair_names", None) or {}
+            ).get(peer_id, "")
+            self._drop_state(peer_id)
+            try:
+                self._save()
+            except Exception:
+                logger.warning("netpair unpair notice: saving the removal failed", exc_info=True)
         return {"peer_id": peer_id, "name": name}
 
     def _publish_unpair_notice(self, peer_id) -> bool:
@@ -1659,7 +1673,7 @@ class InternetPairingService:
         # Which is also how a pairing that is still waiting is called off: its
         # key is the provisional tag, and dropping it is what ends the wait.
         self._waiting_since.pop(peer_id, None)
-        self._hellos.pop(peer_id, None)
+        self._forget_hello(peer_id)
         self._session_seen.discard(peer_id)
         self._code_key_until.pop(peer_id, None)
         self._decrypt_failures.pop(peer_id, None)

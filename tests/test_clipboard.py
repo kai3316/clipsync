@@ -93,6 +93,291 @@ def test_write_atomic_invalid_utf8_file_data_falls_back(monkeypatch):
     assert darwin._ClipboardWriter()._write_atomic(content) is False
 
 
+@pytest.mark.parametrize("accepted", [False, True])
+def test_macos_bridge_returns_the_pasteboard_set_result(monkeypatch, accepted):
+    class Sender:
+        def __call__(self, target, selector, *args):
+            if selector == b"setData:forType:":
+                return int(accepted)
+            return 1
+
+    class ObjC:
+        def __init__(self):
+            self.objc_msgSend = Sender()
+
+        def objc_getClass(self, name):
+            return name
+
+        def sel_registerName(self, name):
+            return name
+
+    monkeypatch.setattr(darwin, "_init_nspasteboard", lambda: (ObjC(), object()))
+
+    assert darwin._pb_set_data_for_type(b"public.utf8-plain-text", b"hello") is accepted
+
+
+def test_macos_atomic_write_reports_a_refused_format(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    content = ClipboardContent(
+        types={ContentType.TEXT: b"hello", ContentType.HTML: b"<b>hello</b>"}
+    )
+    attempted = []
+    monkeypatch.setattr(darwin, "_init_nspasteboard", lambda: (object(), object()))
+    monkeypatch.setattr(darwin, "_pb_clear_contents", lambda: True)
+
+    def set_data(uti, data):
+        attempted.append(uti)
+        return uti != b"public.html"
+
+    monkeypatch.setattr(darwin, "_pb_set_data_for_type", set_data)
+
+    assert writer._write_atomic(content) is False
+    assert attempted == [b"public.utf8-plain-text", b"public.html"]
+
+
+@pytest.mark.parametrize(
+    ("method", "data"),
+    [
+        ("_set_text", b"hello"),
+        ("_set_html", b"<b>hello</b>"),
+        ("_set_rtf", b"{\\rtf1 hello}"),
+        ("_set_files", b"/tmp/hello.txt"),
+        ("_set_url", b"https://example.com"),
+    ],
+)
+def test_macos_fallback_setters_report_subprocess_failure(monkeypatch, method, data):
+    monkeypatch.setattr(
+        darwin.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1),
+    )
+
+    assert getattr(darwin._ClipboardWriter(), method)(data) is False
+
+
+def test_macos_fallback_reports_subprocess_failure(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    monkeypatch.setattr(
+        darwin.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1),
+    )
+
+    assert writer.write(ClipboardContent(types={ContentType.TEXT: b"hello"})) is False
+
+
+def test_macos_fallback_requires_every_supported_format_to_land(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    calls = []
+
+    def set_html(data):
+        calls.append(ContentType.HTML)
+        return False
+
+    def set_text(data):
+        calls.append(ContentType.TEXT)
+        return True
+
+    monkeypatch.setattr(writer, "_set_html", set_html)
+    monkeypatch.setattr(writer, "_set_text", set_text)
+    content = ClipboardContent(
+        types={ContentType.HTML: b"<b>hello</b>", ContentType.TEXT: b"hello"}
+    )
+
+    assert writer.write(content) is False
+    assert calls == [ContentType.HTML, ContentType.TEXT]
+
+
+def test_macos_fallback_keeps_text_last_and_reports_all_success(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    calls = []
+
+    def succeed(fmt_type):
+        def setter(data):
+            calls.append(fmt_type)
+            return True
+
+        return setter
+
+    monkeypatch.setattr(writer, "_set_html", succeed(ContentType.HTML))
+    monkeypatch.setattr(writer, "_set_text", succeed(ContentType.TEXT))
+    content = ClipboardContent(
+        types={ContentType.TEXT: b"hello", ContentType.HTML: b"<b>hello</b>"}
+    )
+
+    assert writer.write(content) is True
+    assert calls == [ContentType.HTML, ContentType.TEXT]
+
+
+def test_macos_fallback_rejects_unsupported_and_empty_content(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    monkeypatch.setattr(writer, "_set_text", lambda data: True)
+
+    assert writer.write(ClipboardContent(types={})) is False
+    assert writer.write(ClipboardContent(types={"UNSUPPORTED": b"data"})) is False
+
+
+def test_rich_paste_reports_a_refused_clipboard_write(monkeypatch):
+    import base64
+    import json
+
+    from internal.clipboard import platform
+    from internal.web.api.history import paste_rich
+
+    class History:
+        incremented = []
+
+        def find_by_id(self, entry_id):
+            return 0, {
+                "entry_id": entry_id,
+                "types": {"TEXT": base64.b64encode(b"hello").decode("ascii")},
+            }
+
+        def increment_paste(self, entry_id):
+            self.incremented.append(entry_id)
+
+    class Writer:
+        def write(self, content):
+            return False
+
+    history = History()
+    reset_calls = []
+    monkeypatch.setattr(platform, "create_writer", lambda: Writer())
+
+    result, status = paste_rich(
+        json.dumps({"entry_id": "h1"}).encode(),
+        history,
+        on_reset_dedup=lambda: reset_calls.append(1),
+    )
+
+    assert status == 500
+    assert result == {"ok": False, "error": "clipboard write failed"}
+    assert history.incremented == []
+    assert reset_calls == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
+def test_windows_write_reports_a_refused_format(monkeypatch):
+    from internal.clipboard import clipboard_windows as win
+
+    writer = win._ClipboardWriter()
+    monkeypatch.setattr(win.user32, "OpenClipboard", lambda hwnd: 1)
+    monkeypatch.setattr(win.user32, "EmptyClipboard", lambda: 1)
+    monkeypatch.setattr(win.user32, "CloseClipboard", lambda: 1)
+    monkeypatch.setattr(writer, "_set_text", lambda data: False)
+
+    assert writer.write(ClipboardContent(types={ContentType.TEXT: b"hello"})) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
+def test_windows_empty_clipboard_failure_aborts_the_write(monkeypatch):
+    from internal.clipboard import clipboard_windows as win
+
+    writer = win._ClipboardWriter()
+    called = []
+    monkeypatch.setattr(win.user32, "OpenClipboard", lambda hwnd: 1)
+    monkeypatch.setattr(win.user32, "EmptyClipboard", lambda: 0)
+    monkeypatch.setattr(win.user32, "CloseClipboard", lambda: 1)
+    monkeypatch.setattr(writer, "_set_text", lambda data: called.append(data))
+
+    assert writer.write(ClipboardContent(types={ContentType.TEXT: b"hello"})) is False
+    assert called == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
+def test_windows_global_format_failure_frees_the_block(monkeypatch):
+    from internal.clipboard import clipboard_windows as win
+
+    writer = win._ClipboardWriter()
+    freed = []
+    monkeypatch.setattr(win.kernel32, "GlobalAlloc", lambda flags, size: 1)
+    monkeypatch.setattr(win.kernel32, "GlobalLock", lambda handle: 2)
+    monkeypatch.setattr(win.kernel32, "GlobalUnlock", lambda handle: 1)
+    monkeypatch.setattr(win.kernel32, "GlobalFree", freed.append)
+    monkeypatch.setattr(win.user32, "SetClipboardData", lambda fmt, handle: 0)
+    monkeypatch.setattr(win.ctypes, "memmove", lambda dst, src, size: None)
+
+    assert writer._set_global_format(win.CF_HTML, b"html") is False
+    assert freed == [1]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
+def test_windows_global_format_success_transfers_ownership(monkeypatch):
+    from internal.clipboard import clipboard_windows as win
+
+    writer = win._ClipboardWriter()
+    freed = []
+    monkeypatch.setattr(win.kernel32, "GlobalAlloc", lambda flags, size: 1)
+    monkeypatch.setattr(win.kernel32, "GlobalLock", lambda handle: 2)
+    monkeypatch.setattr(win.kernel32, "GlobalUnlock", lambda handle: 1)
+    monkeypatch.setattr(win.kernel32, "GlobalFree", freed.append)
+    monkeypatch.setattr(win.user32, "SetClipboardData", lambda fmt, handle: 1)
+    monkeypatch.setattr(win.ctypes, "memmove", lambda dst, src, size: None)
+
+    assert writer._set_global_format(win.CF_HTML, b"html") is True
+    assert freed == []
+
+
+def _assert_cf_html_fragment(cf_html, expected_fragment):
+    parts = cf_html.split(b"\r\n", 5)
+    header = b"\r\n".join(parts[:5])
+    body = parts[5]
+    offsets = {
+        key.decode("ascii"): int(value)
+        for key, value in (line.split(b":", 1) for line in header.split(b"\r\n")[1:])
+    }
+    assert offsets["StartHTML"] == len(header) + 2
+    assert cf_html[offsets["StartHTML"] :] == body
+    assert offsets["EndHTML"] == offsets["StartHTML"] + len(body)
+    assert cf_html[offsets["StartFragment"] : offsets["EndFragment"]] == expected_fragment.encode(
+        "utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "prefix<!--StartFragment--><b>café</b>",
+        "<!--EndFragment-->前<!--StartFragment-->後",
+        "<!--StartFragment--><!--StartFragment--><b>café</b><!--EndFragment-->",
+        "<!--StartFragment--><b>café</b><!--EndFragment--><!--EndFragment-->",
+        "<!--StartFragment--><!--StartFragment--><b>café</b><!--EndFragment--><!--EndFragment-->",
+    ],
+    ids=["missing-end", "reversed", "duplicate-start", "duplicate-end", "duplicate-both"],
+)
+def test_windows_cf_html_wraps_entire_html_when_markers_are_invalid(html):
+    from internal.clipboard import clipboard_windows as win
+
+    cf_html = win._ClipboardWriter._build_cf_html(html.encode("utf-8"))
+
+    wrapped = f"<!--StartFragment-->{html}<!--EndFragment-->"
+    _assert_cf_html_fragment(cf_html, html)
+    assert cf_html.endswith(("<html><body>\r\n" + wrapped + "\r\n</body></html>").encode("utf-8"))
+
+
+def test_windows_cf_html_preserves_valid_markers_and_byte_offsets():
+    from internal.clipboard import clipboard_windows as win
+
+    html = "前<!--StartFragment--><b>café 漢字</b><!--EndFragment-->後"
+    cf_html = win._ClipboardWriter._build_cf_html(html.encode("utf-8"))
+
+    _assert_cf_html_fragment(cf_html, "<b>café 漢字</b>")
+    assert cf_html.endswith(("<html><body>\r\n" + html + "\r\n</body></html>").encode("utf-8"))
+
+
+def test_windows_cf_html_wraps_raw_unicode_content():
+    from internal.clipboard import clipboard_windows as win
+
+    html = "<p>café 漢字</p>"
+    cf_html = win._ClipboardWriter._build_cf_html(html.encode("utf-8"))
+
+    _assert_cf_html_fragment(cf_html, html)
+
+
 # ── #2 image_fmt exposed through storage and web API ──────────────────
 
 
@@ -141,20 +426,26 @@ def test_preview_names_a_link_and_a_file_instead_of_nothing(tmp_path):
     """
     path = str(tmp_path / "history.db")
     db = ClipboardHistoryDB(storage_path=path, max_entries=50)
-    db.add(ClipboardContent(
-        types={ContentType.URL: b"https://example.com/docs/install"},
-        timestamp=1000.0,
-    ))
-    db.add(ClipboardContent(
-        types={ContentType.FILE: b"C:/Users/me/Desktop/report.pdf"},
-        timestamp=1001.0,
-    ))
+    db.add(
+        ClipboardContent(
+            types={ContentType.URL: b"https://example.com/docs/install"},
+            timestamp=1000.0,
+        )
+    )
+    db.add(
+        ClipboardContent(
+            types={ContentType.FILE: b"C:/Users/me/Desktop/report.pdf"},
+            timestamp=1001.0,
+        )
+    )
     # The stored file payload is a newline-separated path list on every platform.
     three = "\n".join(f"C:/x/f{i}.txt" for i in range(3))
-    db.add(ClipboardContent(
-        types={ContentType.FILE: three.encode("utf-8")},
-        timestamp=1002.0,
-    ))
+    db.add(
+        ClipboardContent(
+            types={ContentType.FILE: three.encode("utf-8")},
+            timestamp=1002.0,
+        )
+    )
 
     # Newest first, which is the order the history list draws them in.
     previews = [entry["text_preview"] for entry in db.get_all()]
@@ -443,9 +734,12 @@ def test_windows_write_keeps_a_peers_non_utf8_text(monkeypatch):
 
     written = {}
     writer = win._ClipboardWriter()
-    monkeypatch.setattr(
-        writer, "_set_global_format", lambda fmt, data: written.setdefault(fmt, data)
-    )
+
+    def capture(fmt, data):
+        written.setdefault(fmt, data)
+        return True
+
+    monkeypatch.setattr(writer, "_set_global_format", capture)
     writer._set_text(GBK_NAME.encode("gbk"))
 
     wide = written[win.CF_UNICODETEXT].decode("utf-16-le").rstrip("\x00")
@@ -707,6 +1001,7 @@ def test_a_file_clip_reads_as_a_file_row_not_as_its_own_name(tmp_path):
 
 # ── The NSPasteboard bridge's failure cache ───────────────────────────────────
 
+
 @pytest.fixture
 def bridge(monkeypatch):
     """A bridge that cannot be built, with its clock and its log under the test's hand.
@@ -784,6 +1079,7 @@ def test_each_cooldown_logs_again(bridge, caplog):
 
 # ── The hash fallback's cost per poll ─────────────────────────────────────────
 
+
 def test_the_hash_fallback_hashes_once_per_poll(monkeypatch):
     """Two hashes per poll is four `pbpaste` spawns; one is two.
 
@@ -859,6 +1155,7 @@ def test_an_empty_clipboard_does_not_fire(monkeypatch):
 
 
 # ── File capture: the two causes of "the peer only gets the name" ─────────────
+
 
 def test_appkit_is_loaded_before_its_classes_are_asked_for(monkeypatch):
     """The fix for the user's report.

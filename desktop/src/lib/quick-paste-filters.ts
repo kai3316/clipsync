@@ -3,9 +3,9 @@ import type { HistoryItem } from "../api/types";
 /** How the host orders the overlay's one page of rows. */
 export type PasteSort = "newest" | "oldest";
 
-/** How far back the panel shows rows.  The host still sends its 20 newest (or
- *  oldest); these narrow them on this side, because "today" is a calendar
- *  question the sidecar does not have a clock for in the history query. */
+/** How far back the panel shows rows.  The host sends pages newest (or oldest)
+ *  first; these narrow the loaded rows on this side, because "today" is a
+ *  calendar question the sidecar does not have a clock for in the history query. */
 export type PasteTimeFilter = "all" | "hour" | "today" | "week";
 
 /** Which machine a clip came from: `all`, `local` (this machine), or a
@@ -60,6 +60,29 @@ export function filterPasteRows(
   return items.filter((item) =>
     matchesPasteTime(item.timestamp, filters.time, now)
     && matchesPasteDevice(item, filters.device));
+}
+
+/** Adjacent copies of the same content as one display row.
+ *
+ *  The host's `content_key` hashes the actual text, image bytes or file list, so
+ *  identical previews are not enough to merge different pictures or files.  An
+ *  older host has no key; only an untruncated text preview is safe to use there.
+ *  Missing keys break a run, and non-adjacent repeats stay visible. */
+export function collapseAdjacentDuplicates(items: HistoryItem[]): HistoryItem[] {
+  const visible: HistoryItem[] = [];
+  let previous = "";
+  for (const item of items) {
+    let key = String(item.content_key || "").trim();
+    const type = String(item.content_type || "").toUpperCase();
+    if (item.content_key == null && ["TEXT", "HTML", "RTF", "URL"].includes(type)) {
+      const preview = String(item.preview || "");
+      if (preview && preview.length < 200) key = `text:${preview}`;
+    }
+    if (key && key === previous) continue;
+    visible.push(item);
+    previous = key;
+  }
+  return visible;
 }
 
 /** One device entry for the filter, as the component draws it. */

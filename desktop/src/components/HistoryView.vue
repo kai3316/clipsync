@@ -131,7 +131,7 @@ function typeLine(item: HistoryItem) {
 const historyGroups = computed(() => {
   const groups: { stamp: string; key: string; label: string; rows: { item: HistoryItem; index: number }[] }[] = [];
   let index = 0;
-  for (const item of state.history as HistoryItem[]) {
+  for (const item of store.visibleHistory.value as HistoryItem[]) {
     const date = new Date(item.timestamp * 1000);
     const stamp = isNaN(date.getTime()) ? "unknown" : `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
     const label = isNaN(date.getTime()) ? "" : dayLabel(item.timestamp);
@@ -314,9 +314,9 @@ async function loadRowThumb(item: HistoryItem) {
   }
 }
 watch(
-  () => state.history.map((item) => `${item.id}:${item.timestamp}`).join("|"),
+  () => store.visibleHistory.value.map((item) => `${item.id}:${item.timestamp}`).join("|"),
   () => {
-    for (const item of state.history) {
+    for (const item of store.visibleHistory.value) {
       if (isImageItem(item)) void loadRowThumb(item);
     }
   },
@@ -454,9 +454,9 @@ function hidePreview(item: HistoryItem) {
 /** A pin belongs to a row, so it goes when that row does — a page turn, a new
  *  search, a delete.  Left behind, it would sit on an id that is no longer on
  *  screen and quietly refuse every hover preview on the page. */
-watch(() => state.history.map(item => item.id).join("|"), () => {
+watch(() => store.visibleHistory.value.map(item => item.id).join("|"), () => {
   if (!previewPinned.value) return;
-  if (state.history.some(item => item.id === previewPinned.value)) return;
+  if (store.visibleHistory.value.some(item => item.id === previewPinned.value)) return;
   previewPinned.value = "";
   previewCard.value = null;
 }, { flush: "post" });
@@ -582,7 +582,8 @@ function clearHistorySearch() {
 // Its own flag rather than the store's `pending`, because a merge spends most of
 // its time fetching each row's full text before it ever reaches the store.
 const mergeBusy = ref(false);
-const visibleIds = computed(() => [...new Set(state.history.map((item) => item.id).filter((id) => id.trim()))]);
+const mergeCount = ref(0);
+const visibleIds = computed(() => [...new Set(store.visibleHistory.value.map((item) => item.id).filter((id) => id.trim()))]);
 const allSelected = computed(() => !!visibleIds.value.length &&
   visibleIds.value.every((id) => state.selectedIds.includes(id)));
 /** The most a batch may name, which is the sidecar's own bound
@@ -618,7 +619,7 @@ onUnmounted(() => { if (selectAnnounceTimer) clearTimeout(selectAnnounceTimer); 
  *
  * The list is a set of articles with checkboxes inside them, so the row cannot
  * be an `option` under a `listbox` — the cursor is a pointer into
- * `state.history` and the row only ever got a class for it, which is a mark on
+ * `store.visibleHistory` and the row only ever got a class for it, which is a mark on
  * screen and nothing at all in speech.  `aria-current` marks the row for a
  * reader who moves by element, and this says which one it is and what it holds:
  * a position is the one thing a row cannot say about itself.  Debounced for the
@@ -627,11 +628,11 @@ onUnmounted(() => { if (selectAnnounceTimer) clearTimeout(selectAnnounceTimer); 
 let kbdAnnounceTimer: ReturnType<typeof setTimeout> | undefined;
 watch(() => state.kbdIndex, (index) => {
   if (kbdAnnounceTimer) clearTimeout(kbdAnnounceTimer);
-  const item = state.history[index];
+  const item = store.visibleHistory.value[index];
   if (index < 0 || !item) return;
   kbdAnnounceTimer = setTimeout(() => {
     announce(t("第 {index} 条，共 {total} 条：{text}", {
-      index: index + 1, total: state.history.length, text: previewLabel(item),
+      index: index + 1, total: store.visibleHistory.value.length, text: previewLabel(item),
     }));
   }, 250);
 });
@@ -686,12 +687,13 @@ async function favoriteSelected() {
  */
 async function mergePushSelected() {
   if (mergeBusy.value || historyBusy.value) return;
-  const ordered = state.history.filter((item) => state.selectedIds.includes(item.id));
+  const ordered = store.visibleHistory.value.filter((item) => state.selectedIds.includes(item.id));
   if (!ordered.length) {
     announce(t("没有可合并的记录"));
     return;
   }
   mergeBusy.value = true;
+  mergeCount.value = ordered.length;
   try {
     const texts: string[] = [];
     for (const item of ordered) {
@@ -713,6 +715,7 @@ async function mergePushSelected() {
     if (result) store.toast("ui.history", t("已合并推送 {count} 条到本机剪贴板", { count: texts.length }));
   } finally {
     mergeBusy.value = false;
+    mergeCount.value = 0;
   }
 }
 const historyListEl = ref<HTMLElement | null>(null);
@@ -798,7 +801,7 @@ function clearSearchIfFocused(): boolean {
 }
 /** Space on the keyboard cursor's row: the keyboard's double click. */
 function pinKbdRow() {
-  const row = state.history[state.kbdIndex];
+  const row = store.visibleHistory.value[state.kbdIndex];
   if (row) togglePreviewPin(row);
 }
 
@@ -857,7 +860,7 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
     <div class="list-heading">
       <label class="select-visible"><input type="checkbox" :aria-label="t('全选当前页')"
         :checked="allSelected" :indeterminate="state.selectedIds.length > 0 && !allSelected"
-        :disabled="historyBusy || !visibleIds.length || visibleIds.length > HISTORY_SELECT_LIMIT"
+        :disabled="historyBusy || mergeBusy || !visibleIds.length || visibleIds.length > HISTORY_SELECT_LIMIT"
         :title="visibleIds.length > HISTORY_SELECT_LIMIT ? selectLimitNote : undefined"
         :aria-describedby="visibleIds.length > HISTORY_SELECT_LIMIT || selectLimitReached ? 'history-select-limit' : undefined"
         @change="store.selectAllVisible(($event.target as HTMLInputElement).checked)" />{{ t("全选当前页") }}</label>
@@ -882,10 +885,14 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
         <button class="icon-button icon-button--labelled" :aria-label="t('批量置顶')" :title="t('批量置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(true)"><Pin :size="17" /><span class="icon-button-label">{{ t("置顶") }}</span></button>
         <button class="icon-button icon-button--labelled" :aria-label="t('批量取消置顶')" :title="t('批量取消置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(false)"><PinOff :size="17" /><span class="icon-button-label">{{ t("取消置顶") }}</span></button>
         <button class="icon-button icon-button--labelled" :aria-label="t('加入收藏夹')" :title="t('加入收藏夹')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="favoriteSelected"><Star :size="17" /><span class="icon-button-label">{{ t("收藏") }}</span></button>
-        <button class="icon-button icon-button--labelled" :aria-label="t('合并推送到电脑')" :title="t('合并推送到电脑')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="mergePushSelected"><SendHorizontal :size="17" /><span class="icon-button-label">{{ t("推送") }}</span></button>
+        <button class="icon-button icon-button--labelled"
+          :aria-label="mergeBusy ? t('正在合并 {count} 条…', { count: mergeCount }) : t('合并推送到电脑')"
+          :title="mergeBusy ? t('正在合并…') : t('合并推送到电脑')"
+          :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="mergePushSelected"><RefreshCw v-if="mergeBusy" class="spinning" :size="17" /><SendHorizontal v-else :size="17" /><span class="icon-button-label">{{ mergeBusy ? t("正在合并…") : t("推送") }}</span></button>
         <button class="icon-button icon-button--labelled" :aria-label="t('批量删除')" :title="t('批量删除')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="emit('batch-delete', [...state.selectedIds])"><Trash2 :size="17" /><span class="icon-button-label">{{ t("删除") }}</span></button>
       </div>
     </div>
+    <p v-if="mergeBusy" class="note merge-status" role="status">{{ t("正在合并 {count} 条…", { count: mergeCount }) }}</p>
     <div v-if="state.loading && !state.history.length" class="empty empty--page" role="status"><RefreshCw class="spinning" :size="36" /><h2>{{ t("正在读取历史") }}</h2></div>
     <div v-else-if="!state.history.length" class="empty empty--page">
       <History :size="36" />
@@ -927,7 +934,7 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
       @focusin="showPreview(item)" @focusout="hidePreview(item)">
       <label class="history-selection"><input type="checkbox" :aria-label="t('选择记录 {id}', { id: item.id })"
         :checked="state.selectedIds.includes(item.id)"
-        :disabled="historyBusy || !item.id.trim() || (!state.selectedIds.includes(item.id) && selectLimitReached)"
+        :disabled="historyBusy || mergeBusy || !item.id.trim() || (!state.selectedIds.includes(item.id) && selectLimitReached)"
         :title="!state.selectedIds.includes(item.id) && selectLimitReached ? selectLimitNote : undefined"
         :aria-describedby="!state.selectedIds.includes(item.id) && selectLimitReached ? 'history-select-reached' : undefined"
         @change="store.select(item.id, ($event.target as HTMLInputElement).checked)" /></label>

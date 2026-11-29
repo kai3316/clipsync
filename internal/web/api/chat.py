@@ -15,7 +15,7 @@ the desktop connect-first logic (see ``src/main.py:_chat_start_session``).
 import json
 import logging
 
-from internal.sync.nearby_chat import ChatFileTooLargeError
+from internal.sync.nearby_chat import ChatFileTooLargeError, ChatFileTooManyChunksError
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +296,8 @@ def send_file(chat_mgr, body, send_fn_for_peer):
         # Over the app's own size cap; tell the UI so it can show a specific
         # message instead of a generic one.
         return {"ok": False, "error": "file_too_large"}, 400
+    except ChatFileTooManyChunksError:
+        return {"ok": False, "error": "file_too_many_chunks"}, 400
     except Exception:
         logger.debug("chat: send_file failed", exc_info=True)
         transfer_id = None

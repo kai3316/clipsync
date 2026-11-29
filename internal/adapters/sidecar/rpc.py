@@ -185,16 +185,10 @@ def validate_result(result: object, session_id: str) -> None:
         raise ApplicationError("INVALID_RESULT", "A result must be an object")
     claimed = result.get("session_id")
     if claimed is not None and claimed != session_id:
-        raise ApplicationError(
-            "INVALID_RESULT", "session_id is reserved for the transport session"
-        )
+        raise ApplicationError("INVALID_RESULT", "session_id is reserved for the transport session")
     cursor = result.get("seq")
-    if cursor is not None and (
-        type(cursor) is not int or not 0 <= cursor <= 0xFFFFFFFFFFFFFFFF
-    ):
-        raise ApplicationError(
-            "INVALID_RESULT", "seq is reserved for the event cursor"
-        )
+    if cursor is not None and (type(cursor) is not int or not 0 <= cursor <= 0xFFFFFFFFFFFFFFFF):
+        raise ApplicationError("INVALID_RESULT", "seq is reserved for the event cursor")
 
 
 def validate_params(params: dict, fields: dict[str, tuple], required: tuple = ()) -> None:
@@ -231,6 +225,7 @@ _NUMERIC_SETTINGS_TYPES: dict[str, object] = {
     # 1.3.0 recording rule: MB, so an int from the form is fine and the bound is
     # the one the config loader and the HTTP API enforce (0..1024, 0 = no cap).
     "max_non_file_paste_mb": (int, float),
+    "max_clipboard_sync_mb": (int, float),
     # 1.3.1 file transfer limits, all MB integers.  Bounds derived from the
     # config schema exactly like the numbers above; 0 is a real value for each
     # (0 = protocol ceiling / never ask / no extra relay cap).
@@ -281,9 +276,8 @@ def _send_paths(value: list) -> bool:
     count as well as on each entry, so a malformed frame cannot ask the runtime
     to stat a thousand paths.
     """
-    return (
-        0 < len(value) <= 64
-        and all(isinstance(item, str) and 0 < len(item) <= 4096 for item in value)
+    return 0 < len(value) <= 64 and all(
+        isinstance(item, str) and 0 < len(item) <= 4096 for item in value
     )
 
 
@@ -365,48 +359,55 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.companion_status()
         if method == "companion.configure":
-            validate_params(params, {
-                "enabled": (bool, lambda _: True),
-                "port": (int, lambda value: 1 <= value <= 65535),
-                "rotate_token": (bool, lambda _: True),
-                # Clearing is a distinct intent, not "rotate to nothing": the
-                # legacy web panel offered it as its own button and this is the
-                # method the new page reaches it through.
-                "clear_token": (bool, lambda _: True),
-            }, ("enabled",))
+            validate_params(
+                params,
+                {
+                    "enabled": (bool, lambda _: True),
+                    "port": (int, lambda value: 1 <= value <= 65535),
+                    "rotate_token": (bool, lambda _: True),
+                    # Clearing is a distinct intent, not "rotate to nothing": the
+                    # legacy web panel offered it as its own button and this is the
+                    # method the new page reaches it through.
+                    "clear_token": (bool, lambda _: True),
+                },
+                ("enabled",),
+            )
             return self.app.configure_companion(**params)
         if method == "companion.remote_status":
             validate_params(params, {})
             return self.app.companion_remote_status()
         if method == "companion.remote_qr":
-            validate_params(params, {
-                "page_url": (str, lambda value: len(value) <= 512),
-            })
+            validate_params(
+                params,
+                {
+                    "page_url": (str, lambda value: len(value) <= 512),
+                },
+            )
             return self.app.companion_remote_qr(params.get("page_url"))
         if method == "companion.remote_configure":
-            validate_params(params, {
-                "enabled": (bool, lambda _: True),
-                "brokers": (
-                    list,
-                    lambda value: all(
-                        isinstance(url, str) and 0 < len(url.strip()) <= 512
-                        for url in value
+            validate_params(
+                params,
+                {
+                    "enabled": (bool, lambda _: True),
+                    "brokers": (
+                        list,
+                        lambda value: all(
+                            isinstance(url, str) and 0 < len(url.strip()) <= 512 for url in value
+                        ),
                     ),
-                ),
-                "rotate_token": (bool, lambda _: True),
-                "clear_token": (bool, lambda _: True),
-                "page_url": (str, lambda value: len(value) <= 512),
-                "mode": (str, lambda value: value in ("readonly", "full")),
-            })
+                    "rotate_token": (bool, lambda _: True),
+                    "clear_token": (bool, lambda _: True),
+                    "page_url": (str, lambda value: len(value) <= 512),
+                    "mode": (str, lambda value: value in ("readonly", "full")),
+                },
+            )
             return self.app.configure_companion_remote(**params)
         if method == "phone_chat.list":
             from internal.application.phone_chat import get_phone_chat_store
 
             validate_params(params, {"after_id": (int, lambda value: value >= 0)})
             try:
-                return get_phone_chat_store().messages(
-                    after_id=params.get("after_id", 0)
-                )
+                return get_phone_chat_store().messages(after_id=params.get("after_id", 0))
             except OSError as exc:
                 raise ApplicationError(
                     "STORAGE_ERROR", "Could not read the conversation", retryable=True
@@ -414,8 +415,9 @@ class Dispatcher:
         if method == "phone_chat.send":
             from internal.application.phone_chat import get_phone_chat_store
 
-            validate_params(params, {"text": (str, lambda value: 0 < len(value.strip()) <= 4000)},
-                            ("text",))
+            validate_params(
+                params, {"text": (str, lambda value: 0 < len(value.strip()) <= 4000)}, ("text",)
+            )
             try:
                 message = get_phone_chat_store().append("desktop", params["text"])
             except OSError as exc:
@@ -449,14 +451,16 @@ class Dispatcher:
                 },
                 ("address", "port"),
             )
-            return self.app.require_runtime().manual_connect(
-                params["address"], params["port"]
-            )
+            return self.app.require_runtime().manual_connect(params["address"], params["port"])
         if method == "devices.note":
-            validate_params(params, {
-                "device_id": (str, lambda v: 0 < len(v) <= 128),
-                "note": (str, lambda v: len(v) <= 512),
-            }, ("device_id", "note"))
+            validate_params(
+                params,
+                {
+                    "device_id": (str, lambda v: 0 < len(v) <= 128),
+                    "note": (str, lambda v: len(v) <= 512),
+                },
+                ("device_id", "note"),
+            )
             return self.app.require_runtime().set_device_note(params["device_id"], params["note"])
         device_commands = {
             "devices.connect": "connect_device",
@@ -487,9 +491,7 @@ class Dispatcher:
             validate_params(
                 params, {"device_id": (str, lambda v: 0 < len(v) <= 128)}, ("device_id",)
             )
-            return getattr(self.app.require_runtime(), device_commands[method])(
-                params["device_id"]
-            )
+            return getattr(self.app.require_runtime(), device_commands[method])(params["device_id"])
         if method == "devices.certs":
             validate_params(params, {})
             return self.app.require_runtime().certs()
@@ -502,25 +504,35 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.require_runtime().scan_devices()
         if method == "url.send":
-            validate_params(params, {
-                "device_id": (str, lambda v: 0 < len(v) <= 128),
-                "url": (str, lambda v: 0 < len(v) <= 2048),
-            }, ("device_id", "url"))
-            return self.app.require_runtime().send_url(
-                params["device_id"], params["url"]
+            validate_params(
+                params,
+                {
+                    "device_id": (str, lambda v: 0 < len(v) <= 128),
+                    "url": (str, lambda v: 0 < len(v) <= 2048),
+                },
+                ("device_id", "url"),
             )
+            return self.app.require_runtime().send_url(params["device_id"], params["url"])
         if method == "clipboard.push":
-            validate_params(params, {
-                "text": (str, lambda v: 0 < len(v) <= 100000),
-            }, ("text",))
+            validate_params(
+                params,
+                {
+                    "text": (str, lambda v: 0 < len(v) <= 100000),
+                },
+                ("text",),
+            )
             return self.app.require_runtime().push_text(params["text"])
         if method == "clipboard.copy":
             # Local only, unlike clipboard.push above: this is the context
             # menu's "copy", which must not turn a device id or a file path
             # into a clip that syncs to every device.
-            validate_params(params, {
-                "text": (str, lambda v: 0 < len(v) <= 100000),
-            }, ("text",))
+            validate_params(
+                params,
+                {
+                    "text": (str, lambda v: 0 < len(v) <= 100000),
+                },
+                ("text",),
+            )
             return self.app.copy_text(params["text"])
         if method == "overview.get":
             validate_params(params, {})
@@ -546,13 +558,15 @@ class Dispatcher:
             validate_params(params, {"code": (str, lambda v: 1 <= len(v) <= 64)}, ("code",))
             return self.app.require_internet_pairing().enter(params["code"])
         if method == "internet_pairing.rename":
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                "name": (str, lambda v: len(v) <= 120),
-            }, ("peer_id", "name"))
-            return self.app.require_internet_pairing().rename(
-                params["peer_id"], params["name"]
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    "name": (str, lambda v: len(v) <= 120),
+                },
+                ("peer_id", "name"),
             )
+            return self.app.require_internet_pairing().rename(params["peer_id"], params["name"])
         if method == "internet_pairing.unpair":
             validate_params(params, {"peer_id": (str, lambda v: 0 < len(v) <= 128)}, ("peer_id",))
             return self.app.require_internet_pairing().unpair(params["peer_id"])
@@ -566,33 +580,46 @@ class Dispatcher:
             return self.app.internet_pairing_test(params.get("brokers") or [])
         if method == "relay.delivery_status":
             validate_params(params, {"peer_id": (str, lambda v: len(v) <= 128)})
-            return self.app.require_runtime().relay_delivery_status(params.get("peer_id", ""))
+            return self.app.events.snapshot(
+                lambda: self.app.require_runtime().relay_delivery_status(params.get("peer_id", ""))
+            )
         if method == "ai.inventory":
-            validate_params(params, {
-                "refresh": (bool, lambda _: True),
-                "peer_id": (str, lambda v: len(v) <= 128),
-            })
+            validate_params(
+                params,
+                {
+                    "refresh": (bool, lambda _: True),
+                    "peer_id": (str, lambda v: len(v) <= 128),
+                },
+            )
             return self.app.ai_inventory(params.get("refresh", False), params.get("peer_id", ""))
         if method == "ai.preview":
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                "tool": (str, lambda v: 0 < len(v) <= 128),
-                "rel_path": (str, lambda v: 0 < len(v) <= 4096),
-                "root": (str, lambda v: len(v) <= 256),
-            }, ("peer_id", "tool", "rel_path"))
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    "tool": (str, lambda v: 0 < len(v) <= 128),
+                    "rel_path": (str, lambda v: 0 < len(v) <= 4096),
+                    "root": (str, lambda v: len(v) <= 256),
+                },
+                ("peer_id", "tool", "rel_path"),
+            )
             return self.app.ai_preview(params)
         if method == "ai.pull":
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                # The feature's own cap, not a second number that means the same thing and had
-                # drifted from it: 100 here against `MAX_ENTRIES = 2000` behind it, so ticking a
-                # skill folder of more than a hundred files was refused as a malformed request and
-                # said so in terms of a parameter name.  Measured as intermittent, which is what a
-                # count boundary looks like from the outside.
-                "items": (list, lambda v: 0 < len(v) <= AI_MAX_ENTRIES),
-                "mode": (str, lambda v: v in ("copy", "overwrite", "append")),
-                "batch_id": (str, lambda v: len(v) <= 128),
-            }, ("peer_id", "items"))
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    # The feature's own cap, not a second number that means the same thing and had
+                    # drifted from it: 100 here against `MAX_ENTRIES = 2000` behind it, so ticking a
+                    # skill folder of more than a hundred files was refused as a malformed
+                    # request and said so in terms of a parameter name.  Measured as
+                    # intermittent, which is what a count boundary looks like from outside.
+                    "items": (list, lambda v: 0 < len(v) <= AI_MAX_ENTRIES),
+                    "mode": (str, lambda v: v in ("copy", "overwrite", "append")),
+                    "batch_id": (str, lambda v: len(v) <= 128),
+                },
+                ("peer_id", "items"),
+            )
             return self.app.ai_pull(params)
         if method.startswith("ai.local."):
             action = method[9:]
@@ -601,13 +628,18 @@ class Dispatcher:
             if action == "listing":
                 validate_params(params, {})
             else:
-                validate_params(params, {
-                    "tool": (str, lambda v: 0 < len(v) <= 128),
-                    "rel_path": (str, lambda v: 0 < len(v) <= 4096),
-                    "root": (str, lambda v: len(v) <= 256),
-                    "content": (str, lambda v: len(v) <= 262144),
-                }, ("tool", "rel_path", "content") if action == "save" else
-                   (("tool", "rel_path") if action != "listing" else ()))
+                validate_params(
+                    params,
+                    {
+                        "tool": (str, lambda v: 0 < len(v) <= 128),
+                        "rel_path": (str, lambda v: 0 < len(v) <= 4096),
+                        "root": (str, lambda v: len(v) <= 256),
+                        "content": (str, lambda v: len(v) <= 262144),
+                    },
+                    ("tool", "rel_path", "content")
+                    if action == "save"
+                    else (("tool", "rel_path") if action != "listing" else ()),
+                )
             return self.app.ai_local(action, params)
         if method == "logs.tail":
             validate_params(params, {"lines": (int, lambda v: 1 <= v <= 1000)})
@@ -667,9 +699,13 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.diagnostics()
         if method == "diagnostics.request":
-            validate_params(params, {
-                "action": (str, lambda v: v in DIAGNOSTIC_ACTIONS),
-            }, ("action",))
+            validate_params(
+                params,
+                {
+                    "action": (str, lambda v: v in DIAGNOSTIC_ACTIONS),
+                },
+                ("action",),
+            )
             return self.app.diagnostics_request(params["action"])
         if method == "update.check":
             validate_params(params, {})
@@ -718,9 +754,7 @@ class Dispatcher:
             )
             return self.app.open_data_folder(params["which"])
         if method == "companion.share_file":
-            validate_params(
-                params, {"path": (str, lambda v: 0 < len(v) <= 4096)}, ("path",)
-            )
+            validate_params(params, {"path": (str, lambda v: 0 < len(v) <= 4096)}, ("path",))
             return self.app.share_file_to_phone(params["path"])
         if method == "settings.get":
             validate_params(params, {})
@@ -728,9 +762,20 @@ class Dispatcher:
         if method == "settings.update":
             fields = {
                 "device_name": (str, lambda v: 0 < len(v) <= 128),
-                "appearance_mode": (str, lambda v: v in (
-                    "system", "light", "dark", "sepia", "midnight", "contrast",
-                )),
+                "appearance_mode": (
+                    str,
+                    lambda v: (
+                        v
+                        in (
+                            "system",
+                            "light",
+                            "dark",
+                            "sepia",
+                            "midnight",
+                            "contrast",
+                        )
+                    ),
+                ),
                 "language": (str, lambda v: 0 < len(v) <= 32),
                 "plain_text_only": (bool, lambda _: True),
                 "notifications_enabled": (bool, lambda _: True),
@@ -758,11 +803,19 @@ class Dispatcher:
                 "log_sharing": (bool, lambda _: True),
                 "app_filter_enabled": (bool, lambda _: True),
                 "app_filter_mode": (str, lambda v: v in ("blacklist", "whitelist")),
-                "app_filter_list": (list, lambda v: len(v) <= 256 and all(
-                    isinstance(item, str) and 0 < len(item) <= 260
-                    and item == item.strip() and not any(c in item for c in "\0\r\n")
-                    for item in v
-                )),
+                "app_filter_list": (
+                    list,
+                    lambda v: (
+                        len(v) <= 256
+                        and all(
+                            isinstance(item, str)
+                            and 0 < len(item) <= 260
+                            and item == item.strip()
+                            and not any(c in item for c in "\0\r\n")
+                            for item in v
+                        )
+                    ),
+                ),
                 # Paste behaviour and recording rules (1.3.0).  Three switches
                 # and the size cap (its numeric bound is derived from
                 # config.FIELD_RULES below, like the other numbers here).  The
@@ -775,11 +828,19 @@ class Dispatcher:
                 # Source substrings, one rule's worth of lines.  Same shape and
                 # same limits as the app filter's list: a substring, trimmed,
                 # no control characters, bounded in count and length.
-                "source_exclusion_patterns": (list, lambda v: len(v) <= 256 and all(
-                    isinstance(item, str) and 0 < len(item) <= 260
-                    and item == item.strip() and not any(c in item for c in "\0\r\n")
-                    for item in v
-                )),
+                "source_exclusion_patterns": (
+                    list,
+                    lambda v: (
+                        len(v) <= 256
+                        and all(
+                            isinstance(item, str)
+                            and 0 < len(item) <= 260
+                            and item == item.strip()
+                            and not any(c in item for c in "\0\r\n")
+                            for item in v
+                        )
+                    ),
+                ),
                 # File transfer limits (1.3.1).  Integers in MB; their bounds are
                 # derived from config.FIELD_RULES below (0..65536, and 0 has a
                 # meaning for each rather than "unset").  Same whole-form rule as
@@ -798,12 +859,26 @@ class Dispatcher:
                 "sync_rtf": (bool, lambda _: True),
                 "sync_image": (bool, lambda _: True),
                 "sync_file": (bool, lambda _: True),
-                "filter_enabled_categories": (list, lambda v: len(v) <= 7 and all(
-                    isinstance(item, str) and item in {
-                        "credit_card", "ssn", "phone", "api_key",
-                        "email", "private_key", "password",
-                    } for item in v
-                )),
+                "filter_enabled_categories": (
+                    list,
+                    lambda v: (
+                        len(v) <= 7
+                        and all(
+                            isinstance(item, str)
+                            and item
+                            in {
+                                "credit_card",
+                                "ssn",
+                                "phone",
+                                "api_key",
+                                "email",
+                                "private_key",
+                                "password",
+                            }
+                            for item in v
+                        )
+                    ),
+                ),
                 "set_translate_key": (str, lambda v: len(v) <= 4096),
                 "clear_translate_key": (bool, lambda v: v is True),
                 # Security.  The password is strength-checked by the HTTP layer
@@ -828,9 +903,10 @@ class Dispatcher:
                 "retry_capture_enabled": (bool, lambda _: True),
                 "dedup_method": (str, lambda v: v in ("sha256", "simple")),
                 "data_dir": (str, lambda v: len(v) <= 4096),
-                "translate_url": (str, lambda v: len(v) <= 2048 and (
-                    not v or v.startswith(("https://", "http://"))
-                )),
+                "translate_url": (
+                    str,
+                    lambda v: len(v) <= 2048 and (not v or v.startswith(("https://", "http://"))),
+                ),
                 "auto_start": (bool, lambda _: True),
                 "auto_update_check": (bool, lambda _: True),
                 "sound_enabled": (bool, lambda _: True),
@@ -848,11 +924,19 @@ class Dispatcher:
                 # the backup already expects to find them.  An empty map is a
                 # legitimate value: it means "the user cleared them all".
                 "hotkeys_enabled": (bool, lambda _: True),
-                "hotkeys": (dict, lambda v: len(v) <= 32 and all(
-                    isinstance(action, str) and 0 < len(action) <= 64
-                    and isinstance(binding, str) and len(binding) <= 64
-                    for action, binding in v.items()
-                )),
+                "hotkeys": (
+                    dict,
+                    lambda v: (
+                        len(v) <= 32
+                        and all(
+                            isinstance(action, str)
+                            and 0 < len(action) <= 64
+                            and isinstance(binding, str)
+                            and len(binding) <= 64
+                            for action, binding in v.items()
+                        )
+                    ),
+                ),
             }
             # The numeric bounds come from the config schema rather than from
             # this table (see NUMERIC_SETTINGS_BOUNDS), so a bound cannot be
@@ -861,11 +945,15 @@ class Dispatcher:
             validate_params(params, fields)
             return self.app.update_settings(params)
         if method == "translate.text":
-            validate_params(params, {
-                "text": (str, lambda v: 0 < len(v) <= 5000),
-                "target_lang": (str, lambda v: 0 < len(v) <= 16),
-                "source_lang": (str, lambda v: 0 < len(v) <= 16),
-            }, ("text",))
+            validate_params(
+                params,
+                {
+                    "text": (str, lambda v: 0 < len(v) <= 5000),
+                    "target_lang": (str, lambda v: 0 < len(v) <= 16),
+                    "source_lang": (str, lambda v: 0 < len(v) <= 16),
+                },
+                ("text",),
+            )
             return self.app.translate_text(
                 params["text"], params.get("target_lang", "en"), params.get("source_lang", "auto")
             )
@@ -873,10 +961,13 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.ai_profiles()
         if method == "ai.profiles.update":
-            validate_params(params, {
-                "tools": (list, lambda v: len(v) <= 32),
-                "custom_paths": (list, lambda v: len(v) <= 32),
-            })
+            validate_params(
+                params,
+                {
+                    "tools": (list, lambda v: len(v) <= 32),
+                    "custom_paths": (list, lambda v: len(v) <= 32),
+                },
+            )
             return self.app.update_ai_profiles(
                 params.get("tools", []), params.get("custom_paths", [])
             )
@@ -953,8 +1044,20 @@ class Dispatcher:
             fields = {
                 "action": (
                     str,
-                    lambda v: v in ("cancel", "pause", "resume", "accept", "reject",
-                                    "delete", "retry", "open", "reveal"),
+                    lambda v: (
+                        v
+                        in (
+                            "cancel",
+                            "pause",
+                            "resume",
+                            "accept",
+                            "reject",
+                            "delete",
+                            "retry",
+                            "open",
+                            "reveal",
+                        )
+                    ),
                 ),
                 "transfer_id": (str, lambda v: 0 < len(v) <= 128),
             }
@@ -987,43 +1090,62 @@ class Dispatcher:
             # Whether this machine sends what it copies to that device.  The
             # devices payload carries the current answer on each row, so the
             # window draws the switch from the list it already has.
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                "enabled": (bool, lambda _: True),
-            }, ("peer_id", "enabled"))
-            return self.app.require_runtime().set_device_sync(
-                params["peer_id"], params["enabled"]
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    "enabled": (bool, lambda _: True),
+                },
+                ("peer_id", "enabled"),
             )
+            return self.app.require_runtime().set_device_sync(params["peer_id"], params["enabled"])
         if method == "devices.set_receive_sync":
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                "enabled": (bool, lambda _: True),
-            }, ("peer_id", "enabled"))
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    "enabled": (bool, lambda _: True),
+                },
+                ("peer_id", "enabled"),
+            )
             return self.app.require_runtime().set_device_receive_sync(
                 params["peer_id"], params["enabled"]
             )
         if method == "chat.mute":
-            validate_params(params, {
-                "peer_id": (str, lambda v: 0 < len(v) <= 128),
-                "muted": (bool, lambda _: True),
-            }, ("peer_id", "muted"))
+            validate_params(
+                params,
+                {
+                    "peer_id": (str, lambda v: 0 < len(v) <= 128),
+                    "muted": (bool, lambda _: True),
+                },
+                ("peer_id", "muted"),
+            )
             return self.app.require_runtime().set_chat_muted(params["peer_id"], params["muted"])
         if method == "chat.messages":
-            validate_params(params, {
-                "session_id": (str, lambda v: 0 < len(v) <= 128),
-                # How many of the newest entries to answer with.  Optional, and
-                # 0 (the default) is the whole transcript — the page a caller
-                # asks for is a ceiling on a poll, never a change to what an
-                # older caller gets back.
-                "limit": (int, lambda v: 0 <= v <= 5000),
-            }, ("session_id",))
+            validate_params(
+                params,
+                {
+                    "session_id": (str, lambda v: 0 < len(v) <= 128),
+                    # How many of the newest entries to answer with.  Optional, and
+                    # 0 (the default) is the whole transcript — the page a caller
+                    # asks for is a ceiling on a poll, never a change to what an
+                    # older caller gets back.
+                    "limit": (int, lambda v: 0 <= v <= 5000),
+                },
+                ("session_id",),
+            )
             return self.app.require_runtime().chat_messages(
-                params["session_id"], int(params.get("limit") or 0))
+                params["session_id"], int(params.get("limit") or 0)
+            )
         if method == "chat.open_file":
-            validate_params(params, {
-                "session_id": (str, lambda v: 0 < len(v) <= 128),
-                "transfer_id": (str, lambda v: 0 < len(v) <= 128),
-            }, ("session_id", "transfer_id"))
+            validate_params(
+                params,
+                {
+                    "session_id": (str, lambda v: 0 < len(v) <= 128),
+                    "transfer_id": (str, lambda v: 0 < len(v) <= 128),
+                },
+                ("session_id", "transfer_id"),
+            )
             return self.app.require_runtime().chat_saved_file(
                 params["session_id"], params["transfer_id"]
             )
@@ -1032,10 +1154,14 @@ class Dispatcher:
             # `chat.open_file` already answers.  A session and a transfer id,
             # never a path: the runtime resolves which file that is, so the
             # page cannot ask the host to show an arbitrary folder.
-            validate_params(params, {
-                "session_id": (str, lambda v: 0 < len(v) <= 128),
-                "transfer_id": (str, lambda v: 0 < len(v) <= 128),
-            }, ("session_id", "transfer_id"))
+            validate_params(
+                params,
+                {
+                    "session_id": (str, lambda v: 0 < len(v) <= 128),
+                    "transfer_id": (str, lambda v: 0 < len(v) <= 128),
+                },
+                ("session_id", "transfer_id"),
+            )
             return self.app.require_runtime().chat_reveal_file(
                 params["session_id"], params["transfer_id"]
             )
@@ -1060,26 +1186,48 @@ class Dispatcher:
             return {"chat_session_id": session_id, "connecting": not session_id}
         if method == "chat.action":
             fields = {
-                "action": (str, lambda v: v in (
-                    # "delete" is local only, and "resend" carries an entry id
-                    # in ``text``; both act on one row of the transcript.
-                    "send", "accept", "decline", "read", "close", "resend", "delete"
-                )),
+                "action": (
+                    str,
+                    lambda v: (
+                        v
+                        in (
+                            # "delete" is local only, and "resend" carries an entry id
+                            # in ``text``; both act on one row of the transcript.
+                            "send",
+                            "accept",
+                            "decline",
+                            "read",
+                            "close",
+                            "resend",
+                            "delete",
+                        )
+                    ),
+                ),
                 "session_id": (str, lambda v: 0 < len(v) <= 128),
                 "text": (str, lambda v: len(v) <= 16000),
             }
             validate_params(params, fields, ("action", "session_id"))
-            return {"ok": bool(self.app.require_runtime().chat_action(
-                params["action"], params["session_id"], params.get("text", "")
-            ))}
+            return {
+                "ok": bool(
+                    self.app.require_runtime().chat_action(
+                        params["action"], params["session_id"], params.get("text", "")
+                    )
+                )
+            }
         if method == "chat.typing":
-            validate_params(params, {
-                "session_id": (str, lambda v: 0 < len(v) <= 128),
-                "typing": (bool, lambda _: True),
-            }, ("session_id", "typing"))
-            return {"ok": bool(self.app.require_runtime().chat_typing(
-                params["session_id"], params["typing"]
-            ))}
+            validate_params(
+                params,
+                {
+                    "session_id": (str, lambda v: 0 < len(v) <= 128),
+                    "typing": (bool, lambda _: True),
+                },
+                ("session_id", "typing"),
+            )
+            return {
+                "ok": bool(
+                    self.app.require_runtime().chat_typing(params["session_id"], params["typing"])
+                )
+            }
         if method == "chat.file":
             fields = {
                 "action": (str, lambda v: v in ("send", "accept", "decline", "cancel")),
@@ -1089,8 +1237,10 @@ class Dispatcher:
             }
             validate_params(params, fields, ("action", "session_id"))
             result = self.app.require_runtime().chat_file(
-                params["action"], params["session_id"],
-                params.get("transfer_id", ""), params.get("path", ""),
+                params["action"],
+                params["session_id"],
+                params.get("transfer_id", ""),
+                params.get("path", ""),
             )
             return {"ok": bool(result), "transfer_id": result if isinstance(result, str) else ""}
         if method == "backups.list":
@@ -1103,10 +1253,20 @@ class Dispatcher:
             validate_params(params, {"path": (str, lambda v: 0 < len(v) <= 4096)}, ("path",))
             return self.app.restore_backup(params["path"])
         if method == "history.export":
-            validate_params(params, {
-                "format": (str, lambda v: v in ("json", "csv", "markdown")),
-            }, ("format",))
-            return self.app.export_history(params["format"])
+            validate_params(
+                params,
+                {
+                    "format": (str, lambda v: v in ("json", "csv", "markdown")),
+                    # The desktop save dialog sends a path or null.  This is the
+                    # trusted local IPC route; HTTP export paths stay confined.
+                    "path": (
+                        (str, type(None)),
+                        lambda v: v is None or (bool(v.strip()) and len(v) <= 4096),
+                    ),
+                },
+                ("format",),
+            )
+            return self.app.export_history(params["format"], params.get("path"))
         if method == "history.import":
             validate_params(params, {"path": (str, lambda v: 0 < len(v) <= 4096)}, ("path",))
             return self.app.import_history(params["path"])
@@ -1124,16 +1284,16 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.require_runtime().resume_sync()
         pairing_commands = {
-            "pairing.start": "start_pairing", "pairing.confirm": "confirm_pairing",
-            "pairing.reject": "reject_pairing", "pairing.unpair": "unpair_device",
+            "pairing.start": "start_pairing",
+            "pairing.confirm": "confirm_pairing",
+            "pairing.reject": "reject_pairing",
+            "pairing.unpair": "unpair_device",
         }
         if method in pairing_commands:
             fields = {"device_id": (str, lambda v: 0 < len(v) <= 128)}
             required = ("device_id",)
             if method == "pairing.confirm":
-                fields["code"] = (
-                    str, lambda v: len(v) == 8 and v.isascii() and v.isdecimal()
-                )
+                fields["code"] = (str, lambda v: len(v) == 8 and v.isascii() and v.isdecimal())
                 required = ("device_id", "code")
             validate_params(params, fields, required)
             runtime = self.app.require_runtime()
@@ -1175,9 +1335,7 @@ class Dispatcher:
         if method == "history.text":
             # A read, so nothing is published: the row is unchanged and the
             # window already holds its list.
-            validate_params(
-                params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",)
-            )
+            validate_params(params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",))
             return self.app.require_history().text(params["entry_id"])
         if method == "history.preview":
             # A read, and the one this side makes without being asked: a hover
@@ -1185,17 +1343,13 @@ class Dispatcher:
             # of these.  That is why the answer is a downscaled picture rather
             # than the entry's own bytes, and why the card comes back empty
             # rather than with an error for a row there is nothing to show.
-            validate_params(
-                params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",)
-            )
+            validate_params(params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",))
             return self.app.require_history().preview(params["entry_id"])
         if method == "history.open_link":
             # Also a read, and the caller sends no URL: the window names the row
             # and the sidecar reads its text, so nothing a WebView holds can
             # reach the browser (internal.system.about::open_web_url decides).
-            validate_params(
-                params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",)
-            )
+            validate_params(params, {"entry_id": (str, lambda v: 0 < len(v) <= 64)}, ("entry_id",))
             return self.app.require_history().open_link(params["entry_id"])
         if method == "history.clear":
             validate_params(params, {})

@@ -74,7 +74,7 @@ from internal.protocol.codec import (
 
 # Same-package reuse: received-file names MUST be sanitized exactly like
 # clipboard file transfers, so share the one implementation.
-from internal.sync.file_transfer import _sanitize_file_name
+from internal.sync.file_transfer import _IncomingDiskReservations, _sanitize_file_name
 from internal.transport.relay import MAX_RELAY_FRAME, frame_limit_for
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ SendFn = Callable[[bytes], Any]
 # 2 GiB -- and moving it is a separate decision, so a change to the file
 # transfer policy can never silently widen or narrow what a chat can carry.
 CHAT_MAX_FILE_SIZE = 2 * 1024**3
+CHAT_MAX_FILE_CHUNKS = 100_000
 
 
 class ChatFileTooLargeError(Exception):
@@ -102,6 +103,10 @@ class ChatFileTooLargeError(Exception):
     or an 80 MB PDF — for a reason that is nothing but the sum of chunks the
     transport was built to carry.
     """
+
+
+class ChatFileTooManyChunksError(Exception):
+    """A send refused because its advertised chunk size exceeds the chunk budget."""
 
 
 def _default_receive_dir() -> Path:
@@ -379,6 +384,9 @@ class ChatManager:
         self._own_fp = ""
 
         self._lock = threading.RLock()
+        # Share file transfer's aggregate free-space accounting.  The chat lock
+        # serializes each check-and-reserve with terminal cleanup.
+        self._disk_reservations = _IncomingDiskReservations()
         self._sessions: dict[str, ChatSession] = {}  # peer_id -> session
         self._session_by_sid: dict[str, ChatSession] = {}
         self._invite_times_in: dict[str, deque] = {}  # peer_id -> mono timestamps
@@ -492,6 +500,55 @@ class ChatManager:
             cb(*args)
         except Exception:
             logger.warning("chat callback %s raised", attr, exc_info=True)
+
+    def _claim_send_locked(self, transfer_id: str) -> dict | None:
+        """Own an outgoing transfer's terminal report (lock held).
+
+        Popping and marking ``_done_fired`` are one atomic operation.  A worker
+        that wakes after cancel, shutdown, rejection or a stale sweep therefore
+        cannot report a second ending for the same transfer.
+        """
+        state = self._sends.get(transfer_id)
+        if state is None or state.get("_done_fired"):
+            return None
+        state["_done_fired"] = True
+        self._sends.pop(transfer_id, None)
+        state["cancel"] = True
+        state["accept_event"].set()
+        state["complete_event"].set()
+        return state
+
+    @property
+    def _reserved_incoming_bytes(self) -> int:
+        return self._disk_reservations.reserved_bytes
+
+    def _claim_receive_locked(self, transfer_id: str, *, cleanup: bool = True) -> dict | None:
+        """Own an incoming transfer's terminal report (lock held).
+
+        Unless finalization still needs to move the partial file, the claim also
+        closes this object's handle and removes only its own ``.chat*.part``.
+        """
+        state = self._receives.get(transfer_id)
+        if state is None or state.get("_done_fired"):
+            return None
+        state["_done_fired"] = True
+        state["cancel"] = True
+        self._receives.pop(transfer_id, None)
+        self._disk_reservations.release(state.get("_reserved_bytes", 0))
+        state["_reserved_bytes"] = 0
+        if cleanup:
+            self._cleanup_receive_locked(state)
+        return state
+
+    @staticmethod
+    def _cleanup_receive_locked(state: dict) -> None:
+        """Release a receive's partial-file resources (lock held)."""
+        fh = state.get("fh")
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+            state["fh"] = None
+        _safe_remove(state.get("temp_path"))
 
     def _send_frame(self, payload: dict, send_fn: SendFn | None, msg_id: str = "") -> bool:
         if send_fn is None:
@@ -977,7 +1034,17 @@ class ChatManager:
             # by the relay's *message* limit (``relay_chunk_for``, tagged on the
             # closure).  No total-size cap rides along with it: the transport
             # carries any file the app accepts.
-            chunk_size = getattr(fn, "chunk_size", None) or self.CHUNK_SIZE
+            try:
+                chunk_size = int(getattr(fn, "chunk_size", None) or 0)
+            except (TypeError, ValueError):
+                chunk_size = 0
+            if chunk_size <= 0 or chunk_size > self.CHUNK_SIZE:
+                chunk_size = self.CHUNK_SIZE
+            total_chunks = math.ceil(size / chunk_size)
+            if total_chunks > CHAT_MAX_FILE_CHUNKS:
+                raise ChatFileTooManyChunksError(
+                    f"{path.name}: {total_chunks} chunks exceeds the chat chunk limit"
+                )
             # ...and, for the same peers, chunk-at-a-time acknowledgement: the
             # two tags ride one closure, so a peer that has a relay to be sized
             # for is also a peer whose chunks need confirming (see the
@@ -1016,7 +1083,7 @@ class ChatManager:
                 "file_size": size,
                 # 0-byte files have zero chunks; the "sent" completion frame
                 # below is what lets the receiver finalize them.
-                "total_chunks": math.ceil(size / chunk_size),
+                "total_chunks": total_chunks,
                 "chunk_size": chunk_size,
                 "accept_event": threading.Event(),
                 "complete_event": threading.Event(),
@@ -1051,7 +1118,7 @@ class ChatManager:
                 fn,
             )
             if not ok:
-                self._sends.pop(transfer_id, None)
+                self._claim_send_locked(transfer_id)
                 entry.status = "failed"
                 return None
             self._remember_send_fn(session.peer_id, fn)
@@ -1096,8 +1163,8 @@ class ChatManager:
                 receive_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 logger.warning("chat: cannot create receive dir %s", receive_dir, exc_info=True)
+                self._claim_receive_locked(transfer_id)
                 state["entry"].status = "failed"
-                self._receives.pop(transfer_id, None)
                 return False
             temp_path = receive_dir / f".chat{transfer_id}.part"
             # Defense-in-depth: the offer handler already requires hex
@@ -1106,19 +1173,31 @@ class ChatManager:
             try:
                 if temp_path.resolve().parent != receive_dir.resolve():
                     logger.error("chat: receive path escape blocked for %s", transfer_id[:8])
+                    self._claim_receive_locked(transfer_id)
                     state["entry"].status = "failed"
-                    self._receives.pop(transfer_id, None)
                     return False
             except OSError:
+                self._claim_receive_locked(transfer_id)
                 state["entry"].status = "failed"
-                self._receives.pop(transfer_id, None)
                 return False
+            size = state["file_size"]
+            if not self._disk_reservations.reserve(receive_dir, size):
+                logger.warning(
+                    "chat: not enough free space in %s for %d-byte file %s",
+                    receive_dir,
+                    size,
+                    transfer_id[:8],
+                )
+                self._claim_receive_locked(transfer_id)
+                state["entry"].status = "failed"
+                return False
+            state["_reserved_bytes"] = size
             try:
                 state["fh"] = open(temp_path, "wb")  # noqa: SIM115
             except OSError:
                 logger.warning("chat: cannot open temp file %s", temp_path, exc_info=True)
+                self._claim_receive_locked(transfer_id)
                 state["entry"].status = "failed"
-                self._receives.pop(transfer_id, None)
                 return False
             state["temp_path"] = temp_path
             state["accepted"] = True
@@ -1137,17 +1216,9 @@ class ChatManager:
             if ok:
                 self._remember_send_fn(session.peer_id, fn)
             else:
-                # The accept frame never reached the sender — roll back the
-                # receive state we just created instead of leaving the write
-                # handle open and the entry stuck at "sending" until the
-                # stale-transfer sweeper reclaims it minutes later.
-                fh = state.get("fh")
-                if fh is not None:
-                    with contextlib.suppress(OSError):
-                        fh.close()
-                    state["fh"] = None
-                self._receives.pop(transfer_id, None)
-                _safe_remove(state.get("temp_path"))
+                # The accept frame never reached the sender — claim and clean
+                # the receive instead of leaving a handle/partial behind.
+                self._claim_receive_locked(transfer_id)
                 state["entry"].status = "failed"
                 # The wire ack never went out — the SENDER is still waiting
                 # in "await_accept".  Fire the done callback (below, outside
@@ -1170,7 +1241,7 @@ class ChatManager:
     def decline_file(self, session_id: str, transfer_id: str, send_fn: SendFn) -> bool:
         """This user refused an offered file (``open_to_all`` off)."""
         with self._lock:
-            state = self._receives.pop(transfer_id, None)
+            state = self._claim_receive_locked(transfer_id)
             if state is None:
                 return False
             state["entry"].status = "declined"
@@ -1196,21 +1267,14 @@ class ChatManager:
             entry = state["entry"]
             if entry.status in ("done", "declined", "cancelled"):
                 return False
-            state["cancel"] = True
-            if "accept_event" in state:
-                state["accept_event"].set()
-            if "complete_event" in state:
-                state["complete_event"].set()
-            fh = state.get("fh")
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-                state["fh"] = None
-            _safe_remove(state.get("temp_path"))
+            if entry_id in self._sends:
+                state = self._claim_send_locked(entry_id)
+            else:
+                state = self._claim_receive_locked(entry_id)
+            if state is None:
+                return False
             entry.status = "cancelled"
             entry.fraction = 0.0
-            self._sends.pop(entry_id, None)
-            self._receives.pop(entry_id, None)
             self._append_entry(
                 session,
                 ChatEntry(
@@ -1287,21 +1351,17 @@ class ChatManager:
         if self._heartbeat_thread.is_alive():
             self._heartbeat_thread.join(timeout=1.5)
         with self._lock:
-            # Wake any sender thread parked in accept/complete waits -- after
-            # the state dicts are cleared its lookups return None and the
-            # thread exits; without this it would sleep out its full timeout
-            # (up to TRANSFER_ACCEPT_TIMEOUT + COMPLETION_WAIT_TIMEOUT).
-            for state in self._sends.values():
-                state["accept_event"].set()
-                state["complete_event"].set()
-            for state in self._receives.values():
-                fh = state.get("fh")
-                if fh is not None:
-                    with contextlib.suppress(OSError):
-                        fh.close()
-                    state["fh"] = None
-            self._receives.clear()
-            self._sends.clear()
+            # Claim every terminal state and release only partials owned by
+            # this manager.  Workers woken by the events will find no state and
+            # suppress their late results; unrelated .chat*.part files stay.
+            for tid in list(self._sends):
+                state = self._claim_send_locked(tid)
+                if state is not None:
+                    state["entry"].status = "failed"
+            for tid in list(self._receives):
+                state = self._claim_receive_locked(tid)
+                if state is not None:
+                    state["entry"].status = "failed"
 
     # ------------------------------------------------------------------
     # Snapshots for the UI
@@ -1950,6 +2010,18 @@ class ChatManager:
                 chunk_size = 0
             if chunk_size <= 0 or chunk_size > self.CHUNK_SIZE:
                 chunk_size = self.CHUNK_SIZE
+            total_chunks = math.ceil(size / chunk_size)
+            if total_chunks > CHAT_MAX_FILE_CHUNKS:
+                logger.info("chat: excessive chunk count for %s -- rejecting", transfer_id[:8])
+                self._send_frame(
+                    {
+                        "msg_type": "chat_file_reject",
+                        "session_id": session.session_id,
+                        "transfer_id": transfer_id,
+                    },
+                    self._latest_send_fn.get(session.peer_id),
+                )
+                return False
             self._append_entry(session, entry)
             self._receives[transfer_id] = {
                 "transfer_id": transfer_id,
@@ -1957,7 +2029,7 @@ class ChatManager:
                 "entry": entry,
                 "file_name": entry.file_name,
                 "file_size": size,
-                "total_chunks": math.ceil(size / chunk_size),
+                "total_chunks": total_chunks,
                 "chunk_size": chunk_size,
                 # The sender asked for a chat_file_ack per chunk.  Strictly
                 # True: an older sender omits the field, and a peer that sends
@@ -1968,6 +2040,7 @@ class ChatManager:
                 "temp_path": None,
                 "received_bytes": 0,
                 "chunks_remaining": set(),
+                "_reserved_bytes": 0,
                 "cancel": False,
                 "_done_fired": False,
                 "last_progress_mono": time.monotonic(),
@@ -2020,12 +2093,14 @@ class ChatManager:
     def _handle_file_reject(self, payload, sender_id) -> bool:
         transfer_id = str(payload.get("transfer_id", ""))
         with self._lock:
-            state = self._sends.pop(transfer_id, None)
+            state = self._sends.get(transfer_id)
             if state is None or state["session"].peer_id != sender_id:
+                return False
+            state = self._claim_send_locked(transfer_id)
+            if state is None:
                 return False
             entry = state["entry"]
             if entry.status in ("done", "cancelled"):
-                self._sends[transfer_id] = state  # leave terminal state untouched
                 return False
             entry.status = "declined"
             state["cancel"] = True
@@ -2059,20 +2134,14 @@ class ChatManager:
             entry = state["entry"]
             if entry.status in ("done", "declined", "cancelled"):
                 return False
-            state["cancel"] = True
-            if "accept_event" in state:
-                state["accept_event"].set()
-            if "complete_event" in state:
-                state["complete_event"].set()
-            fh = state.get("fh")
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-                state["fh"] = None
-            _safe_remove(state.get("temp_path"))
+            if transfer_id in self._sends:
+                state = self._claim_send_locked(transfer_id)
+            else:
+                state = self._claim_receive_locked(transfer_id)
+            if state is None:
+                return False
             entry.status = "cancelled"
-            self._sends.pop(transfer_id, None)
-            self._receives.pop(transfer_id, None)
+            entry.fraction = 0.0
             session = state["session"]
             self._append_entry(
                 session,
@@ -2186,21 +2255,39 @@ class ChatManager:
             total = raw_payload.get("total_chunks")
             data = raw_payload.get("_raw_data")
             if (
-                not isinstance(index, int)
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or isinstance(total, bool)
                 or not isinstance(total, int)
                 or not isinstance(data, (bytes, bytearray))
                 or index < 0
                 or index >= state["total_chunks"]
+                or total != state["total_chunks"]
             ):
                 logger.warning("chat: malformed chunk for %s -- dropped", transfer_id[:8])
                 return True
+            # Chunk size travels with the offer; LAN receivers keep CHUNK_SIZE,
+            # internet-relay receivers use the smaller relay chunk.  The final
+            # chunk may be short; every other chunk must have exactly that size.
+            chunk_size = state.get("chunk_size") or self.CHUNK_SIZE
+            offset = index * chunk_size
+            expected_length = min(chunk_size, max(0, state["file_size"] - offset))
+            if len(data) != expected_length:
+                logger.warning(
+                    "chat: invalid chunk length %d for %s chunk %d (expected %d)",
+                    len(data),
+                    transfer_id[:8],
+                    index,
+                    expected_length,
+                )
+                return True
             try:
-                # Chunk size travels with the offer; LAN receivers keep
-                # CHUNK_SIZE, internet-relay receivers use the smaller relay
-                # chunk.  Fall back to CHUNK_SIZE defensively.
-                chunk_size = state.get("chunk_size") or self.CHUNK_SIZE
-                state["fh"].seek(index * chunk_size)
-                state["fh"].write(data)
+                # A retransmit is acknowledged but never written or counted
+                # again.  Only first-seen indices consume the one reservation.
+                if index in state["chunks_remaining"]:
+                    state["fh"].seek(offset)
+                    if state["fh"].write(data) != len(data):
+                        raise OSError("short chunk write")
             except OSError:
                 logger.warning("chat: disk write failed for %s", transfer_id[:8], exc_info=True)
                 file_done_fired = self._fail_receive_locked(transfer_id, "error_disk")
@@ -2261,10 +2348,11 @@ class ChatManager:
         and every other public method behind it.
         """
         fires: list[tuple[str, str, bool, str, str]] = []
-        state = self._receives.get(transfer_id)
-        if state is None or state.get("_done_fired"):
+        # Claim before any disk work.  A concurrent cancel/shutdown owns the
+        # ending after this point, and this finalizer's late result is silent.
+        state = self._claim_receive_locked(transfer_id, cleanup=False)
+        if state is None:
             return fires
-        state["_done_fired"] = True
         session = state["session"]
         entry = state["entry"]
         fh = state.get("fh")
@@ -2286,7 +2374,6 @@ class ChatManager:
                 state["received_bytes"],
             )
             _safe_remove(temp_path)
-            self._receives.pop(transfer_id, None)
             entry.status = "failed"
             self._send_frame(
                 {
@@ -2308,7 +2395,6 @@ class ChatManager:
         except (OSError, ValueError):
             logger.error("chat: path traversal blocked for %s", state["file_name"])
             _safe_remove(temp_path)
-            self._receives.pop(transfer_id, None)
             entry.status = "failed"
             fires.append((session.session_id, transfer_id, False, "", "error_security"))
             return fires
@@ -2323,11 +2409,9 @@ class ChatManager:
         except OSError:
             logger.error("chat: finalize rename failed for %s", transfer_id[:8], exc_info=True)
             _safe_remove(temp_path)
-            self._receives.pop(transfer_id, None)
             entry.status = "failed"
             fires.append((session.session_id, transfer_id, False, "", "error_disk"))
             return fires
-        self._receives.pop(transfer_id, None)
         entry.status = "done"
         entry.fraction = 1.0
         entry.saved_path = str(dest_path)
@@ -2355,7 +2439,7 @@ class ChatManager:
         fired by the caller after the lock releases (defer unification).
         """
         fires: list[tuple[str, str, bool, str, str]] = []
-        state = self._receives.pop(transfer_id, None)
+        state = self._claim_receive_locked(transfer_id)
         if state is None:
             return fires
         session = state["session"]
@@ -2368,11 +2452,6 @@ class ChatManager:
             },
             self._latest_send_fn.get(session.peer_id),
         )
-        fh = state.get("fh")
-        if fh is not None:
-            with contextlib.suppress(OSError):
-                fh.close()
-        _safe_remove(state.get("temp_path"))
         entry = state["entry"]
         entry.status = "failed"
         fires.append((session.session_id, transfer_id, False, "", status))
@@ -2389,7 +2468,7 @@ class ChatManager:
             complete_event = state["complete_event"]
         if not accept_event.wait(timeout=self.TRANSFER_ACCEPT_TIMEOUT):
             with self._lock:
-                state = self._sends.pop(transfer_id, None)
+                state = self._claim_send_locked(transfer_id)
                 if state is None or state["entry"].status != "await_accept":
                     return
                 state["entry"].status = "failed"
@@ -2423,10 +2502,11 @@ class ChatManager:
         except OSError:
             logger.error("chat: read failed for %s", path, exc_info=True)
             with self._lock:
-                state = self._sends.pop(transfer_id, None)
-                if state is not None:
-                    state["entry"].status = "failed"
-                    sid, tid = state["session"].session_id, transfer_id
+                state = self._claim_send_locked(transfer_id)
+                if state is None:
+                    return
+                state["entry"].status = "failed"
+                sid, tid = state["session"].session_id, transfer_id
             self._fire("_on_file_done", sid, tid, False, "", "error_disk")
             return
         if outcome in ("cancelled", "failed"):
@@ -2455,12 +2535,10 @@ class ChatManager:
         # timeout uses, rather than dressed up as a delivery.
         unconfirmed = chunk_ack and not confirmed
         with self._lock:
-            state = self._sends.pop(transfer_id, None)
+            state = self._claim_send_locked(transfer_id)
             if state is None:
                 return
             err_status = state.get("error_status", "")
-            if state["cancel"]:
-                return
             if err_status:
                 # Checked first: the receiver reported a failure (e.g. size
                 # mismatch), so it HAS answered and this is not the silent case
@@ -2704,15 +2782,17 @@ class ChatManager:
     def _fail_send(self, transfer_id: str, sid: str, status: str) -> None:
         """Fail an outgoing transfer from the streaming thread.
 
-        Drops the send state, marks the entry and reports it.  *sid* is the
-        caller's session id, used when the state is already gone (the stall
-        sweeper pops sends too, and the report still has to name the session).
+        Drops the send state, marks the entry and reports it only when this
+        caller wins the terminal claim.  A late failure after cancel, shutdown
+        or another worker ending is silent.  *sid* is retained for signature
+        compatibility; the claimed state supplies the authoritative session id.
         """
         with self._lock:
-            state = self._sends.pop(transfer_id, None)
-            if state is not None:
-                state["entry"].status = "failed"
-                sid = state["session"].session_id
+            state = self._claim_send_locked(transfer_id)
+            if state is None:
+                return
+            state["entry"].status = "failed"
+            sid = state["session"].session_id
         self._fire("_on_file_done", sid, transfer_id, False, "", status)
 
     def _send_frame_raw(self, data: bytes, send_fn: SendFn) -> bool:
@@ -2765,19 +2845,15 @@ class ChatManager:
         every other public method behind it.
         """
         for tid in [t for t, s in self._sends.items() if s["session"] is session]:
-            state = self._sends.pop(tid)
-            state["cancel"] = True
-            state["accept_event"].set()
-            state["complete_event"].set()
+            state = self._claim_send_locked(tid)
+            if state is None:
+                continue
             state["entry"].status = "failed"
             done_fired.append((session.session_id, tid, status))
         for tid in [t for t, s in self._receives.items() if s["session"] is session]:
-            state = self._receives.pop(tid)
-            fh = state.get("fh")
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-            _safe_remove(state.get("temp_path"))
+            state = self._claim_receive_locked(tid)
+            if state is None:
+                continue
             state["entry"].status = "failed"
             done_fired.append((session.session_id, tid, status))
 
@@ -2940,14 +3016,10 @@ class ChatManager:
         for tid, state in list(self._receives.items()):
             entry = state["entry"]
             if entry.status == "await_accept" and now - entry.ts > self.INVITE_ACCEPT_TIMEOUT:
-                fh = state.get("fh")
-                if fh is not None:
-                    with contextlib.suppress(OSError):
-                        fh.close()
-                    state["fh"] = None
-                _safe_remove(state.get("temp_path"))
+                state = self._claim_receive_locked(tid)
+                if state is None:
+                    continue
                 session = state["session"]
-                self._receives.pop(tid, None)
                 entry.status = "declined"
                 # Tell the UI the offer expired so the Accept/Decline card
                 # stops offering actions that can no longer succeed.
@@ -2992,10 +3064,9 @@ class ChatManager:
         for tid, state in list(self._sends.items()):
             if now - self._transfer_stall_reference(state, now) <= self.TRANSFER_STALL_TIMEOUT:
                 continue
-            self._sends.pop(tid, None)
-            state["cancel"] = True
-            state["accept_event"].set()
-            state["complete_event"].set()
+            state = self._claim_send_locked(tid)
+            if state is None:
+                continue
             entry = state["entry"]
             if entry.status in terminal:
                 continue
@@ -3016,13 +3087,9 @@ class ChatManager:
         for tid, state in list(self._receives.items()):
             if now - self._transfer_stall_reference(state, now) <= self.TRANSFER_STALL_TIMEOUT:
                 continue
-            self._receives.pop(tid, None)
-            fh = state.get("fh")
-            if fh is not None:
-                with contextlib.suppress(OSError):
-                    fh.close()
-                state["fh"] = None
-            _safe_remove(state.get("temp_path"))
+            state = self._claim_receive_locked(tid)
+            if state is None:
+                continue
             entry = state["entry"]
             if entry.status in terminal:
                 continue

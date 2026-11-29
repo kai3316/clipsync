@@ -52,6 +52,13 @@ from internal.infrastructure.runtime.internet_pairing import (
 )
 from internal.infrastructure.runtime.relay_delivery import RelayDelivery
 from internal.platform.notify import notification_mgr
+from internal.protocol.clipboard_limits import (
+    MAX_CLIPBOARD_BYTES,
+    configured_clipboard_limit,
+    encoded_clipboard_limit,
+    non_file_content_bytes,
+    peer_clipboard_limit,
+)
 from internal.protocol.codec import (
     BINARY_HEADER_SIZE,
     CLIP_FILE_MSG_TYPES,
@@ -65,7 +72,12 @@ from internal.protocol.codec import (
     has_syncable_types,
 )
 from internal.security.fingerprint import sas_code
-from internal.security.pairing import PAIRING_STATUS_PAIRED, PAIRING_TIMEOUT, fingerprint_short
+from internal.security.pairing import (
+    PAIRING_STATUS_DEAD,
+    PAIRING_STATUS_PAIRED,
+    PAIRING_TIMEOUT,
+    fingerprint_short,
+)
 from internal.sync.ai_config import AIConfigManager
 from internal.sync.file_transfer import (
     FileTooLargeError,
@@ -76,6 +88,7 @@ from internal.sync.nearby_chat import (
     CHAT_MAX_FILE_SIZE,
     CHAT_MSG_TYPES,
     ChatFileTooLargeError,
+    ChatFileTooManyChunksError,
     ChatManager,
 )
 from internal.system import updater
@@ -90,6 +103,7 @@ from internal.transport.connection import (
     TransportManager,
 )
 from internal.transport.discovery import Discovery
+from internal.transport.endpoints import merge_endpoints, normalize_endpoints, parse_endpoint
 from internal.transport.ids import peer_id_hash
 from internal.transport.peer_id import expand_id_forms
 from internal.transport.relay import (
@@ -261,6 +275,11 @@ class _OwnedDiscovery(Discovery):
         kwargs.setdefault("on_error", self._registration_failed)
         super().__init__(*args, **kwargs)
 
+    def advertised_facts(self):
+        facts = dict(super().advertised_facts())
+        facts["max_clip"] = self._owner._clipboard_limit()
+        return facts
+
     def _registration_failed(self):
         self._owner._publish(
             "runtime.error",
@@ -413,6 +432,11 @@ class LanRuntime:
     # small ping per peer per interval keeps the badge honest without turning
     # the maintenance tick into a polling loop.
     RELAY_ONLINE_PROBE_INTERVAL = 30.0
+    # TCP keepalive cannot detect a peer whose application has stopped reading
+    # while its kernel still acknowledges packets.  Paired LAN links therefore
+    # get an application-level probe and are replaced when it stays unanswered.
+    LAN_HEARTBEAT_INTERVAL = 30.0
+    LAN_HEARTBEAT_TIMEOUT = 10.0
     # How many consecutive dial failures at a *remembered* address (saved by the
     # transport or persisted in config, not a fresh sighting) before it is
     # dropped as stale.  One failure must not do it: a sleeping peer with mDNS
@@ -541,6 +565,8 @@ class LanRuntime:
         # (which runs immediately when the runtime starts) does not put a probe
         # on the wire before anything has had a chance to settle.
         self._last_relay_probe = time.monotonic()
+        self._last_lan_heartbeat = time.monotonic()
+        self._lan_heartbeats = {}
         self._deferred = {}
         self._ending_dial_at = {}
         self._snapshot = {"items": []}
@@ -557,6 +583,7 @@ class LanRuntime:
         # outrank a reply to a question asked ten seconds ago, and a late
         # announcement from before an upgrade must not outrank either.
         self._answers = {}
+        self._clip_limits = {}
         # When each peer's sighting was last *heard*, keyed by the resolved id on
         # the same clock as an answer's own stamp.  The two sources are ranked by
         # it (`_answer_overlay`), and without it there is no way to say which of
@@ -590,7 +617,9 @@ class LanRuntime:
         # the receiving and the sending half of that exchange: the assembler
         # rebuilds what a peer cut, and the send registry answers a peer's
         # request for the chunks it is missing.
-        self._clip_chunks = ClipChunkAssembler()
+        self._clip_chunks = ClipChunkAssembler(
+            max_bytes=encoded_clipboard_limit(self._clipboard_limit())
+        )
         self._clip_sends = ClipChunkSends()
         # The pairing panel reports the relay's own state beside the peers', so
         # it is given the accessor that already answers it: a peer list that
@@ -601,11 +630,18 @@ class LanRuntime:
             config, save_config, relay=None, relay_state_fn=self.relay_state
         )
         self.relay = None
-        self.delivery_queue = RelayDeliveryQueue(config_dir() / "relay_pending.json")
-        # Ledger + retry policy over the persisted queue: rows loaded from disk
-        # re-enter it as queued, so the legacy "已送达" view survives a restart.
+        self.delivery_queue = RelayDeliveryQueue(
+            config_dir() / "relay_pending.json",
+            storage_key=getattr(encryption, "storage_key", b""),
+        )
+        # Clipboard rows stay durable until a receipt settles them. Retries pick
+        # the LAN when it is available and use the relay only as the fallback.
         self.delivery = RelayDelivery(
-            self.delivery_queue, self._relay_publish_to_peer, self._delivery_changed
+            self.delivery_queue,
+            self._delivery_publish_frame,
+            self._delivery_changed,
+            available=self._delivery_route_available,
+            admissible=self._delivery_frame_admissible,
         )
         self.internet_pairing.on_unpair = self._internet_unpaired
         self.internet_pairing.send_enroll = self._send_relay_enroll
@@ -619,9 +655,7 @@ class LanRuntime:
         monitor.set_source_tracking(config.source_tracking_enabled)
         # Shared with SyncManager: push_text writes through the same wrapper so
         # a platform write failure is reported identically on both paths.
-        self._clipboard = _Writer(
-            self, writer if writer is not None else create_writer()
-        )
+        self._clipboard = _Writer(self, writer if writer is not None else create_writer())
         self.sync = _OwnedSyncManager(
             self,
             config.device_id,
@@ -795,9 +829,7 @@ class LanRuntime:
         )
         self.chat.set_own_fingerprint(pairing.get_identity().fingerprint)
         self.chat.set_on_sessions_changed(lambda: self._publish("chat.sessions.changed", {}))
-        self.chat.set_on_message(
-            lambda sid, entry: self._on_chat_message(sid, entry)
-        )
+        self.chat.set_on_message(lambda sid, entry: self._on_chat_message(sid, entry))
         # Chat file transfers report their own progress/outcome; without these
         # the desktop progress row and the phone's chat file bubble sat at 0%
         # until the transfer finished.
@@ -841,6 +873,7 @@ class LanRuntime:
                 config.port,
                 pairing,
                 max_reconnect_attempts=config.max_reconnect_attempts,
+                frame_decoder=self._decode_incoming_frame,
             )
         )
         self.ai_config = AIConfigManager(
@@ -862,6 +895,7 @@ class LanRuntime:
             )
         )
         self._restore_peers()
+        self._prune_delivery_targets()
         self._restore_timed_pause()
         self._refresh(publish=False)
 
@@ -872,6 +906,7 @@ class LanRuntime:
                 self.config.timed_pause_until = 0.0
             return
         self.sync.set_enabled(False)
+
         def resume_when_due():
             delay = max(0.0, deadline - time.time())
             if self._stop_event.wait(delay):
@@ -879,6 +914,7 @@ class LanRuntime:
             if float(getattr(self.config, "timed_pause_until", 0.0) or 0.0) != deadline:
                 return
             self.resume_sync()
+
         # Its own field, not `_maintenance`: `start()` writes the state-loop
         # thread into that one, which lost this handle — so `_cleanup` never
         # joined it and a pause due after teardown still ran `resume_sync()`
@@ -892,6 +928,7 @@ class LanRuntime:
     def _restore_peers(self):
         # Hash aliases are identified only by the protocol hash, never by a
         # shared hostname or IP address. Never promote trust from an alias.
+        set_endpoints = getattr(self.transport, "set_peer_endpoints", None)
         with config_lock:
             for real_id in list(self.config.peers):
                 alias = peer_id_hash(real_id)
@@ -901,7 +938,20 @@ class LanRuntime:
                     peer.notes = peer.notes or old.notes
                     if not peer.last_ip:
                         peer.last_ip, peer.last_port = old.last_ip, old.last_port
+                    canonical = normalize_endpoints(
+                        peer.endpoints, port=peer.last_port
+                    ) or normalize_endpoints([peer.last_ip], port=peer.last_port)
+                    endpoints = merge_endpoints(
+                        normalize_endpoints(old.endpoints, port=old.last_port), canonical
+                    )
+                    peer.endpoints = [endpoint.to_dict() for endpoint in endpoints]
+                    if endpoints:
+                        peer.last_ip, peer.last_port = endpoints[0].address, endpoints[0].port
                     self.pairing.remove_peer(alias)
+                    try:
+                        self.delivery.rename_peer(alias, real_id)
+                    except Exception:
+                        logger.debug("Could not migrate delivery queue alias", exc_info=True)
                     self._persist_dirty = True
             known = {peer.device_id for peer in self.pairing.get_known_peers()}
             for peer in self.config.peers.values():
@@ -909,6 +959,22 @@ class LanRuntime:
                     self.pairing.add_peer(
                         peer.device_id, peer.device_name, peer.public_key_pem, peer.paired
                     )
+                if callable(set_endpoints):
+                    endpoints = normalize_endpoints(
+                        peer.endpoints, port=peer.last_port, source="persisted"
+                    )
+                    if endpoints:
+                        set_endpoints(peer.device_id, endpoints)
+
+    def _prune_delivery_targets(self) -> None:
+        for peer_id in self.delivery_queue.counts():
+            real_id = self._resolve(peer_id)
+            peer = self.config.peers.get(real_id)
+            trusted = bool(getattr(peer, "paired", False)) or self._peer_is_internet_reachable(
+                real_id
+            )
+            if not trusted:
+                self.delivery.clear_peer(peer_id)
 
     @property
     def sync_state(self):
@@ -996,10 +1062,17 @@ class LanRuntime:
         def map_item(item):
             outgoing = item.get("type") == "outgoing" or item.get("direction") == "up"
             success = bool(item.get("success")) or item.get("state") in ("completed", "success")
-            status = "completed" if success else (
-                "cancelled" if item.get("cancelled") or item.get("state") == "cancelled" else (
-                    "failed" if item.get("status", "").startswith(("error", "peer_", "rejected"))
-                    else item.get("state", "pending")
+            status = (
+                "completed"
+                if success
+                else (
+                    "cancelled"
+                    if item.get("cancelled") or item.get("state") == "cancelled"
+                    else (
+                        "failed"
+                        if item.get("status", "").startswith(("error", "peer_", "rejected"))
+                        else item.get("state", "pending")
+                    )
                 )
             )
             return {
@@ -1024,6 +1097,7 @@ class LanRuntime:
                 # which downloads are its own.
                 "paste_entry": self._paste_transfers.get(item.get("transfer_id", ""), ""),
             }
+
         raw_speed = self.file_transfer.get_speed_test() or {}
         sent = int(raw_speed.get("chunks_sent", 0) or 0)
         total = int(raw_speed.get("total_chunks", 0) or 0)
@@ -1107,9 +1181,7 @@ class LanRuntime:
         archive = ""
         source = picked[0] if len(picked) == 1 else picked
         if len(picked) > 1 or os.path.isdir(picked[0]):
-            pack = _PackProgress(
-                self, os.path.basename(source) if isinstance(source, str) else ""
-            )
+            pack = _PackProgress(self, os.path.basename(source) if isinstance(source, str) else "")
             try:
                 archive_path, count = create_archive(source, on_progress=pack)
             except ArchiveEmptyError:
@@ -1136,9 +1208,7 @@ class LanRuntime:
         extra = {"origin_paths": picked} if archive else {}
         try:
             if not device_id:
-                transfer_id = self._send_file_or_refuse(
-                    subject, self.transport.broadcast, **extra
-                )
+                transfer_id = self._send_file_or_refuse(subject, self.transport.broadcast, **extra)
             else:
                 pid = self._resolve(device_id)
                 if pid in (self.transport.get_connected_peers() or []):
@@ -1154,9 +1224,7 @@ class LanRuntime:
                     # for them), so a user with only a code pairing had to send the
                     # file as a chat attachment instead.
                     send_fn = lambda data, pid=pid: self._relay_publish_to_peer(data, pid)  # noqa: E731
-                    chunk_size = ChatManager.relay_chunk_for(
-                        self.config.relay_max_message_bytes
-                    )
+                    chunk_size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
                     # The chunk itself has to fit one relay message beside its
                     # binary header; the same narrowing the chat chunk sender does.
                     chunk_size = min(
@@ -1225,8 +1293,14 @@ class LanRuntime:
             if action == "delete":
                 return self.file_transfer.delete_history_by_id(transfer_id)
             if action == "retry":
-                entry = next((item for item in self.file_transfer.get_history()
-                              if item.get("transfer_id") == transfer_id), None)
+                entry = next(
+                    (
+                        item
+                        for item in self.file_transfer.get_history()
+                        if item.get("transfer_id") == transfer_id
+                    ),
+                    None,
+                )
                 if not entry or entry.get("direction") != "up" or not entry.get("source_path"):
                     raise ApplicationError("INVALID_ARGUMENT", "Transfer cannot be retried")
                 peer_id = entry.get("peer_id") or ""
@@ -1242,10 +1316,12 @@ class LanRuntime:
                     return self._send_files(list(origin), peer_id)
                 send_fn = (
                     (lambda data: self.transport.send_to_peer(peer_id, data))
-                    if peer_id else self.transport.broadcast
+                    if peer_id
+                    else self.transport.broadcast
                 )
                 return self._send_file_or_refuse(entry["source_path"], send_fn)
             raise ApplicationError("INVALID_ARGUMENT", "Unknown transfer action")
+
         # Blocking: a retry re-archives its selection, and that is the slow half
         # of this callback -- the other actions answer immediately.
         return self._command(run, blocking=True)
@@ -1261,6 +1337,7 @@ class LanRuntime:
         notification, history and the once-guarded callbacks are identical to
         cancelling that row by hand.
         """
+
         def run():
             cancelled = 0
             for item in self.file_transfer.get_transfers():
@@ -1268,12 +1345,12 @@ class LanRuntime:
                 if not transfer_id:
                     continue
                 send_fn = (
-                    self.file_transfer.get_transfer_send_fn(transfer_id)
-                    or self.transport.broadcast
+                    self.file_transfer.get_transfer_send_fn(transfer_id) or self.transport.broadcast
                 )
                 if self.file_transfer.cancel_transfer(transfer_id, send_fn):
                     cancelled += 1
             return cancelled
+
         return self._command(run)
 
     def clear_transfer_history(self):
@@ -1294,10 +1371,12 @@ class LanRuntime:
         update asset, a collected log) go with the rest of them, since the
         question the button answers is "clear the history".
         """
+
         def run():
             cleared = len(self.file_transfer.get_history())
             self.file_transfer.clear_history()
             return cleared
+
         return self._command(run)
 
     def _open_transfer_path(self, action, transfer_id):
@@ -1329,7 +1408,7 @@ class LanRuntime:
         path = entry.get("saved_path") or ""
         if not path:
             raise ApplicationError("INVALID_ARGUMENT", "Transfer has no saved file")
-        ok, detail = (open_file(path) if action == "open" else reveal_folder(path))
+        ok, detail = open_file(path) if action == "open" else reveal_folder(path)
         if not ok:
             if detail in (FILE_NOT_FOUND, FOLDER_NOT_FOUND):
                 raise ApplicationError("NOT_FOUND", "The file is no longer on disk")
@@ -1356,8 +1435,7 @@ class LanRuntime:
         bool and never raises: the HTTP layer only renders success/failure.
         """
         action = {"history_delete": "delete"}.get(action, action)
-        if action not in ("cancel", "pause", "resume", "accept", "reject",
-                          "delete", "retry"):
+        if action not in ("cancel", "pause", "resume", "accept", "reject", "delete", "retry"):
             return False
         try:
             self.transfer_action(action, transfer_id)
@@ -1530,9 +1608,7 @@ class LanRuntime:
         with self._archive_lock:
             # Pruned here rather than on a timer: this is the only reader, and a
             # window that has run out is indistinguishable from no window.
-            for peer, (asked_entry, deadline, token) in list(
-                self._clip_file_outstanding.items()
-            ):
+            for peer, (asked_entry, deadline, token) in list(self._clip_file_outstanding.items()):
                 if deadline <= now:
                     del self._clip_file_outstanding[peer]
                     continue
@@ -1587,9 +1663,7 @@ class LanRuntime:
             pid = self._resolve(device_id)
             if not pid:
                 raise ApplicationError("NOT_CONNECTED", "Device is not connected")
-            if not (
-                self.pairing.is_peer_paired(pid) or self._peer_is_internet_reachable(pid)
-            ):
+            if not (self.pairing.is_peer_paired(pid) or self._peer_is_internet_reachable(pid)):
                 # Either pairing is enough.  A pinned certificate is the LAN
                 # side's answer to "is this device trusted"; an internet
                 # pairing's channel key is the same trust reached a different
@@ -1695,14 +1769,12 @@ class LanRuntime:
         # Both are per-file/size facts the offer already names, so a refusal here
         # costs a click instead of a transfer that would be refused on arrival.
         max_bytes = self.file_transfer.max_file_bytes()
-        oversized = next(
-            (item for item in files if int(item.get("size") or 0) > max_bytes), None
-        )
+        oversized = next((item for item in files if int(item.get("size") or 0) > max_bytes), None)
         if oversized is not None:
             raise ApplicationError(
                 "PASTE_TOO_LARGE",
                 f"{oversized.get('name') or 'A file'} exceeds the "
-                f"{max_bytes // (1024 ** 2)} MB file size limit",
+                f"{max_bytes // (1024**2)} MB file size limit",
             )
         try:
             lan_route = (self._resolve(device) or device) in (
@@ -1714,7 +1786,7 @@ class LanRuntime:
         if not lan_route and relay_mb > 0 and total_bytes > relay_mb * 1024 * 1024:
             raise ApplicationError(
                 "PASTE_RELAY_TOO_LARGE",
-                f"This paste is {total_bytes // (1024 ** 2)} MB, over the "
+                f"This paste is {total_bytes // (1024**2)} MB, over the "
                 f"{relay_mb} MB limit for pasting over the internet relay",
             )
         confirm_mb = int(getattr(self.config, "confirm_large_file_mb", 0) or 0)
@@ -1724,7 +1796,7 @@ class LanRuntime:
             # is not a contract.
             raise ApplicationError(
                 "PASTE_CONFIRM_REQUIRED",
-                f"This paste is {total_bytes // (1024 ** 2)} MB and needs confirmation",
+                f"This paste is {total_bytes // (1024**2)} MB and needs confirmation",
                 details={
                     "total_bytes": total_bytes,
                     "threshold_bytes": confirm_mb * 1024 * 1024,
@@ -2023,9 +2095,7 @@ class LanRuntime:
                 self._paste_transfers.pop(other_id, None)
         if timer is not None:
             timer.cancel()
-        logger.info(
-            "On-demand paste transfer failed (%s): entry %s", status, entry_key[:8]
-        )
+        logger.info("On-demand paste transfer failed (%s): entry %s", status, entry_key[:8])
         self._fail_pending_paste(pending, status or "failed")
 
     def _fail_pending_paste(self, pending, reason: str) -> None:
@@ -2440,9 +2510,7 @@ class LanRuntime:
             # Asked before the dial, which is the other half of the point: a
             # click that cannot be kept must not reach across the network, least
             # of all to a device that has not agreed to a pairing.
-            raise ApplicationError(
-                "update.no_asset", "This device has no installer to send yet"
-            )
+            raise ApplicationError("update.no_asset", "This device has no installer to send yet")
         if pid not in self.transport.get_connected_peers():
             # Not a paired peer, so nothing here will dial it on its own -- and
             # the offer is the one thing this side wants to send.  The dial
@@ -2483,9 +2551,7 @@ class LanRuntime:
                 "update.offer_failed", "The update could not be offered to that device"
             ) from exc
         reason = answer.get("reason", "no_answer")
-        logger.info(
-            "Offered update %s to peer %s: %s", __version__, str(pid)[:12], reason
-        )
+        logger.info("Offered update %s to peer %s: %s", __version__, str(pid)[:12], reason)
         # *reason* rather than a bare boolean: "sent" was true of a no-op too,
         # and the click that produced the offer is a person who expects the
         # other device to move.  "accepted" is the peer asking for the asset
@@ -2619,14 +2685,21 @@ class LanRuntime:
         if not same_platform:
             logger.info(
                 "Refusing update offer %r from %s: platform %s/%s vs %s/%s",
-                version, str(pid)[:12], peer_os, peer_arch, mine_os, mine_arch,
+                version,
+                str(pid)[:12],
+                peer_os,
+                peer_arch,
+                mine_os,
+                mine_arch,
             )
             self._say_no_update_here(pid, "other_platform")
             return
         if not updater.is_newer(version, __version__):
             logger.info(
                 "Refusing update offer %r from %s: not newer than %s",
-                version, str(pid)[:12], __version__,
+                version,
+                str(pid)[:12],
+                __version__,
             )
             self._say_no_update_here(pid, "not_newer")
             return
@@ -2701,9 +2774,7 @@ class LanRuntime:
         # answer either way, and the click that sent the offer is waiting.
         self._resolve_offer_answer(pid, "accepted")
         if peer_version and not updater.is_newer(__version__, peer_version):
-            logger.info(
-                "Peer %s asked for an update but runs %s", str(pid)[:12], peer_version
-            )
+            logger.info("Peer %s asked for an update but runs %s", str(pid)[:12], peer_version)
             self._say_no_update_here(pid, "not_newer")
             return
         cached = updater.get_cached_asset()
@@ -2912,9 +2983,7 @@ class LanRuntime:
             # question the person did not ask: a device with nothing to hand
             # over is not news about a button they pressed.  The next window
             # tries again; the log is where the asking is recorded.
-            logger.info(
-                "Peer %s has no update to send: %s", str(pid)[:12], reason or "unavailable"
-            )
+            logger.info("Peer %s has no update to send: %s", str(pid)[:12], reason or "unavailable")
             return
         self._publish(
             "update.peer_unavailable",
@@ -3116,13 +3185,13 @@ class LanRuntime:
                 time.monotonic() + AUTO_UPDATE_RETRY,
                 version,
             )
-            self._auto_update_quiet[pid] = (
-                time.monotonic() + AUTO_UPDATE_ANSWER_WINDOW
-            )
+            self._auto_update_quiet[pid] = time.monotonic() + AUTO_UPDATE_ANSWER_WINDOW
             self._auto_update_busy = True
         logger.info(
             "Peer %s runs %s, newer than %s here; asking it for the update",
-            str(pid)[:12], version, __version__,
+            str(pid)[:12],
+            version,
+            __version__,
         )
         # Its own thread: the fetch dials, and the tick holds the pairing lock.
         threading.Thread(
@@ -3216,9 +3285,7 @@ class LanRuntime:
                     )
                     return
                 except Exception:
-                    logger.warning(
-                        "Automatic update from %s failed", str(pid)[:12], exc_info=True
-                    )
+                    logger.warning("Automatic update from %s failed", str(pid)[:12], exc_info=True)
                     return
         finally:
             # Released when the request is away, not when the answer comes: the
@@ -3368,9 +3435,7 @@ class LanRuntime:
         logger.info("Asked %d device(s) for their logs", len(asked))
         return {
             "requested": len(asked),
-            "devices": [
-                {"device_id": pid, "name": self._peer_name(pid) or ""} for pid in asked
-            ],
+            "devices": [{"device_id": pid, "name": self._peer_name(pid) or ""} for pid in asked],
         }
 
     def _known_device(self, pid: str) -> bool:
@@ -3507,9 +3572,7 @@ class LanRuntime:
         )
 
     def _on_file_received(self, transfer_id, saved_path, _file_name):
-        kind, sender, sha256, signature, entry = self.file_transfer.take_received_info(
-            transfer_id
-        )
+        kind, sender, sha256, signature, entry = self.file_transfer.take_received_info(transfer_id)
         if kind == "clip_file":
             # One file of a paste pulled on demand (or of a plain 下载).  A paste
             # collects it and reports only when the whole selection is here; a
@@ -3666,6 +3729,7 @@ class LanRuntime:
             # moves a conversation.
             self._publish("chat.sessions.changed", {})
             return {"ok": True, "muted": sorted(self._chat_muted)}
+
         return self._command(run)
 
     def _chat_entry(self, session_id, entry):
@@ -3938,7 +4002,8 @@ class LanRuntime:
     def _open_chat(self, pid, peer_name):
         """Start the conversation and hand back its id, or None if suppressed."""
         return self.chat.start_session(
-            pid, peer_name,
+            pid,
+            peer_name,
             self.chat.shorten_fingerprint(self.pairing.get_peer_fingerprint(pid)),
             self._chat_send_fn(pid),
         )
@@ -4007,9 +4072,7 @@ class LanRuntime:
             return pid
         if not self._connect(pid, no_auto_pairing=no_auto_pairing):
             return None
-        deadline = time.monotonic() + (
-            self.CHAT_CONNECT_TIMEOUT if timeout is None else timeout
-        )
+        deadline = time.monotonic() + (self.CHAT_CONNECT_TIMEOUT if timeout is None else timeout)
         while True:
             # Re-resolved every pass: the handshake that completes mid-wait is
             # what makes the mapping exist, so this is the moment it appears.
@@ -4047,6 +4110,7 @@ class LanRuntime:
                 # shape for one is the wire shape for the other.
                 return self.chat.delete_message(session_id, text)
             raise ApplicationError("INVALID_ARGUMENT", "Unknown chat action")
+
         return self._command(run)
 
     def chat_typing(self, session_id, typing):
@@ -4059,6 +4123,7 @@ class LanRuntime:
             return self.chat.report_typing(
                 session_id, bool(typing), self._chat_send_fn(session["peer_id"])
             )
+
         return self._command(run)
 
     def chat_file(self, action, session_id, transfer_id="", path=""):
@@ -4081,8 +4146,12 @@ class LanRuntime:
                     # language rather than this one's.
                     raise ApplicationError(
                         "CHAT_FILE_TOO_LARGE",
-                        "File exceeds the "
-                        f"{CHAT_MAX_FILE_SIZE // (1024 ** 3)} GiB chat file limit",
+                        f"File exceeds the {CHAT_MAX_FILE_SIZE // (1024**3)} GiB chat file limit",
+                    ) from None
+                except ChatFileTooManyChunksError:
+                    raise ApplicationError(
+                        "CHAT_FILE_TOO_MANY_CHUNKS",
+                        "File cannot be sent with the current relay chunk size",
                     ) from None
             if action == "accept":
                 return self.chat.accept_file(session_id, transfer_id, send_fn)
@@ -4091,6 +4160,7 @@ class LanRuntime:
             if action == "cancel":
                 return self.chat.cancel_file(session_id, transfer_id)
             raise ApplicationError("INVALID_ARGUMENT", "Unknown chat file action")
+
         return self._command(run)
 
     def _enter(self):
@@ -4348,7 +4418,9 @@ class LanRuntime:
             set_link_checker = getattr(self.discovery, "set_link_checker", None)
             if set_link_checker is not None:
                 set_link_checker(
-                    lambda pid: pid in set(self.transport.get_connected_peers() or ())
+                    lambda pid: (
+                        self._resolve(pid) in set(self.transport.get_connected_peers() or ())
+                    )
                 )
             # A password mismatch and a crypto-setting mismatch both used to
             # reconnect forever with only a DEBUG line; the transport now stops
@@ -4660,7 +4732,9 @@ class LanRuntime:
             if elapsed > 1.0:
                 logger.warning(
                     "LAN runtime teardown: %s took %.1fs (%s)",
-                    name, elapsed, "ok" if ok else "incomplete",
+                    name,
+                    elapsed,
+                    "ok" if ok else "incomplete",
                 )
         # The pause's own stop signal, so a resume scheduled past teardown
         # does not wake and call `resume_sync()` against a stopped runtime.
@@ -4701,6 +4775,78 @@ class LanRuntime:
     def _tick(self):
         with self._pairing_ops:
             self._tick_locked()
+
+    def _note_lan_activity(self, peer_id: str) -> None:
+        with self._probes_lock:
+            self._lan_heartbeats.pop(peer_id, None)
+
+    def _probe_lan_online(self) -> None:
+        """Replace paired LAN connections whose application has stopped answering."""
+        now = time.monotonic()
+        try:
+            connected = set(self.transport.get_connected_peers() or ())
+        except Exception:
+            logger.debug("LAN heartbeat: connected peers unavailable", exc_info=True)
+            return
+        timed_out = set()
+        with self._probes_lock:
+            for pid, (_ping_id, sent_at) in list(self._lan_heartbeats.items()):
+                if pid not in connected:
+                    self._lan_heartbeats.pop(pid, None)
+                elif now - sent_at >= self.LAN_HEARTBEAT_TIMEOUT:
+                    self._lan_heartbeats.pop(pid, None)
+                    timed_out.add(pid)
+        for pid in timed_out:
+            logger.warning("LAN peer %s stopped answering; replacing its connection", pid[:12])
+            try:
+                self.transport.invalidate_peer(pid)
+            except Exception:
+                logger.debug("LAN heartbeat: could not invalidate %s", pid[:12], exc_info=True)
+        if now - self._last_lan_heartbeat < self.LAN_HEARTBEAT_INTERVAL:
+            return
+        self._last_lan_heartbeat = now
+        for pid in connected:
+            if pid in timed_out:
+                continue
+            try:
+                if not self.pairing.is_peer_paired(pid):
+                    continue
+            except Exception:
+                logger.debug(
+                    "LAN heartbeat: pairing state unavailable for %s",
+                    pid[:12],
+                    exc_info=True,
+                )
+                continue
+            ping_id = secrets.token_hex(6)
+            with self._probes_lock:
+                if pid in self._lan_heartbeats:
+                    continue
+                self._lan_heartbeats[pid] = (ping_id, now)
+            try:
+                sent = self.transport.send_to_peer(
+                    pid,
+                    encode_frame(
+                        {
+                            "msg_type": "device_ping",
+                            "ping_id": ping_id,
+                            "ts": time.time(),
+                        },
+                        source_device=self.config.device_id,
+                    ),
+                )
+            except Exception:
+                sent = False
+                logger.debug("LAN heartbeat to %s failed", pid[:12], exc_info=True)
+            if not sent:
+                with self._probes_lock:
+                    pending = self._lan_heartbeats.get(pid)
+                    if pending is not None and pending[0] == ping_id:
+                        self._lan_heartbeats.pop(pid, None)
+                try:
+                    self.transport.invalidate_peer(pid)
+                except Exception:
+                    logger.debug("LAN heartbeat: could not invalidate %s", pid[:12], exc_info=True)
 
     def _probe_relay_online(self):
         """Keep the pairing card's online badge honest for idle peers.
@@ -4785,6 +4931,7 @@ class LanRuntime:
                     self._publish("netpair.code.expired", payload)
                 else:
                     self._publish(name, payload)
+        self._probe_lan_online()
         self._probe_relay_online()
         # Fragmented clipboard frames: ask for the gaps in one that has gone
         # quiet, and forget the ones nobody is going to finish.
@@ -4936,14 +5083,17 @@ class LanRuntime:
 
     def _delivery_changed(self, peer_id, msg_id, status, content_hash, kind, session_id):
         """Publish one send-ledger transition (legacy ``internet_delivery``)."""
-        self._publish("relay.delivery.changed", {
-            "peer_id": peer_id,
-            "msg_id": msg_id,
-            "status": status,
-            "content_hash": content_hash,
-            "kind": kind,
-            "session_id": session_id,
-        })
+        self._publish(
+            "relay.delivery.changed",
+            {
+                "peer_id": peer_id,
+                "msg_id": msg_id,
+                "status": status,
+                "content_hash": content_hash,
+                "kind": kind,
+                "session_id": session_id,
+            },
+        )
 
     def _relay_state_changed(self, state):
         self._publish("relay.state.changed", {"state": state})
@@ -4972,9 +5122,7 @@ class LanRuntime:
                 )
             )
         except Exception:
-            logger.warning(
-                "relay enroll to %s failed", str(peer_id)[:12], exc_info=True
-            )
+            logger.warning("relay enroll to %s failed", str(peer_id)[:12], exc_info=True)
             return False
 
     def relay_state(self):
@@ -4993,7 +5141,7 @@ class LanRuntime:
             return "connecting"
 
     def delivery_counts(self):
-        """Per-peer queued relay sends: ``{"peers": {peer_id: count}}``."""
+        """Per-peer unacknowledged deliveries: ``{"peers": {peer_id: count}}``."""
         return self.delivery.counts()
 
     def clear_relay_delivery(self):
@@ -5034,7 +5182,7 @@ class LanRuntime:
         # frame that is not from the relay still has to come from a peer in the
         # repository (see ``_on_peer_message``), and the relay has its own gate
         # (``_peer_is_internet_reachable``).
-        for pid in (getattr(self.config, "netpair_secrets", {}) or {}):
+        for pid in getattr(self.config, "netpair_secrets", {}) or {}:
             if pid != device_id and peer_id_hash(pid) == device_id:
                 return pid
         return device_id
@@ -5152,8 +5300,9 @@ class LanRuntime:
 
         ``force`` is the user's own click: an in-flight dial from discovery or a
         chat invite must not swallow an explicit "Connect"/"Pair" -- the person
-        asking again is a new reason to try, and the address may have changed.  A
-        background source keeps the in-flight dedupe (see below).
+        asking again is a new reason to try, and the address may have changed.
+        It also lifts a manual-disconnect hold; a background source keeps both
+        the in-flight dedupe (see below) and the hold.
 
         ``no_auto_pairing`` is the nearby-chat flow's, and it is the default
         that matters here: a dial made to sync or to pair *should* offer the
@@ -5174,6 +5323,26 @@ class LanRuntime:
             return False
         address = found[:3]
         source = found[3]
+        endpoints = []
+        if source == "sighting":
+            for key, info in self._sightings().items():
+                if self._resolve(key) == pid:
+                    endpoints = normalize_endpoints(
+                        info.get("endpoints") or [info["address"]],
+                        port=info["port"],
+                        source="mdns",
+                    )
+                    break
+        elif source == "persisted":
+            with config_lock:
+                peer = self.config.peers.get(pid)
+                if peer is not None:
+                    endpoints = normalize_endpoints(
+                        peer.endpoints, port=peer.last_port, source="persisted"
+                    )
+        set_endpoints = getattr(self.transport, "set_peer_endpoints", None)
+        if endpoints and callable(set_endpoints):
+            set_endpoints(pid, endpoints)
         now = time.monotonic()
         with self._lock:
             # A dial already in flight for this peer: return the same answer
@@ -5192,13 +5361,15 @@ class LanRuntime:
             self._dial_addresses[pid] = (address[1], address[2])
             if force:
                 self._connect_announced.add(self._resolve(pid))
-        self.transport.connect_to_peer(pid, *address, no_auto_pairing=no_auto_pairing)
+        self.transport.connect_to_peer(
+            pid, *address, no_auto_pairing=no_auto_pairing, explicit=force
+        )
         return True
 
     def _receive_relay(self, frame, topic="", key_index=0):
         if not frame or self._stop_event.is_set():
             return
-        msg = decode_message(frame)
+        msg = self._decode_incoming_frame(frame)
         if msg is None:
             self._error("RELAY_FRAME_INVALID")
             return
@@ -5269,11 +5440,15 @@ class LanRuntime:
             # topic→secret lookup that tells a frame of ours from a stranger's
             # has to see the codes we generated as well as the pairs we hold.
             result = self.internet_pairing.handle_hello(
-                source, payload.get("peer_id", ""), payload.get("device_name", "") or "", topic,
+                source,
+                payload.get("peer_id", ""),
+                payload.get("device_name", "") or "",
+                topic,
                 dh_pub=payload.get("dh_pub", ""),
             )
             if not result["accepted"]:
                 return
+            self._note_clipboard_limit(result["peer_id"], payload.get("max_clip", 0))
             if result["reply"]:
                 # Only the generator owes one, and the enterer has nothing else
                 # to learn our real device id from: without this the pair stays
@@ -5282,13 +5457,16 @@ class LanRuntime:
             # A confirmed handshake is proof the peer is alive, so the pairing
             # card can show it online immediately rather than waiting for its
             # next status pull (legacy pushed the same liveness fields).
-            self._publish("netpair.peer.changed", {
-                "peer_id": result["peer_id"],
-                "name": payload.get("device_name", ""),
-                "status": "paired",
-                "online": True,
-                "last_seen": int(time.time()),
-            })
+            self._publish(
+                "netpair.peer.changed",
+                {
+                    "peer_id": result["peer_id"],
+                    "name": payload.get("device_name", ""),
+                    "status": "paired",
+                    "online": True,
+                    "last_seen": int(time.time()),
+                },
+            )
             self._publish("devices.changed", self.devices())
             return
         # A frame is proof of two things before it is routed: that its sender is
@@ -5304,9 +5482,6 @@ class LanRuntime:
             # The service accepted two arguments before this release; keep a
             # mixed-version update working until both ends are on it.
             note_source(source)
-        # ...and it proves the peer reachable, so retry whatever is still queued
-        # for it (a cheap no-op when nothing is queued).
-        self.delivery.retry_peer(source)
         # Bind the frame's self-declared source to the channel it arrived on.
         # A topic is derived from a shared secret, so holding that secret
         # entitles a peer to speak *as* the identity bound to that channel and
@@ -5365,6 +5540,7 @@ class LanRuntime:
             if isinstance(msg_id, str) and msg_id:
                 self.delivery.note_ack(source, msg_id)
             return
+        self.delivery.retry_peer(source)
         if kind in ("device_ping", "device_pong"):
             if self._peer_is_internet_reachable(source):
                 self._handle_device_probe(kind, getattr(msg, "_raw_payload", {}), source, True)
@@ -5421,16 +5597,25 @@ class LanRuntime:
             # row's own restore and purge buttons are handed.
             self._refresh()
             return
+        get_endpoints = getattr(self.discovery, "get_peer_endpoints", None)
+        records = get_endpoints(pid) if callable(get_endpoints) else []
+        endpoints = normalize_endpoints(records, port=port, source="mdns")
+        if not endpoints:
+            endpoints = normalize_endpoints([address], port=port, source="mdns")
         row = {
             "name": name,
             "named": named,
             "address": address,
             "port": port,
+            "endpoints": [endpoint.to_dict() for endpoint in endpoints],
             "version": version,
             "os": os_name,
             "arch": arch,
             "app": app,
         }
+        set_endpoints = getattr(self.transport, "set_peer_endpoints", None)
+        if callable(set_endpoints):
+            set_endpoints(pid, endpoints)
         with self._lock:
             # Announced again: whatever it said before it went quiet is replaced
             # by what it is saying now, and it is no longer a lapsed sighting.
@@ -5438,6 +5623,9 @@ class LanRuntime:
             self._lost_sightings.pop(pid, None)
             self._discovered[pid] = row
         real = self._resolve(pid)
+        get_clipboard_limit = getattr(self.discovery, "get_peer_clipboard_limit", None)
+        if callable(get_clipboard_limit):
+            self._note_clipboard_limit(real, get_clipboard_limit(pid))
         with self._lock:
             # When this machine heard it, on the same clock as an answer's own
             # stamp (`_answer_overlay`).  Kept beside the row rather than inside
@@ -5496,9 +5684,7 @@ class LanRuntime:
         # Refresh/deferred sends run on the maintenance thread after handoff.
         self._dirty.set()
 
-    def _security_alert(
-        self, name, pid, _expected="", _received="", new_cert="", changed=None
-    ):
+    def _security_alert(self, name, pid, _expected="", _received="", new_cert="", changed=None):
         """A peer could not prove the certificate it presented.
 
         Two different situations used to arrive here as one: a certificate that
@@ -5730,6 +5916,8 @@ class LanRuntime:
     def _persist(self):
         known = self.pairing.get_known_peers()
         changed = self._persist_dirty
+        sightings = {self._resolve(key): info for key, info in self._sightings().items()}
+        get_endpoints = getattr(self.transport, "get_peer_endpoints", None)
         with config_lock:
             for peer in known:
                 existing = self.config.peers.get(peer.device_id)
@@ -5742,6 +5930,27 @@ class LanRuntime:
                 address = self._address(peer.device_id)
                 if address:
                     _, value.last_ip, value.last_port = address
+                incoming = []
+                if callable(get_endpoints):
+                    incoming.extend(get_endpoints(peer.device_id))
+                sighting = sightings.get(peer.device_id)
+                if sighting is not None:
+                    incoming.extend(
+                        normalize_endpoints(
+                            sighting.get("endpoints") or [sighting["address"]],
+                            port=sighting["port"],
+                            source="mdns",
+                        )
+                    )
+                endpoints = merge_endpoints(
+                    normalize_endpoints(value.endpoints, port=value.last_port), incoming
+                )
+                if endpoints:
+                    value.endpoints = [endpoint.to_dict() for endpoint in endpoints]
+                    value.last_ip, value.last_port = (
+                        endpoints[0].address,
+                        endpoints[0].port,
+                    )
                 if value != existing:
                     self.config.peers[peer.device_id] = value
                     changed = True
@@ -5770,11 +5979,7 @@ class LanRuntime:
         """
         with config_lock:
             archived = dict(self.config.removed_peers)
-        moves = {
-            pid: real
-            for pid in archived
-            if (real := self._resolve(pid)) != pid
-        }
+        moves = {pid: real for pid in archived if (real := self._resolve(pid)) != pid}
         if not moves:
             return
         with config_lock:
@@ -5793,6 +5998,13 @@ class LanRuntime:
                     existing.notes = existing.notes or peer.notes
                     if not existing.last_ip:
                         existing.last_ip, existing.last_port = peer.last_ip, peer.last_port
+                    existing.endpoints = [
+                        endpoint.to_dict()
+                        for endpoint in merge_endpoints(
+                            normalize_endpoints(peer.endpoints, port=peer.last_port),
+                            normalize_endpoints(existing.endpoints, port=existing.last_port),
+                        )
+                    ]
                     existing.removed_at = max(existing.removed_at, peer.removed_at)
             self._persist_dirty = True
 
@@ -5867,9 +6079,7 @@ class LanRuntime:
             # network — and there is one row per device, so whichever producer
             # draws it has to carry the other join's facts.  Read once per pass
             # rather than per row; it is two config tables.
-            internet = {
-                net["peer_id"]: net for net in self.internet_pairing.paired_peers()
-            }
+            internet = {net["peer_id"]: net for net in self.internet_pairing.paired_peers()}
             rows = []
             # Which ids the loop below actually drew a row for, as opposed to
             # which ones it looked at.  The internet pairs are added after it
@@ -6010,9 +6220,7 @@ class LanRuntime:
                         "dialable": dialable,
                         "pairing_status": status,
                         "pairing_code": request[1] if request else "",
-                        "sas": sas_code(
-                            mine, fingerprint, self.pairing.get_pairing_context(pid)
-                        )
+                        "sas": sas_code(mine, fingerprint, self.pairing.get_pairing_context(pid))
                         if mine and fingerprint
                         else "",
                         "archived": False,
@@ -6176,11 +6384,7 @@ class LanRuntime:
             # notice, and saying that a second after the user broke the pairing
             # would contradict the thing they just did.  The transition is still
             # recorded below, so it is not announced a tick later instead.
-            ending = {
-                pid
-                for pid, (kind, _) in self._deferred.items()
-                if kind in ENDING_MSG_TYPES
-            }
+            ending = {pid for pid, (kind, _) in self._deferred.items() if kind in ENDING_MSG_TYPES}
             for pid in sorted(connected - self._connected_seen):
                 arrived.add(pid)
                 if pid not in ending:
@@ -6233,6 +6437,7 @@ class LanRuntime:
         # all — legacy's start-only offer reached whoever happened to be
         # connected at that instant and never retried.
         for pid in sorted(arrived):
+            self.delivery.retry_peer(pid)
             self.internet_pairing.offer_enroll(pid)
 
     def _nameable_device(self, pid):
@@ -6285,6 +6490,7 @@ class LanRuntime:
             self._save_config()
             self._refresh()
             return {"ok": True}
+
         return self._command(run)
 
     def manual_connect(self, address: str, port: int):
@@ -6316,14 +6522,17 @@ class LanRuntime:
             raise ApplicationError("INVALID_ARGUMENT", "Invalid port") from None
         if not 1 <= port <= 65535:
             raise ApplicationError("INVALID_ARGUMENT", "Invalid port")
-        if ":" in address:
+        endpoint = parse_endpoint(address, port)
+        if endpoint is not None and endpoint.port == port:
+            address = endpoint.host
+        elif ":" in address:
             raise ApplicationError("INVALID_ARGUMENT", "Put the port in its own field")
 
         before = set(self.transport.get_connected_peers() or ())
         dial_id = f"manual-{uuid.uuid4().hex[:12]}"
         logger.info("Manual connect to %s:%d", address, port)
         try:
-            self.transport.connect_to_peer(dial_id, address, address, port)
+            self.transport.connect_to_peer(dial_id, address, address, port, explicit=True)
         except Exception as exc:
             logger.warning("Manual connect could not start: %s", exc)
             raise ApplicationError(
@@ -6497,6 +6706,11 @@ class LanRuntime:
         """
         if self.pairing.is_peer_paired(pid):
             return
+        if self.pairing.get_pairing_status(pid) in PAIRING_STATUS_DEAD:
+            return
+        if not self.transport.peer_identity_proved(pid):
+            logger.warning("Ignoring pairing confirmation from unproved peer %s", str(pid)[:12])
+            return
         try:
             code = self.pairing.generate_shared_pairing_code(pid)
         except Exception:
@@ -6533,15 +6747,30 @@ class LanRuntime:
                 # Archive whatever is known so the device can be restored even
                 # when it was never a saved peer (a discovered-only card).
                 name, address, port = self._removal_info(pid)
+                saved_endpoints = normalize_endpoints(
+                    peer.endpoints if peer else [], port=peer.last_port if peer else port
+                )
+                incoming = []
+                get_endpoints = getattr(self.transport, "get_peer_endpoints", None)
+                if callable(get_endpoints):
+                    incoming.extend(normalize_endpoints(get_endpoints(pid), port=port))
+                if not incoming and address:
+                    incoming.extend(normalize_endpoints([address], port=port))
+                endpoints = merge_endpoints(saved_endpoints, incoming)
                 self.config.removed_peers[pid] = PeerInfo(
                     device_id=pid,
                     device_name=(peer.device_name if peer else "") or name or pid,
                     public_key_pem=peer.public_key_pem if peer else "",
                     paired=False,
                     notes=peer.notes if peer else "",
-                    last_ip=(peer.last_ip if peer else "") or address or "",
-                    last_port=(peer.last_port if peer else 0) or port or 0,
+                    last_ip=endpoints[0].address
+                    if endpoints
+                    else ((peer.last_ip if peer else "") or address or ""),
+                    last_port=endpoints[0].port
+                    if endpoints
+                    else ((peer.last_port if peer else 0) or port or 0),
                     removed_at=time.time(),
+                    endpoints=[endpoint.to_dict() for endpoint in endpoints],
                 )
             self.config.peers.pop(pid, None)
             alias = peer_id_hash(pid)
@@ -6628,6 +6857,7 @@ class LanRuntime:
                     last_ip=archived.last_ip,
                     last_port=archived.last_port,
                     removed_at=0.0,
+                    endpoints=[dict(endpoint) for endpoint in archived.endpoints],
                 )
                 saved = False
         if not saved:
@@ -6636,6 +6866,9 @@ class LanRuntime:
             # without lifting it a pairing the peer initiates is refused.
             try:
                 self.transport.allow_peer(pid)
+                set_endpoints = getattr(self.transport, "set_peer_endpoints", None)
+                if callable(set_endpoints):
+                    set_endpoints(pid, archived.endpoints)
             except Exception:
                 logger.debug("Restore could not lift rejection")
         # A restored device is one this runtime has to be able to *see* again:
@@ -6895,9 +7128,7 @@ class LanRuntime:
             known = set(self.config.peers)
         with self._lock:
             sighted = {self._resolve(pid) for pid in self._discovered}
-        return sorted(
-            (known | sighted) - self._archived_ids() - {self.config.device_id}
-        )
+        return sorted((known | sighted) - self._archived_ids() - {self.config.device_id})
 
     def _toggle_discovery(self, enabled, start, stop, key, code):
         # Deliberately outside ``_command``: the toggle only touches mDNS, and
@@ -6919,9 +7150,7 @@ class LanRuntime:
             self._leave()
         state = self.discovery_state()
         if state[key] is not enabled:
-            raise ApplicationError(
-                code, "Could not change the LAN setting", retryable=True
-            )
+            raise ApplicationError(code, "Could not change the LAN setting", retryable=True)
         self._publish("discovery.changed", state)
         return state
 
@@ -7216,6 +7445,45 @@ class LanRuntime:
             return peer is not None and bool(getattr(peer, "paired", False))
         return False
 
+    def _delivery_route_available(self, peer_id: str) -> bool:
+        if self._stop_event.is_set() or not self.config.sync_enabled or not self.syncs_to(peer_id):
+            return False
+        try:
+            if peer_id in set(
+                self.transport.get_connected_peers() or ()
+            ) and self.pairing.is_peer_paired(peer_id):
+                return True
+        except Exception:
+            logger.debug("Delivery route: LAN state unavailable", exc_info=True)
+        return bool(
+            self.config.internet_sync_enabled
+            and self.relay is not None
+            and self.relay_state() == "online"
+            and self._peer_is_internet_reachable(peer_id)
+        )
+
+    def _delivery_frame_admissible(self, peer_id: str, _msg_id: str, frame: bytes) -> bool:
+        msg = self._decode_frame(frame)
+        if msg is None or getattr(msg, "msg_type", "clipboard") != "clipboard":
+            return False
+        content_bytes = non_file_content_bytes(msg.content)
+        return (
+            content_bytes <= self._clipboard_limit()
+            and content_bytes <= self._peer_clipboard_limit(peer_id)
+        )
+
+    def _delivery_publish_frame(self, frame: bytes, peer_id: str) -> bool:
+        try:
+            if (
+                peer_id in set(self.transport.get_connected_peers() or ())
+                and self.pairing.is_peer_paired(peer_id)
+                and self._send_clip_frame(peer_id, frame)
+            ):
+                return True
+        except Exception:
+            logger.debug("Delivery retry: LAN send to %s failed", str(peer_id)[:12], exc_info=True)
+        return self._relay_publish_to_peer(frame, peer_id)
+
     def _relay_publish_to_peer(self, frame, peer_id):
         """Publish one frame to a single internet-reachable peer.
 
@@ -7281,11 +7549,30 @@ class LanRuntime:
             self._note_chat_sent(peer_id, msg)
         return outcome == "sent"
 
+    def _clipboard_limit(self) -> int:
+        return configured_clipboard_limit(self.config)
+
+    def _decode_incoming_frame(self, data):
+        try:
+            return decode_message(data, max_content_bytes=self._clipboard_limit())
+        except Exception:
+            logger.debug("Incoming frame decode failed", exc_info=True)
+            return None
+
+    def _peer_clipboard_limit(self, peer_id) -> int:
+        real = self._resolve(peer_id)
+        return peer_clipboard_limit(self._clip_limits.get(real, 0))
+
+    def _note_clipboard_limit(self, peer_id, value) -> None:
+        if not peer_id or value is None:
+            return
+        self._clip_limits[self._resolve(peer_id)] = peer_clipboard_limit(value)
+
     @staticmethod
     def _decode_frame(data):
         """Decode one wire frame; None when it cannot be decoded at all."""
         try:
-            return decode_message(data)
+            return decode_message(data, max_content_bytes=MAX_CLIPBOARD_BYTES)
         except Exception:
             logger.debug("Frame decode failed", exc_info=True)
             return None
@@ -7364,7 +7651,8 @@ class LanRuntime:
         """Answer a ping, or resolve an in-flight probe with a pong."""
         channel = "relay" if via_relay else "lan"
         if kind == "device_ping":
-            facts = self.discovery.advertised_facts()
+            facts = dict(self.discovery.advertised_facts())
+            facts["max_clip"] = self._clipboard_limit()
             frame = encode_frame(
                 {
                     "msg_type": "device_pong",
@@ -7425,8 +7713,10 @@ class LanRuntime:
                 "arch": str(facts.get("arch") or ""),
                 "app": str(facts.get("app") or ""),
                 "name": str(facts.get("name") or ""),
+                "max_clip": peer_clipboard_limit(facts.get("max_clip", 0)),
                 "at": time.monotonic(),
             }
+        self._note_clipboard_limit(pid, self._answers[pid]["max_clip"])
         self._refresh()
 
     def start_pairing(self, device_id):
@@ -7435,7 +7725,11 @@ class LanRuntime:
     def _start_pairing(self, device_id):
         pid = self._resolve(device_id)
         accepted = self._connect(pid, force=True)
-        if accepted and pid in self.transport.get_connected_peers():
+        if (
+            accepted
+            and pid in self.transport.get_connected_peers()
+            and self.transport.peer_identity_proved(pid)
+        ):
             with self._pairing_ops:
                 if not self.pairing.is_peer_paired(pid):
                     self.pairing.generate_shared_pairing_code(pid)
@@ -7457,6 +7751,12 @@ class LanRuntime:
 
     def _confirm_pairing(self, device_id, code):
         pid = self._resolve(device_id)
+        if pid in self.transport.get_connected_peers() and not self.transport.peer_identity_proved(
+            pid
+        ):
+            logger.warning("Refusing local pairing confirmation over an unproved connection")
+            self._refresh()
+            return {"paired": False, "status": self.pairing.get_pairing_status(pid)}
         with self._pairing_ops:
             # Expire before mark/confirm so a late frame cannot revive trust.
             self.pairing.get_pending_pairings()
@@ -7486,9 +7786,10 @@ class LanRuntime:
     def _send_pairing(self, pid, kind):
         if self._stop_event.is_set():
             return False
-        return self.transport.send_to_peer(
-            pid, encode_frame({"msg_type": kind}, source_device=self.config.device_id)
-        )
+        data = encode_frame({"msg_type": kind}, source_device=self.config.device_id)
+        if kind == "pairing_confirm":
+            return self.transport.send_pairing_to_peer(pid, data)
+        return self.transport.send_to_peer(pid, data)
 
     def reject_pairing(self, device_id):
         return self._command(self._end_pairing, device_id, False)
@@ -7608,9 +7909,7 @@ class LanRuntime:
                     try:
                         self._save_config()
                     except Exception:
-                        logger.debug(
-                            "Could not persist the cleared pause deadline", exc_info=True
-                        )
+                        logger.debug("Could not persist the cleared pause deadline", exc_info=True)
             self.sync.set_enabled(bool(self.config.sync_enabled))
         if "filter_enabled_categories" in updated:
             self.content_filter.enabled_categories = self.config.filter_enabled_categories
@@ -7629,6 +7928,16 @@ class LanRuntime:
             # transfer obeys the new ceiling; nothing already running is
             # stopped by a lowered limit (its bytes are already in flight).
             self.file_transfer.set_file_size_policy(self.config.max_file_mb)
+        if "max_clipboard_sync_mb" in updated:
+            limit = self._clipboard_limit()
+            self._clip_chunks.set_max_bytes(encoded_clipboard_limit(limit))
+            refresh = getattr(self.discovery, "refresh_advertisement", None)
+            if callable(refresh):
+                refresh()
+            if self.relay is not None:
+                rehello = getattr(self.internet_pairing, "rehello_peers", None)
+                if callable(rehello):
+                    rehello()
         if "internet_sync_enabled" in updated:
             self._apply_internet_sync_enabled(bool(self.config.internet_sync_enabled))
         relay_transport_fields = (
@@ -7669,6 +7978,9 @@ class LanRuntime:
         key state.
         """
         self.transport.set_encryption_manager(encryption)
+        rekey = getattr(self.delivery_queue, "rekey", None)
+        if callable(rekey):
+            rekey(getattr(encryption, "storage_key", b""))
         if self.relay is not None:
             self.relay.refresh_channels()
             # The channel keys just moved (the password is mixed into them).  A
@@ -7731,6 +8043,10 @@ class LanRuntime:
             self._publish("sync.redacted", {})
         if not has_syncable_types(content):
             return False
+        clipboard_limit = self._clipboard_limit()
+        if non_file_content_bytes(content) > clipboard_limit:
+            self._error("CLIPBOARD_TOO_LARGE")
+            return False
         outgoing = SyncMessage(content, msg.msg_id, self.config.device_id)
         # The encoder now distinguishes "this clip has no syncable wire form"
         # (nothing to send) from "it did, but the file-offer half could not be
@@ -7748,27 +8064,44 @@ class LanRuntime:
             # to nothing.  Broadcasting those bytes would put a zero-length
             # frame on the wire for every peer to trip over.
             return False
-        if len(data) > MAX_FRAME_SIZE:
+        if len(data) > encoded_clipboard_limit(clipboard_limit):
             self._error("CLIPBOARD_TOO_LARGE")
             return False
         if not self._stop_event.is_set() and self.config.sync_enabled:
             undelivered = self._send_local_sync(data)
             if undelivered:
-                # The frame did not reach a peer that had no other route to it.
-                # Say which limit it was cut for and who is missing the clip, and
-                # report the capture as not synced: returning True here is what
-                # made an oversized clip read as delivered while the other
-                # machine's clipboard never changed.  Which of the pieces the
-                # broker refused is not attributed to the limit -- the limit is
-                # why the frame had to be cut at all, and the refusal is the
-                # relay's own answer.
-                self._error(
-                    "CLIPBOARD_TOO_LARGE",
-                    f"{len(data)}-byte clipboard frame over the relay's "
-                    f"{self._relay_frame_limit()}-byte message limit did not reach "
-                    f"{', '.join(str(peer)[:12] for peer in undelivered)}: it was cut "
-                    f"into chunks that fit and the broker refused some of them",
+                limited_peers = [
+                    peer
+                    for peer in undelivered
+                    if non_file_content_bytes(content) > self._peer_clipboard_limit(peer)
+                ]
+                if limited_peers:
+                    peers = ", ".join(str(peer)[:12] for peer in limited_peers)
+                    self._error(
+                        "CLIPBOARD_TOO_LARGE",
+                        f"clipboard exceeds the sync limit advertised by {peers}",
+                    )
+                    return False
+                oversized_relay = (
+                    self.relay is not None
+                    and self.config.internet_sync_enabled
+                    and len(data) > self._relay_frame_limit()
                 )
+                peers = ", ".join(str(peer)[:12] for peer in undelivered)
+                if oversized_relay:
+                    self._error(
+                        "CLIPBOARD_TOO_LARGE",
+                        f"{len(data)}-byte clipboard frame over the relay's "
+                        f"{self._relay_frame_limit()}-byte message limit did not reach "
+                        f"{peers}: it was cut into chunks that fit and the broker "
+                        f"refused some of them",
+                    )
+                else:
+                    self._error(
+                        "SEND_FAILED",
+                        f"{len(data)}-byte clipboard frame did not reach {peers}: "
+                        f"no available route accepted it",
+                    )
                 return False
             return True
         return False
@@ -7790,6 +8123,9 @@ class LanRuntime:
         frame whose content it has already applied.
         """
         targets = set()
+        for peer in self.config.peers.values():
+            if getattr(peer, "paired", False) and self.syncs_to(peer.device_id):
+                targets.add(peer.device_id)
         try:
             connected = list(self.transport.get_connected_peers() or ())
         except Exception:
@@ -7804,6 +8140,8 @@ class LanRuntime:
         relay_ids = set(getattr(self.config, "netpair_secrets", {}) or ()) | set(
             getattr(self.config, "peer_relay_secrets", {}) or ()
         )
+        if not self.config.internet_sync_enabled:
+            relay_ids = set()
         for pid in relay_ids:
             try:
                 if self._peer_is_internet_reachable(pid) and self.syncs_to(pid):
@@ -7813,52 +8151,14 @@ class LanRuntime:
         return targets
 
     def _send_local_sync(self, data: bytes) -> list[str]:
-        """Hand one clipboard frame to each paired peer: LAN first, relay after.
+        """Persist a clipboard frame and try the LAN, then the relay, per peer.
 
-        Returns the peers the relay could not carry the frame to, so the caller
-        can report a send that did not happen instead of a success.  An empty
-        list means every peer that was in scope has the frame (or nothing had to
-        be sent).
-
-        ``transport.broadcast`` answers only whether *some* peer took the frame,
-        which is not enough to decide who still needs the relay copy — a peer
-        counted as served by another peer's success would be handed nothing.  A
-        per-peer send makes the choice answerable per peer, and the relay then
-        carries the frame only to the ones whose LAN send actually failed, which
-        is the fallback chat has always used (``_chat_send_fn``).
-
-        What this stops is the mirror running between two devices that are
-        already on the same network: every clip left this machine for whatever
-        public broker the peer was enrolled on, whether or not it was sitting on
-        the same desk.  What it costs is the redundant copy that used to cover a
-        link dying between the connected-set read and the send — the relay
-        ledger and its offline queue still cover a publish that *fails*, but not
-        a LAN write that succeeded and then went nowhere.  ``send_to_peer``
-        reports what it can; the rest is the price of the content staying local.
-
-        The pairing filter is ``broadcast``'s own: clipboard content never
-        reaches an unpaired peer on either channel.  The second filter is the
-        user's: a device on ``config.sync_paused_peers`` is skipped here *and* in
-        ``_publish_relay``, so turning a device off means off on both routes and
-        not "off on the local link, still on the broker".
+        Returns peers whose frame was not accepted by a route right now.  An
+        offline peer is still persisted as queued for retry, but queued is not
+        reported as sent; every inflight row stays until that peer acknowledges
+        the message id.
         """
-        lan_delivered = set()
-        try:
-            connected = list(self.transport.get_connected_peers() or ())
-        except Exception:
-            logger.debug("Local sync: connected peers unavailable", exc_info=True)
-            connected = []
-        for pid in connected:
-            try:
-                if not self.pairing.is_peer_paired(pid):
-                    continue
-                if not self.syncs_to(pid):
-                    continue
-                if self._send_clip_frame(pid, data):
-                    lan_delivered.add(pid)
-            except Exception:
-                logger.debug("Local sync: LAN send to %s failed", str(pid)[:12], exc_info=True)
-        return self._publish_relay(data, lan_delivered=lan_delivered)
+        return self._publish_relay(data)
 
     def _send_clip_frame(self, pid, data: bytes) -> bool:
         """Send one clipboard frame over the LAN, cutting it when it is too big.
@@ -7875,7 +8175,15 @@ class LanRuntime:
         if len(data) + 64 <= MAX_FRAME_SIZE:
             return self.transport.send_to_peer(pid, data)
         try:
-            chunk_size = max(1, MAX_FRAME_SIZE - BINARY_HEADER_SIZE - 64)
+            lan_chunk_size = max(1, MAX_FRAME_SIZE - BINARY_HEADER_SIZE - 64)
+            relay_chunk_size = min(
+                ChatManager.relay_chunk_for(self.config.relay_max_message_bytes),
+                max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE),
+            )
+            # The receiver binds an assembly to this transfer id's indices and
+            # total.  A missing LAN piece may have to be resent over the relay,
+            # so the initial layout must already fit both routes.
+            chunk_size = min(lan_chunk_size, relay_chunk_size)
             transfer_id = mint_clip_transfer_id()
             frames = split_frame(data, chunk_size, transfer_id)
         except Exception:
@@ -7930,92 +8238,54 @@ class LanRuntime:
         real = self._resolve(peer_id)
         return peer_id not in peers and real not in peers and peer_id_hash(real) not in peers
 
-    def _publish_relay(self, data: bytes, lan_delivered=()) -> list[str]:
-        """Mirror a clipboard frame to every internet-reachable peer.
+    def _publish_relay(self, data: bytes, lan_delivered=(), lan_failed=()) -> list[str]:
+        """Persist one clipboard frame for each in-scope peer, then try a route.
 
-        Returns the peers the relay could not carry the frame to (empty when
-        every peer in scope has it, or when there is nothing to mirror to).
-
-        *lan_delivered* names the peers the local link already carried it to;
-        they are skipped, so the broker is handed a clip only when this machine
-        could not put it on the wire itself.
-
-        Delivery metadata is only tracked for clipboard frames (chat and file
-        frames keep their best-effort mirror with no ledger): a successful
-        publish is recorded as sent and awaits the peer's ``relay_ack``, a
-        failed one is persisted to the offline queue for retransmission.
-
-        A device that is BOTH a LAN-paired relay-enroll peer and a
-        pairing-code peer can be reached over two derived topics; it is
-        published to exactly one of them (the netpair channel wins), so the
-        broker and the receiver are never handed the same frame twice.
+        Returns peers whose frame was neither published nor already delivered.
+        A successful LAN or relay publish leaves an inflight row until the peer's
+        message receipt; peers with no current route remain durably queued without
+        spending retries, and are reported as unsent for this attempt.
+        A device reachable through both pairing families uses only its netpair
+        relay channel.
         """
-        relay = self.relay
-        if relay is None or not self.config.internet_sync_enabled:
-            return []
-        from internal.transport.relay import (
-            derive_key,
-            derive_topic,
-            netpair_topic,
-        )
-
         delivery = self._delivery_metadata(data)
+        if delivery is None or not delivery["msg_id"]:
+            return list(dict.fromkeys(lan_failed))
+        targets = (self._clip_targets() | set(lan_failed)) - set(lan_delivered)
+        content_bytes = int(delivery.get("content_bytes", 0) or 0)
         undelivered: list[str] = []
-        # This machine's own secret, generated on first use and shared by every
-        # enrolled peer below: the derivation is symmetric — both ends compute
-        # the same topic from the same pair of secrets — so there is one per
-        # machine, never one per peer.
-        secret = ""
-        netpair_secrets = getattr(self.config, "netpair_secrets", {}) or {}
-        # A device this machine has removed is sent nothing, on either derived
-        # channel, whatever its secret still says on disk.  The LAN-derived half
-        # is already covered -- a removed peer is no longer in ``peers``, and the
-        # loop below requires it there -- but the pairing-code half reads the
-        # secret table directly, and removal is the one act that has to stop
-        # this machine's clipboard from being mirrored to a device the user
-        # took away.
-        removed = set(getattr(self.config, "removed_peers", {}) or {})
-        relay_unpaired = set(getattr(self.config, "relay_unpaired_peers", None) or ())
-        for peer_id, peer_secret in (self.config.peer_relay_secrets or {}).items():
-            if not peer_secret or peer_id in netpair_secrets or peer_id in removed:
-                continue
-            if peer_id in relay_unpaired:
-                continue
-            if peer_id in lan_delivered:
-                continue
+        for peer_id in sorted(targets):
             if not self.syncs_to(peer_id):
                 continue
-            peer = self.config.peers.get(peer_id)
-            if peer is None or not getattr(peer, "paired", False):
-                continue
-            if not secret:
-                secret = self.internet_pairing.ensure_relay_secret()
-            outcome = self._relay_publish(relay, data, derive_topic(secret, peer_secret),
-                                          derive_key(secret, peer_secret), peer_id)
-            self._record_relay_send(peer_id, outcome == "sent", delivery, data)
-            if outcome == "undeliverable":
+            if content_bytes > self._peer_clipboard_limit(peer_id):
                 undelivered.append(str(peer_id))
-        for peer_id, peer_secret in netpair_secrets.items():
-            if not peer_secret or peer_id == self.config.device_id or peer_id in removed:
-                continue  # a stray self-entry must never mirror to ourselves
-            if peer_id in lan_delivered:
                 continue
-            if not self.syncs_to(peer_id):
-                continue
-            # Same key the peer's own channel will be read under: the session
-            # key when the handshake has happened, the code-derived one until
-            # then (see ``netpair_key_for``).
-            key = self.internet_pairing.netpair_key_for(peer_secret, peer_id)
-            if key is None:
-                continue
-            outcome = self._relay_publish(relay, data, netpair_topic(peer_secret), key, peer_id)
-            self._record_relay_send(peer_id, outcome == "sent", delivery, data)
-            if outcome == "undeliverable":
+            try:
+                status = self.delivery.send_clipboard(
+                    peer_id,
+                    delivery["msg_id"],
+                    delivery["content_hash"],
+                    delivery["preview"],
+                    data,
+                )
+            except Exception:
+                logger.exception("Could not persist clipboard delivery to %s", str(peer_id)[:12])
+                status = "failed"
+            if status not in ("sent", "delivered"):
                 undelivered.append(str(peer_id))
         return undelivered
 
-    def _relay_publish(self, relay, data: bytes, topic, key, peer_id: str = "",
-                       *, qos: int = 0, clipboard: bool = True) -> str:
+    def _relay_publish(
+        self,
+        relay,
+        data: bytes,
+        topic,
+        key,
+        peer_id: str = "",
+        *,
+        qos: int = 0,
+        clipboard: bool = True,
+    ) -> str:
         """Hand one clipboard frame to the broker, cut to fit when it is too big.
 
         Returns one of:
@@ -8096,8 +8366,9 @@ class LanRuntime:
         )
         return "sent" if carried else "undeliverable"
 
-    def _relay_publish_one(self, relay, frame: bytes, topic, key, *, qos: int = 0,
-                           peer: str = "") -> bool:
+    def _relay_publish_one(
+        self, relay, frame: bytes, topic, key, *, qos: int = 0, peer: str = ""
+    ) -> bool:
         """One publish attempt; its own failures are never propagated."""
         try:
             return bool(relay.publish(frame, topic, key, qos=qos))
@@ -8123,6 +8394,14 @@ class LanRuntime:
         payload = getattr(self.config, "relay_max_message_bytes", MAX_RELAY_PAYLOAD)
         return frame_limit_for(int(payload or MAX_RELAY_PAYLOAD))
 
+    def _clip_chunk_route(self, peer_id: str) -> str:
+        try:
+            if peer_id in set(self.transport.get_connected_peers() or ()):
+                return "lan"
+        except Exception:
+            logger.debug("Clipboard chunks: connected peers unavailable", exc_info=True)
+        return "relay" if self._peer_is_internet_reachable(peer_id) else ""
+
     def _sweep_clip_chunks(self) -> None:
         """Ask for the gaps in a fragmented clipboard frame, and forget the rest.
 
@@ -8133,9 +8412,11 @@ class LanRuntime:
         for the life of the process.
         """
         for transfer_id, peer_id, missing in self._clip_chunks.claim_retransmit(
-            self.CLIP_CHUNK_STALL_GRACE
+            self.CLIP_CHUNK_STALL_GRACE,
+            peer_available=lambda pid: bool(self._clip_chunk_route(pid)),
         ):
-            if not self._peer_is_internet_reachable(peer_id):
+            route = self._clip_chunk_route(peer_id)
+            if not route:
                 continue
             logger.info(
                 "Clipboard frame %s: %d chunk(s) missing -- asking %s to resend",
@@ -8143,23 +8424,24 @@ class LanRuntime:
                 len(missing),
                 str(peer_id)[:12],
             )
-            self._relay_publish_to_peer(
-                encode_frame(
-                    {
-                        "msg_type": "file_chunk_ack",
-                        "transfer_id": transfer_id,
-                        "missing_chunks": missing,
-                    },
-                    # The source has to travel.  A relay frame with no source is
-                    # read for the binary chunk type alone -- there is nowhere in
-                    # that 46-byte header to put a device id (see
-                    # ``_receive_relay``) -- so a source-less control frame is
-                    # dropped at the far end, and a request sent that way is a
-                    # request never heard.
-                    source_device=self.config.device_id,
-                ),
-                peer_id,
+            frame = encode_frame(
+                {
+                    "msg_type": "file_chunk_ack",
+                    "transfer_id": transfer_id,
+                    "missing_chunks": missing,
+                },
+                # The source has to travel.  A relay frame with no source is
+                # read for the binary chunk type alone -- there is nowhere in
+                # that 46-byte header to put a device id (see
+                # ``_receive_relay``) -- so a source-less control frame is
+                # dropped at the far end, and a request sent that way is a
+                # request never heard.
+                source_device=self.config.device_id,
             )
+            if route == "lan":
+                self.transport.send_to_peer(peer_id, frame)
+            else:
+                self._relay_publish_to_peer(frame, peer_id)
         self._clip_chunks.sweep()
         self._clip_sends.sweep()
 
@@ -8198,7 +8480,7 @@ class LanRuntime:
             # device.
             self._receive_relay(frame, topic, key_index)
             return
-        rebuilt = decode_message(frame)
+        rebuilt = self._decode_incoming_frame(frame)
         if rebuilt is not None:
             self._receive(rebuilt, pid)
 
@@ -8210,6 +8492,9 @@ class LanRuntime:
         not the frame.
         """
         transfer_id = str(payload.get("transfer_id") or "")
+        route = self._clip_chunk_route(pid)
+        if not route:
+            return
         frames = self._clip_sends.resend(transfer_id, pid, payload.get("missing_chunks"))
         if not frames:
             return
@@ -8220,25 +8505,10 @@ class LanRuntime:
             str(pid)[:12],
         )
         for frame in frames:
-            self._relay_publish_to_peer(frame, pid)
-
-    def _record_relay_send(self, peer_id, ok, delivery, data) -> None:
-        """Ledger/queue one relayed clipboard send (legacy ``delivery`` dict)."""
-        if delivery is None:
-            return
-        if ok:
-            self.delivery.note_sent(
-                peer_id,
-                delivery["msg_id"],
-                delivery["content_hash"],
-                delivery["preview"],
-                frame=data,
-            )
-        else:
-            self.delivery.enqueue(
-                peer_id, delivery["msg_id"], delivery["content_hash"],
-                delivery["preview"], data,
-            )
+            if route == "lan":
+                self.transport.send_to_peer(pid, frame)
+            else:
+                self._relay_publish_to_peer(frame, pid)
 
     @staticmethod
     def _delivery_metadata(data: bytes):
@@ -8248,7 +8518,7 @@ class LanRuntime:
         best-effort mirror with no ledger, exactly like the legacy host.
         """
         try:
-            msg = decode_message(data)
+            msg = decode_message(data, max_content_bytes=MAX_CLIPBOARD_BYTES)
         except Exception:
             logger.debug("delivery metadata decode failed", exc_info=True)
             return None
@@ -8258,6 +8528,7 @@ class LanRuntime:
         return {
             "msg_id": getattr(msg, "msg_id", "") or "",
             "content_hash": content.hash_key() if content is not None else "",
+            "content_bytes": non_file_content_bytes(content),
             "preview": LanRuntime._delivery_preview(content),
         }
 
@@ -8337,14 +8608,12 @@ class LanRuntime:
                 return
         elif pid not in {p.device_id for p in self.pairing.get_known_peers()}:
             return
-        # A frame from a peer is an active signal on either transport: a peer
-        # paired on both must not wait for the other path to flush its queue.
-        self.delivery.retry_peer(pid)
         kind = getattr(msg, "msg_type", "clipboard")
         trusted = (
-            self._peer_is_internet_reachable(pid) if via_relay
-            else self.pairing.is_peer_paired(pid)
+            self._peer_is_internet_reachable(pid) if via_relay else self.pairing.is_peer_paired(pid)
         )
+        if trusted and not via_relay:
+            self._note_lan_activity(pid)
         if kind == "relay_ack":
             # A receipt for one of this machine's own sends, arriving on the
             # LAN.  The receiver emits one for every frame it accepted here (see
@@ -8359,6 +8628,9 @@ class LanRuntime:
             if trusted and isinstance(ack_id, str) and ack_id:
                 self.delivery.note_ack(pid, ack_id)
             return
+        # A receipt settles first; every other frame is an activity signal that
+        # can flush this peer's durable clipboard queue.
+        self.delivery.retry_peer(pid)
         if kind.startswith("aiconfig_"):
             self.ai_config.handle_message(kind, getattr(msg, "_raw_payload", {}), pid)
             return
@@ -8397,11 +8669,7 @@ class LanRuntime:
             # definition, so a same-platform test would drop the one answer the
             # offering side is most likely to be waiting for.
             payload = getattr(msg, "_raw_payload", {}) or {}
-            if (
-                trusted
-                or self._update_outstanding_for(pid)
-                or self._offer_answer_pending_for(pid)
-            ):
+            if trusted or self._update_outstanding_for(pid) or self._offer_answer_pending_for(pid):
                 self._on_update_unavailable(pid, payload)
             return
         if kind == "update_verdict":
@@ -8464,6 +8732,9 @@ class LanRuntime:
                 # drop it before it can flip trust state.
                 logger.warning("Dropping %s frame received over the relay", kind)
                 return
+            if kind == "pairing_confirm" and not self.transport.peer_identity_proved(pid):
+                logger.warning("Dropping pairing confirmation from unproved peer %s", str(pid)[:12])
+                return
             with self._pairing_ops:
                 pending = {p[0] for p in self.pairing.get_pending_pairings()}
                 if kind == "pairing_confirm":
@@ -8505,6 +8776,7 @@ class LanRuntime:
                 # Leaving ours standing would keep publishing into a topic
                 # nothing listens on, and keep listing it as paired here.
                 self._drop_internet_pairing(pid)
+                self.delivery.clear_peer(pid)
             # A peer's own confirm/reject settles the prompt card on this side
             # too, without waiting for the next poll (legacy pairing_resolved).
             self._publish(
@@ -8524,9 +8796,7 @@ class LanRuntime:
             if via_relay:
                 logger.warning("Dropping relay_enroll frame received over the relay")
                 return
-            if self.internet_pairing.handle_enroll(
-                pid, getattr(msg, "_raw_payload", {})
-            ):
+            if self.internet_pairing.handle_enroll(pid, getattr(msg, "_raw_payload", {})):
                 self.internet_pairing.offer_enroll(pid)
             return
         if kind == "file_chunk":
@@ -8606,7 +8876,9 @@ class LanRuntime:
             if kind == "chat_invite":
                 self._discard_pairing_for_chat(pid)
             accepted = self.chat.handle_message(
-                kind, getattr(msg, "_raw_payload", {}), pid,
+                kind,
+                getattr(msg, "_raw_payload", {}),
+                pid,
                 self.chat.shorten_fingerprint(self.pairing.get_peer_fingerprint(pid)),
                 self._chat_send_fn(pid),
             )
@@ -8633,10 +8905,8 @@ class LanRuntime:
         incoming = SyncMessage(content, msg.msg_id, pid)
         # Which router called decides the route the history row reports, so the
         # relay path's own flag is carried into the one place that stamps it.
-        accepted = self.sync.handle_remote_message(incoming, via_relay=via_relay)
+        accepted = self.sync.handle_remote_message_ex(incoming, via_relay=via_relay)["accepted"]
         if accepted and msg.msg_id and not self._stop_event.is_set() and not via_relay:
-            # Existing receipt wire format; LAN only, no relay enrollment,
-            # offline delivery ledger or promises about outgoing delivery.
             self.transport.send_to_peer(
                 pid,
                 encode_frame(
@@ -8645,14 +8915,6 @@ class LanRuntime:
                 ),
             )
         if accepted and via_relay:
-            # An internet-reachable sender gets the receipt on the relay too —
-            # that is the ack its ledger row is waiting for.  Only for a frame
-            # that arrived that way: a clip the local link carried has no relay
-            # row behind it (the sender mirrors only what its LAN send failed to
-            # deliver), so this ack would settle nothing and would put a frame
-            # per clip on the broker for an exchange that never needed it.  The
-            # transport-level receipt above is what settles that clip, and the
-            # sender has read it off the LAN since ``_receive``'s relay_ack arm.
             self._maybe_send_relay_ack(msg, pid)
 
     def _maybe_send_relay_ack(self, msg, pid):

@@ -120,9 +120,7 @@ class TestTheCutFitsTheRelay:
         chunk_size = ChatManager.relay_chunk_for(SHIPPED_RELAY_BYTES)
         payloads = chunk_payloads(frame, chunk_size)
 
-        rebuilt = b"".join(
-            payloads[index]["_raw_data"] for index in range(len(payloads))
-        )
+        rebuilt = b"".join(payloads[index]["_raw_data"] for index in range(len(payloads)))
         assert rebuilt == frame
         assert [payload["chunk_index"] for payload in payloads] == list(range(len(payloads)))
         assert all(payload["total_chunks"] == len(payloads) for payload in payloads)
@@ -252,6 +250,21 @@ class TestRetransmit:
         assert (transfer_id, peer_id) == (payloads[0]["transfer_id"], "peer-a")
         assert missing == list(range(1, len(payloads)))
 
+    def test_duplicate_chunks_do_not_postpone_missing_chunk_recovery(self):
+        payloads = shipped_chunks()
+        clock = FakeClock()
+        assembler = ClipChunkAssembler(clock=clock)
+        first = payloads[0]
+        assert assemble([first], assembler, "peer-a") is None
+        clock.advance(4.0)
+        for _ in range(20):
+            assert assemble([first], assembler, "peer-a") is None
+        clock.advance(1.0)
+        claimed = assembler.claim_retransmit(grace=5.0)
+        assert len(claimed) == 1
+        assert claimed[0][0] == first["transfer_id"]
+        assert claimed[0][2] == list(range(1, len(payloads)))
+
     def test_a_peer_that_never_answers_is_asked_a_bounded_number_of_times(self):
         payloads = shipped_chunks()
         clock = FakeClock()
@@ -263,6 +276,19 @@ class TestRetransmit:
             clock.advance(5.0)
             rounds += len(assembler.claim_retransmit(grace=5.0))
         assert rounds == MAX_REQUEST_ROUNDS
+
+    def test_an_unavailable_peer_does_not_consume_a_retransmit_round(self):
+        payloads = shipped_chunks()
+        clock = FakeClock()
+        assembler = ClipChunkAssembler(clock=clock)
+        assert assemble([payloads[0]], assembler, "peer-a") is None
+
+        for _ in range(MAX_REQUEST_ROUNDS + 1):
+            clock.advance(5.0)
+            assert assembler.claim_retransmit(grace=5.0, peer_available=lambda _pid: False) == []
+        claimed = assembler.claim_retransmit(grace=5.0, peer_available=lambda _pid: True)
+        assert len(claimed) == 1
+        assert claimed[0][1] == "peer-a"
 
     def test_a_stale_assembly_is_swept_away(self):
         clock = FakeClock()

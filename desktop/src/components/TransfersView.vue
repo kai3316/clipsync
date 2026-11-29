@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Eraser, ExternalLink, FileDown, FileUp, FolderOpen, FolderUp, Info, RefreshCw, Pause, Play, X, Check, Trash2, Copy, Link, ChevronDown, ChevronUp } from "@lucide/vue";
+import { Eraser, ExternalLink, FileDown, FileUp, FolderOpen, FolderUp, Info, RefreshCw, Pause, Play, X, Check, Trash2, Copy, Link, ChevronDown, ChevronUp, MoreHorizontal } from "@lucide/vue";
 import { bridge } from "../api/bridge";
 import { currentLocale, t } from "../i18n";
 import { openContextMenu } from "../lib/context-menu";
@@ -252,6 +252,7 @@ const historyStats = computed(() => {
   return parts.join(" · ");
 });
 const busy = ref(false);
+const initialLoading = ref(true);
 const error = ref("");
 const refreshError = ref("");
 /** The one line the page reports, out of the two it can fail in.
@@ -385,18 +386,22 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let disposed = false;
 let refreshGeneration = 0;
 
-async function refresh() {
-  if (disposed) return;
+async function refresh(): Promise<boolean> {
+  if (disposed) return false;
   const generation = ++refreshGeneration;
   try {
     const result = await bridge.transfers();
-    if (disposed || generation !== refreshGeneration) return;
+    if (disposed || generation !== refreshGeneration) return false;
     active.value = result.active;
     history.value = result.history;
     speed.value = result.speed_test || {};
     refreshError.value = "";
+    return true;
   } catch (reason: any) {
     if (!disposed && generation === refreshGeneration) refreshError.value = reason?.message || t("无法读取传输状态");
+    return false;
+  } finally {
+    if (!disposed && generation === refreshGeneration) initialLoading.value = false;
   }
 }
 /** Whether this window is on screen at all.
@@ -427,7 +432,7 @@ async function poll() {
  * sits on the button rather than in `refresh`.
  */
 async function refreshNow() {
-  await refresh();
+  if (!(await refresh())) return;
   props.notify?.(active.value.length
     ? t("已刷新 · {count} 个进行中的传输", { count: active.value.length })
     : t("已刷新 · 暂无进行中的传输"));
@@ -661,7 +666,8 @@ onUnmounted(() => {
         <h2>{{ t("进行中的传输") }}</h2>
         <button class="danger-outline" :disabled="busy || !active.length" @click="cancelAll"><X :size="17" />{{ t("全部取消") }}</button>
       </div>
-      <div v-if="!active.length" class="empty"><FileUp :size="30" /><p class="note">{{ t("暂无进行中的传输") }}</p></div>
+      <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取传输状态…')" />
+      <div v-else-if="!active.length" class="empty"><FileUp :size="30" /><p class="note">{{ t("暂无进行中的传输") }}</p></div>
       <!-- Memoised on the values the row draws: the poll replaces the whole
            list once a second, and without this every row was re-patched on
            every tick — the progress bar jumped by a pixel, and the pause and
@@ -711,10 +717,11 @@ onUnmounted(() => {
       <p v-if="historyStats" class="note transfer-history-stats">{{ historyStats }}</p>
       <!-- The records are made by sending something, so the empty state is the
            place to offer that rather than a sentence about there being none. -->
-      <EmptyState v-if="!history.length" :icon="FileUp" size="inset"
+      <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取传输历史…')" />
+      <EmptyState v-else-if="!history.length" :icon="FileUp" size="inset"
         :title="t('暂无传输记录')"
-        :description="t('把这个文件发给一台已配对的设备，收发的每一笔都会记在这里。')"
-        :action="t('发送文件')" :disabled="busy" @action="chooseAndSend('file')" />
+        :description="target ? t('把这个文件发给一台已配对的设备，收发的每一笔都会记在这里。') : t('先选择接收设备')"
+        :action="t('发送文件')" :disabled="busy || !target" @action="chooseAndSend('file')" />
       <article v-for="item in historyShown" :key="item.id" class="transfer-row" @contextmenu.prevent="rowMenu($event, item)">
         <!-- The panel's history rows put the reason in the badge, where the
              native row's slot beside the name used to say only that it was not
@@ -735,7 +742,8 @@ onUnmounted(() => {
           :class="{ 'is-open': detailsId === item.id }"
           :aria-expanded="detailsId === item.id" :aria-controls="`transfer-detail-${item.id}`"
           :aria-label="t('详情')" :title="t('详情')" @click="toggleDetails(item)"><Info :size="16" /></button>
-        <button class="icon-button icon-button--sm" :aria-label="t('删除传输记录')" :title="t('删除传输记录')" @click="action('delete', item.id)"><Trash2 :size="16" /></button>
+        <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('删除传输记录')" :title="t('删除传输记录')" @click="action('delete', item.id)"><Trash2 :size="16" /></button>
+        <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('更多操作')" :title="t('更多操作')" aria-haspopup="menu" @click="rowMenu($event, item)"><MoreHorizontal :size="16" /></button>
         <!-- The account, in the row's own grid but across both columns: five
              labelled lines, then the button that copies them, because what this
              is for is being pasted into a message to somebody who can read the

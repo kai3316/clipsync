@@ -7,13 +7,14 @@ consent gate on a pending offer, stall recovery and resume, duplicate-request
 idempotency, and atomic destination naming.
 """
 
-
 import base64
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -116,12 +117,14 @@ class TestFileTransferManager:
         self.mgr.handle_message("file_ack", {"transfer_id": tid}, self._broadcast_fn)
 
         assert _wait_until(
-            lambda: sum(
-                1
-                for i in range(len(self.sent_frames))
-                if self._decode_sent(i).get("msg_type") == "file_chunk"
+            lambda: (
+                sum(
+                    1
+                    for i in range(len(self.sent_frames))
+                    if self._decode_sent(i).get("msg_type") == "file_chunk"
+                )
+                == 3
             )
-            == 3
         ), "the three chunks never left"
         chunk_msgs = [
             self._decode_sent(i)
@@ -250,7 +253,7 @@ class TestFileTransferManager:
         the I/O-error branch, and report "error_disk" as well — so one transfer
         the user cancelled produced two history rows and two notifications.
 
-        The ending is now claimed before the file is moved, so the cancel cannot
+        The ending is now claimed atomically after the move, so the cancel cannot
         get in behind it: a cancel at this point finds the transfer finished and
         does nothing.  Injecting it at the moment the success frame goes out is
         the last place the race window used to be open.
@@ -382,9 +385,18 @@ class TestFileTransferManager:
     # Size mismatch detection
     # ------------------------------------------------------------------
 
-    def test_size_mismatch_detected(self):
-        """If assembled file size != advertised size, report error."""
+    @pytest.mark.parametrize(
+        "data", [b"hello", b"x" * (CHUNK_SIZE + 1)], ids=["short", "oversized"]
+    )
+    def test_invalid_chunk_length_fails_and_cleans_up_the_transfer(self, data):
+        """A malformed frame fails once instead of leaving a partial transfer alive."""
         tid = "size_mismatch"
+        completed = []
+        self.mgr.set_on_transfer_complete(
+            lambda transfer_id, ok, cancelled, status: completed.append(
+                (transfer_id, ok, cancelled, status)
+            )
+        )
 
         self.mgr.handle_message(
             "file_request",
@@ -397,23 +409,22 @@ class TestFileTransferManager:
             self._broadcast_fn,
         )
 
-        # Send chunk with only 5 bytes but claim file_size was 9999
-        b64 = base64.b64encode(b"hello").decode("ascii")
+        b64 = base64.b64encode(data).decode("ascii")
         self.mgr.handle_message(
             "file_chunk",
             {"transfer_id": tid, "chunk_index": 0, "total_chunks": 1, "data": b64},
             self._broadcast_fn,
         )
-        # The error frame is the positive marker that finalization ran, so the
-        # absence below is a result rather than a race.
-        assert _wait_until(
-            lambda: any(
-                self._decode_sent(i).get("msg_type") == "file_complete"
-                and self._decode_sent(i).get("status") == "error_size_mismatch"
-                for i in range(len(self.sent_frames))
-            )
-        ), "no error_size_mismatch frame was sent"
-        # File should NOT have been saved
+        assert completed == [(tid, False, False, "error_size_mismatch")]
+        assert any(
+            self._decode_sent(i).get("msg_type") == "file_complete"
+            and self._decode_sent(i).get("status") == "error_size_mismatch"
+            for i in range(len(self.sent_frames))
+        )
+        assert tid not in self.mgr._transfers
+        assert not self.mgr._temp_path(tid).exists()
+        assert self.mgr._reserved_incoming_bytes == 0
+        assert self.mgr.get_history()[0]["status"] == "error_size_mismatch"
         assert not (Path(self.output_dir) / "bad.txt").exists()
 
     # ------------------------------------------------------------------
@@ -480,24 +491,28 @@ class TestFileTransferManager:
         self.mgr.handle_message("file_ack", {"transfer_id": tid}, self._broadcast_fn)
 
         assert _wait_until(
-            lambda: sum(
-                1
-                for i in range(len(self.sent_frames))
-                if self._decode_sent(i).get("msg_type") == "file_chunk"
+            lambda: (
+                sum(
+                    1
+                    for i in range(len(self.sent_frames))
+                    if self._decode_sent(i).get("msg_type") == "file_chunk"
+                )
+                == 1
             )
-            == 1
         ), "the first ack did not start the one send pass"
         # The duplicate ack must not start a second pass.  Poll for that bad
         # outcome rather than sleeping a fixed amount: a regression shows up as
         # a second chunk immediately, and the healthy path still waits out the
         # same short window the old sleep used.
         assert not _wait_until(
-            lambda: sum(
-                1
-                for i in range(len(self.sent_frames))
-                if self._decode_sent(i).get("msg_type") == "file_chunk"
-            )
-            > 1,
+            lambda: (
+                sum(
+                    1
+                    for i in range(len(self.sent_frames))
+                    if self._decode_sent(i).get("msg_type") == "file_chunk"
+                )
+                > 1
+            ),
             timeout=0.3,
         ), "the duplicate ack resent the chunks"
         chunk_msgs = [
@@ -618,6 +633,415 @@ class TestDuplicateFileRequest:
         mgr.cancel_transfer(TID)
         assert TID not in mgr._transfers
         assert not list(tmp_path.glob(".*.part"))
+
+
+# ---------------------------------------------------------------------------
+# file_transfer: aggregate disk reservations and terminal ownership
+# ---------------------------------------------------------------------------
+
+
+class TestTerminalStateOwnership:
+    def _pending(self, manager, transfer_id, send_fn, size=600):
+        manager.set_file_open_to_all(False)
+        manager.set_on_transfer_request(lambda *args, **kwargs: None)
+        manager.handle_message(
+            "file_request",
+            {
+                "transfer_id": transfer_id,
+                "file_name": f"{transfer_id}.bin",
+                "file_size": size,
+                "mime_type": "application/octet-stream",
+            },
+            send_fn,
+        )
+
+    def test_concurrent_accepts_share_one_reservation(self, tmp_path, monkeypatch):
+        manager = FileTransferManager("self", str(tmp_path))
+        manager.set_file_open_to_all(False)
+        manager.set_on_transfer_request(lambda *args, **kwargs: None)
+        send_fn = lambda data: True  # noqa: E731
+        for tid in ("a" * 32, "b" * 32, "c" * 32):
+            manager.handle_message(
+                "file_request",
+                {
+                    "transfer_id": tid,
+                    "file_name": f"{tid}.bin",
+                    "file_size": 600,
+                    "mime_type": "application/octet-stream",
+                },
+                send_fn,
+            )
+
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def disk_usage(path):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                assert release.wait(5), "test did not release the first disk check"
+            return SimpleNamespace(free=1000)
+
+        monkeypatch.setattr(file_transfer_mod.shutil, "disk_usage", disk_usage)
+        outcomes = {}
+
+        def accept(tid):
+            try:
+                manager.accept_transfer(tid, send_fn)
+                outcomes[tid] = "returned"
+            except BaseException as exc:  # surfaced in the test thread below
+                outcomes[tid] = exc
+
+        first = threading.Thread(target=accept, args=("a" * 32,))
+        second = threading.Thread(target=accept, args=("b" * 32,))
+        first.start()
+        assert entered.wait(5), "the first accept never reached the disk check"
+        second.start()
+        release.set()
+        first.join(5)
+        second.join(5)
+        assert not first.is_alive() and not second.is_alive()
+        assert outcomes == {"a" * 32: "returned", "b" * 32: "returned"}
+        # 600 bytes fits with 10% headroom; 600 + the live 600 does not.
+        assert manager._transfers["a" * 32]["state"] == "receiving"
+        assert "b" * 32 not in manager._transfers
+        assert manager._reserved_incoming_bytes == 600
+        assert manager.cancel_transfer("a" * 32) is True
+        assert manager._reserved_incoming_bytes == 0
+        manager.accept_transfer("c" * 32, send_fn)
+        assert manager._transfers["c" * 32]["state"] == "receiving"
+        assert manager._reserved_incoming_bytes == 600
+        assert manager.cancel_transfer("c" * 32) is True
+
+    def test_open_failure_returns_the_reservation(self, tmp_path, monkeypatch):
+        manager = FileTransferManager("self", str(tmp_path))
+        send_fn = lambda data: True  # noqa: E731
+        self._pending(manager, "a" * 32, send_fn)
+        self._pending(manager, "b" * 32, send_fn)
+        refused_path = manager._temp_path("a" * 32)
+        real_open = open
+
+        def refuse_partial(path, *args, **kwargs):
+            if Path(path) == refused_path:
+                raise OSError("disk refused the partial")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", refuse_partial)
+        monkeypatch.setattr(
+            file_transfer_mod.shutil, "disk_usage", lambda path: SimpleNamespace(free=1000)
+        )
+        manager.accept_transfer("a" * 32, send_fn)
+        assert "a" * 32 not in manager._transfers
+        assert manager._reserved_incoming_bytes == 0
+        assert manager.get_history()[0]["status"] == "error_disk"
+        manager.accept_transfer("b" * 32, send_fn)
+        assert manager._transfers["b" * 32]["state"] == "receiving"
+        assert manager._reserved_incoming_bytes == 600
+        assert manager.cancel_transfer("b" * 32) is True
+        assert manager._reserved_incoming_bytes == 0
+
+    def test_stale_finalizer_cannot_mark_a_reused_transfer(self, tmp_path):
+        manager = FileTransferManager("self", str(tmp_path))
+        manager.set_file_open_to_all(True)
+        tid = "d" * 32
+        send_fn = lambda data: True  # noqa: E731
+        request = {
+            "transfer_id": tid,
+            "file_name": "same.bin",
+            "file_size": 3,
+            "mime_type": "application/octet-stream",
+        }
+        manager.handle_message("file_request", request, send_fn)
+        stale = manager._transfers[tid]
+        assert manager.cancel_transfer(tid) is True
+
+        manager.handle_message("file_request", dict(request, file_size=4), send_fn)
+        fresh = manager._transfers[tid]
+        manager._finalize_received_file(tid, stale, 1, send_fn)
+        assert manager._transfers[tid] is fresh
+        assert not fresh.get("_finalizing")
+
+        manager.handle_message(
+            "file_chunk",
+            {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "data": base64.b64encode(b"new!").decode("ascii"),
+            },
+            send_fn,
+        )
+        assert _wait_until(lambda: (Path(manager._output_dir) / "same.bin").exists())
+        assert (Path(manager._output_dir) / "same.bin").read_bytes() == b"new!"
+
+    def test_late_finalizer_cannot_delete_a_reused_partial(self, tmp_path, monkeypatch):
+        manager = FileTransferManager("self", str(tmp_path))
+        manager.set_file_open_to_all(True)
+        tid = "d" * 32
+        send_fn = lambda data: True  # noqa: E731
+        payload = b"old"
+        manager.handle_message(
+            "file_request",
+            {
+                "transfer_id": tid,
+                "file_name": "same.bin",
+                "file_size": len(payload),
+                "mime_type": "application/octet-stream",
+            },
+            send_fn,
+        )
+        temp_path = manager._temp_path(tid)
+        replace_entered = threading.Event()
+        release_replace = threading.Event()
+        errors = []
+        real_replace = os.replace
+
+        def fail_old_move(src, dst):
+            if str(src) == str(temp_path):
+                replace_entered.set()
+                assert release_replace.wait(5), "test did not release the old move"
+                raise OSError("old move failed after cancellation")
+            return real_replace(src, dst)
+
+        def receive():
+            try:
+                manager.handle_message(
+                    "file_chunk",
+                    {
+                        "transfer_id": tid,
+                        "chunk_index": 0,
+                        "total_chunks": 1,
+                        "data": base64.b64encode(payload).decode("ascii"),
+                    },
+                    send_fn,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        monkeypatch.setattr(os, "replace", fail_old_move)
+        thread = threading.Thread(target=receive)
+        thread.start()
+        try:
+            assert replace_entered.wait(5), "the old finalizer never reached the move"
+            assert manager.cancel_transfer(tid) is True
+            # Reuse the id while the old finalizer is still unwinding.  Its
+            # cleanup must be tied to the claimed dictionary, not just the path.
+            manager.handle_message(
+                "file_request",
+                {
+                    "transfer_id": tid,
+                    "file_name": "same.bin",
+                    "file_size": 4,
+                    "mime_type": "application/octet-stream",
+                },
+                send_fn,
+            )
+            assert manager._transfers[tid]["temp_fh"] is not None
+        finally:
+            release_replace.set()
+            thread.join(5)
+        assert not thread.is_alive() and not errors
+        assert temp_path.exists(), "the late finalizer deleted the new transfer's partial"
+        assert manager._transfers[tid]["state"] == "receiving"
+        assert [row["status"] for row in manager.get_history()] == ["cancelled"]
+        assert manager.cancel_transfer(tid) is True
+
+    @pytest.mark.parametrize("remote_end", [False, True])
+    def test_success_and_remote_failure_return_reservations(self, tmp_path, remote_end):
+        manager = FileTransferManager("self", str(tmp_path))
+        manager.set_file_open_to_all(True)
+        tid = "e" * 32
+        send_fn = lambda data: True  # noqa: E731
+        manager.handle_message(
+            "file_request",
+            {
+                "transfer_id": tid,
+                "file_name": "reserved.bin",
+                "file_size": 4,
+                "mime_type": "application/octet-stream",
+            },
+            send_fn,
+        )
+        assert manager._reserved_incoming_bytes == 4
+        if remote_end:
+            manager._handle_file_complete({"transfer_id": tid, "status": "cancelled"}, send_fn)
+        else:
+            manager.handle_message(
+                "file_chunk",
+                {
+                    "transfer_id": tid,
+                    "chunk_index": 0,
+                    "total_chunks": 1,
+                    "data": base64.b64encode(b"data").decode("ascii"),
+                },
+                send_fn,
+            )
+        assert manager._reserved_incoming_bytes == 0
+        assert len(manager.get_history()) == 1
+
+    def test_cancel_claim_suppresses_a_concurrent_remote_completion(self, tmp_path):
+        manager = FileTransferManager("self", str(tmp_path))
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"payload")
+        tid = manager.send_file(str(source), lambda data: True)
+        callback_entered = threading.Event()
+        release_callback = threading.Event()
+        completions = []
+
+        def complete(transfer_id, ok, cancelled, status):
+            completions.append((transfer_id, ok, cancelled, status))
+            if status == "cancelled":
+                callback_entered.set()
+                assert release_callback.wait(5), "test did not release the callback"
+
+        manager.set_on_transfer_complete(complete)
+        cancel_result = []
+        thread = threading.Thread(target=lambda: cancel_result.append(manager.cancel_transfer(tid)))
+        thread.start()
+        assert callback_entered.wait(5), "cancel never reached its terminal callback"
+        # The old implementation had not popped the transfer yet, so this
+        # completion could append a second history row and callback.
+        manager._handle_file_complete({"transfer_id": tid, "status": "success"}, lambda data: True)
+        release_callback.set()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert cancel_result == [True]
+        assert completions == [(tid, False, True, "cancelled")]
+        assert [row["status"] for row in manager.get_history()] == ["cancelled"]
+
+
+# ---------------------------------------------------------------------------
+# file_transfer: incoming chunk bounds and reservation accounting
+# ---------------------------------------------------------------------------
+
+
+class TestIncomingChunkBounds:
+    def _receiver(self, tmp_path, size=8, chunk_size=4):
+        manager = FileTransferManager("self", str(tmp_path))
+        manager.set_file_open_to_all(True)
+        tid = "a" * 32
+        manager.handle_message(
+            "file_request",
+            {
+                "transfer_id": tid,
+                "file_name": "received.bin",
+                "file_size": size,
+                "chunk_size": chunk_size,
+                "mime_type": "application/octet-stream",
+            },
+            lambda data: True,
+            "peer-a",
+        )
+        return manager, tid
+
+    @pytest.mark.parametrize(
+        ("size", "chunk_size", "data"),
+        [(4, 1, b"12345"), (8, 4, b"123")],
+        ids=["tiny-cut-oversized-frame", "short"],
+    )
+    def test_bad_chunk_length_fails_and_cleans_up_the_transfer(
+        self, tmp_path, size, chunk_size, data
+    ):
+        manager, tid = self._receiver(tmp_path, size, chunk_size)
+        transfer = manager._transfers[tid]
+        temp_fh = transfer["temp_fh"]
+        assert temp_fh.tell() == 0
+
+        manager.handle_message(
+            "file_chunk",
+            {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": (size + chunk_size - 1) // chunk_size,
+                "_raw_data": data,
+            },
+            lambda data: True,
+            "peer-a",
+        )
+
+        assert temp_fh.closed
+        assert tid not in manager._transfers
+        assert not manager._temp_path(tid).exists()
+        assert transfer["received_bytes"] == 0
+        assert transfer["received_chunks"] == 0
+        assert manager._reserved_incoming_bytes == 0
+        assert manager.get_history()[0]["status"] == "error_size_mismatch"
+        assert not (tmp_path / "received.bin").exists()
+
+    def test_wrong_total_is_rejected_without_seek_write_or_accounting(self, tmp_path):
+        manager, tid = self._receiver(tmp_path, size=8, chunk_size=4)
+        try:
+            transfer = manager._transfers[tid]
+            temp_fh = transfer["temp_fh"]
+            assert temp_fh.tell() == 0
+            manager.handle_message(
+                "file_chunk",
+                {
+                    "transfer_id": tid,
+                    "chunk_index": 0,
+                    "total_chunks": 3,
+                    "_raw_data": b"1234",
+                },
+                lambda data: True,
+                "peer-a",
+            )
+            temp_fh.flush()
+            assert temp_fh.tell() == 0
+            assert manager._temp_path(tid).stat().st_size == 0
+            assert transfer["received_bytes"] == 0
+            assert transfer["received_chunks"] == 0
+            assert len(transfer["chunks"]) == 2
+            assert 0 in transfer["chunks"]
+            assert manager._reserved_incoming_bytes == 8
+
+            body = bytes(range(97, 97 + 8))
+            for index in range(2):
+                start = index * 4
+                manager.handle_message(
+                    "file_chunk",
+                    {
+                        "transfer_id": tid,
+                        "chunk_index": index,
+                        "total_chunks": 2,
+                        "_raw_data": body[start : start + 4],
+                    },
+                    lambda data: True,
+                    "peer-a",
+                )
+            assert _wait_until(lambda: (tmp_path / "received.bin").exists())
+            assert (tmp_path / "received.bin").read_bytes() == body
+            assert manager._reserved_incoming_bytes == 0
+        finally:
+            manager.cancel_transfer(tid)
+            manager.cleanup_stale_transfers()
+
+    def test_duplicate_chunk_cannot_rewrite_received_bytes(self, tmp_path):
+        manager, tid = self._receiver(tmp_path)
+        try:
+            chunk = {
+                "transfer_id": tid,
+                "chunk_index": 0,
+                "total_chunks": 2,
+                "_raw_data": b"data",
+            }
+            manager.handle_message("file_chunk", chunk, lambda data: True, "peer-a")
+            manager.handle_message(
+                "file_chunk", dict(chunk, _raw_data=b"EVIL"), lambda data: True, "peer-a"
+            )
+            manager.handle_message(
+                "file_chunk",
+                dict(chunk, chunk_index=1, _raw_data=b"more"),
+                lambda data: True,
+                "peer-a",
+            )
+            assert _wait_until(lambda: (tmp_path / "received.bin").exists())
+            assert (tmp_path / "received.bin").read_bytes() == b"datamore"
+            assert manager._reserved_incoming_bytes == 0
+        finally:
+            manager.cancel_transfer(tid)
+            manager.cleanup_stale_transfers()
 
 
 # ---------------------------------------------------------------------------
@@ -1123,5 +1547,3 @@ def test_the_speed_test_streams_binary_chunks_not_base64_json():
     assert "speed_test_data" not in kinds, "the JSON/base64 path was used"
     assert "file_chunk" in kinds
     assert state["result_mbps"] > 5.0, state
-
-

@@ -50,6 +50,11 @@ from internal.clipboard.format import (
     SyncMessage,
     decode_paths,
 )
+from internal.protocol.clipboard_limits import (
+    LEGACY_MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_BYTES,
+    non_file_content_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +66,8 @@ HEADER_SIZE = 7
 # Upper bound for any single decompressed content payload.  Mirrors the
 # transport frame cap (10 MB) and prevents a tiny compressed frame from
 # expanding into a zip-bomb OOM during decode.
-MAX_FRAME_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_FRAME_SIZE = LEGACY_MAX_CLIPBOARD_BYTES
+MAX_MESSAGE_ID_BYTES = 1024
 
 # The binary chunk frame's header: magic (2) + transfer_id (32) + chunk_index (4)
 # + total_chunks (4) + data_length (4).  Named because a caller that has to size
@@ -309,6 +315,8 @@ def encode_frame(payload_dict: dict, msg_id: str = "", source_device: str = "") 
     payload_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
 
     msg_id_bytes = (msg_id or uuid.uuid4().hex).encode("ascii")
+    if len(msg_id_bytes) > MAX_MESSAGE_ID_BYTES:
+        raise ValueError(f"msg_id exceeds {MAX_MESSAGE_ID_BYTES} bytes")
     src_str = source_device[:255]
     while True:
         src_bytes = src_str.encode("utf-8")
@@ -395,8 +403,7 @@ def _wire_types(content: ClipboardContent) -> tuple[dict[ContentType, bytes], st
             # looks like a transfer-side one.
             reason = ENCODE_REASON_FILE_UNSERVABLE
             logger.info(
-                "File clip describes no servable path (%d path(s) in the list) — "
-                "sending no offer",
+                "File clip describes no servable path (%d path(s) in the list) — sending no offer",
                 len(paths),
             )
         elif not content.entry_id:
@@ -451,9 +458,7 @@ def encode_message_ex(msg: SyncMessage, msg_type: str = "clipboard") -> tuple[by
         # is: a file whose offer could not be built is a failure to report, while
         # a clip with no encodable format is an ordinary quiet skip.
         if reason == ENCODE_REASON_OK:
-            reason = (
-                ENCODE_REASON_EMPTY if msg.content.types else ENCODE_REASON_NO_SYNCABLE
-            )
+            reason = ENCODE_REASON_EMPTY if msg.content.types else ENCODE_REASON_NO_SYNCABLE
         logger.debug("No syncable clipboard types — skipping encode (%s)", reason)
         return b"", reason
 
@@ -539,7 +544,7 @@ def _decode_binary_frame(data: bytes):
     return result
 
 
-def decode_message(data: bytes) -> SyncMessage | None:
+def decode_message(data: bytes, *, max_content_bytes: int = MAX_FRAME_SIZE) -> SyncMessage | None:
     """Decode wire format bytes to a SyncMessage, or None if invalid.
 
     The returned SyncMessage will have a ``msg_type`` attribute set:
@@ -552,6 +557,12 @@ def decode_message(data: bytes) -> SyncMessage | None:
     returned object so that file transfer handlers can access the full
     message body without a second deserialization.
     """
+    if (
+        isinstance(max_content_bytes, bool)
+        or not isinstance(max_content_bytes, int)
+        or not 0 < max_content_bytes <= MAX_CLIPBOARD_BYTES
+    ):
+        return None
     if len(data) < HEADER_SIZE:
         return None
 
@@ -576,7 +587,7 @@ def decode_message(data: bytes) -> SyncMessage | None:
     msg_id_len = struct.unpack_from(">I", data, offset)[0]
     offset += 4
 
-    if offset + msg_id_len > len(data):
+    if msg_id_len > MAX_MESSAGE_ID_BYTES or offset + msg_id_len > len(data):
         return None
     try:
         msg_id = data[offset : offset + msg_id_len].decode("ascii")
@@ -660,7 +671,7 @@ def decode_message(data: bytes) -> SyncMessage | None:
                 if content_type == ContentType.IMAGE_PNG and image_fmt not in ("", "png"):
                     try:
                         decompressor = zlib.decompressobj()
-                        decoded = decompressor.decompress(decoded, MAX_FRAME_SIZE)
+                        decoded = decompressor.decompress(decoded, max_content_bytes)
                         if decompressor.unconsumed_tail or not decompressor.eof:
                             # Decompressed output would exceed the sane cap —
                             # drop this content type.
@@ -678,6 +689,10 @@ def decode_message(data: bytes) -> SyncMessage | None:
             except Exception:
                 logger.debug("Invalid base64 for content type %s", name)
                 continue
+
+    if msg_type == "clipboard" and non_file_content_bytes(content) > max_content_bytes:
+        logger.debug("Clipboard content exceeds the %d-byte decode limit", max_content_bytes)
+        return None
 
     result = SyncMessage(
         content=content,

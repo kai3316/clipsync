@@ -1,21 +1,21 @@
 """The Python side of the web panel's wire and its file/multipart handling.
 
-  * the frames the server writes to a browser: the PING a keepalive sends, the
-    delivered count broadcast() reports, the history_item_deleted payload, and
-    which clients the heartbeat collects;
-  * a queued dialog's response window starting at the flush that showed it;
-  * DELETE /api/files: name confinement (traversal, directories, absolute
-    paths) and exact-name deletion;
-  * the multipart parser and the declared-length check behind uploads;
-  * GET /api/logs (tail semantics and token redaction) and the favourites
-    export endpoint's file output;
-  * two request-path/field-type hardening cases that decide the status a
-    client sees;
-  * that starting the companion resolves no names -- binding its socket must
-    not make the OS look this machine up;
-  * the static responses a phone actually fetches: gzip when it is asked
-    for and worth it, `Vary` on every one of them, and a validator that
-    names the encoding it validates.
+* the frames the server writes to a browser: the PING a keepalive sends, the
+  delivered count broadcast() reports, the history_item_deleted payload, and
+  which clients the heartbeat collects;
+* a queued dialog's response window starting at the flush that showed it;
+* DELETE /api/files: name confinement (traversal, directories, absolute
+  paths) and exact-name deletion;
+* the multipart parser and the declared-length check behind uploads;
+* GET /api/logs (tail semantics and token redaction) and the favourites
+  export endpoint's file output;
+* two request-path/field-type hardening cases that decide the status a
+  client sees;
+* that starting the companion resolves no names -- binding its socket must
+  not make the OS look this machine up;
+* the static responses a phone actually fetches: gzip when it is asked
+  for and worth it, `Vary` on every one of them, and a validator that
+  names the encoding it validates.
 """
 
 import contextlib
@@ -31,6 +31,8 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -560,6 +562,8 @@ def test_history_api_limit_total_returns_authoritative_list(tmp_path):
     assert status == 200
     assert data["total"] == total
     assert len(data["items"]) == total
+
+
 # merged from test_round7_web.py
 
 
@@ -737,8 +741,6 @@ def test_api_logs_missing_file_returns_empty(monkeypatch, tmp_path):
 
 
 @pytest.fixture()
-
-
 def fav_db(tmp_path, monkeypatch):
     from internal.web.api import favorites as favorites_api
 
@@ -965,9 +967,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
         assert web_server.WebServer.check_firewall_rule([19990, 19991]) == (True, "OK")
         assert asked == ["netsh"]
 
-    def test_every_rule_of_that_name_is_read_and_not_just_the_first(
-        self, monkeypatch, on_windows
-    ):
+    def test_every_rule_of_that_name_is_read_and_not_just_the_first(self, monkeypatch, on_windows):
         # Repairs could leave more than one rule under this name, and taking
         # whichever port line came first let a stale rule answer for the live
         # one.
@@ -1030,9 +1030,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
             web_server.WebServer, "_firewall_rule_ports_registry", staticmethod(lambda: None)
         )
 
-    def test_a_rule_read_as_wrong_is_replaced_instead_of_stacked(
-        self, monkeypatch, on_windows
-    ):
+    def test_a_rule_read_as_wrong_is_replaced_instead_of_stacked(self, monkeypatch, on_windows):
         self._no_registry(monkeypatch)
         # netsh creates a SECOND rule under the same name rather than updating
         # one, so a repair that only adds leaves a duplicate behind every time.
@@ -1052,9 +1050,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
             "add",
         ]
 
-    def test_a_repair_that_cannot_be_undone_is_not_attempted(
-        self, monkeypatch, on_windows
-    ):
+    def test_a_repair_that_cannot_be_undone_is_not_attempted(self, monkeypatch, on_windows):
         """Unelevated, the delete is the one step that cannot be taken back.
 
         netsh needs elevation to add a rule, so a refused add after a
@@ -1075,9 +1071,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
         # "may I repair it?" — but nothing was removed and nothing added.
         assert [argv[3] for argv in commands if argv[0] == "netsh"] == ["show"]
 
-    def test_a_rule_that_could_not_be_read_is_never_deleted(
-        self, monkeypatch, on_windows
-    ):
+    def test_a_rule_that_could_not_be_read_is_never_deleted(self, monkeypatch, on_windows):
         self._no_registry(monkeypatch)
         # Unreadable is not the same answer as wrong, and this delete is the
         # one that cannot be taken back: netsh needs elevation to add a rule,
@@ -1090,9 +1084,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
         # duplicates allow the port twice, which is a blemish, where a delete
         # that cannot be undone is a loss.
         commands = []
-        monkeypatch.setattr(
-            subprocess, "run", self._recording_run(commands, "", CN_RULE)
-        )
+        monkeypatch.setattr(subprocess, "run", self._recording_run(commands, "", CN_RULE))
         monkeypatch.setattr(
             web_server.WebServer, "_firewall_repair_is_safe", staticmethod(lambda: True)
         )
@@ -1104,9 +1096,7 @@ class TestTheFirewallRuleIsReadInAnyLanguage:
         # The other half of the same contract: nothing to fix must mean no UAC
         # prompt, so the repair may not touch a rule that is already right.
         commands = []
-        monkeypatch.setattr(
-            subprocess, "run", self._recording_run(commands, CIM_PORTS, CN_RULE)
-        )
+        monkeypatch.setattr(subprocess, "run", self._recording_run(commands, CIM_PORTS, CN_RULE))
         assert web_server.WebServer._open_firewall(19990, 19991) is True
         assert [argv[3] for argv in commands if argv[0] == "netsh"] == ["show"]
 
@@ -1137,6 +1127,7 @@ class TestBadFieldTypesAre400NotCrash:
     The outer safety net turned that into a 500 + traceback, which reads like
     a server fault when it is really bad client input.
     """
+
     def test_numeric_peer_id_answers_400(self):
         from internal.web.routes import dispatch
 
@@ -1301,6 +1292,118 @@ def _http(port, method, path, body=None, headers=None):
         connection.close()
 
 
+# ── Atomic web uploads ──────────────────────────────────────────────────────
+
+
+def _upload_http(port, token, filename, payload):
+    body = _mp_body([("file", filename, payload)])
+    status, _headers, response = _http(
+        port,
+        "POST",
+        f"/api/upload?token={token}",
+        body=body,
+        headers={"Content-Type": _ct()},
+    )
+    return status, json.loads(response)
+
+
+def test_upload_publishes_only_a_complete_fsynced_file(tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    dest = upload_dir / "atomic.bin"
+    payload = b"complete upload bytes"
+    observations = []
+    real_fsync = web_server.os.fsync
+    real_link = web_server.os.link
+
+    def checked_fsync(fd):
+        temp_files = list(upload_dir.glob(".clipsync-upload-*/*.part"))
+        status, _headers, response = _http(current_port, "GET", "/api/files?token=sekret")
+        observations.append(
+            (
+                "fsync",
+                dest.exists(),
+                [path.read_bytes() for path in temp_files],
+                status,
+                json.loads(response),
+            )
+        )
+        real_fsync(fd)
+
+    def checked_link(source, target):
+        observations.append(("link", Path(source).read_bytes(), Path(target).exists()))
+        real_link(source, target)
+
+    monkeypatch.setattr(web_server.os, "fsync", checked_fsync)
+    monkeypatch.setattr(web_server.os, "link", checked_link)
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        current_port = cfg.web_port
+        cfg.file_receive_dir = str(upload_dir)
+        status, result = _upload_http(current_port, "sekret", "atomic.bin", payload)
+
+    assert status == 200
+    assert result == {"ok": True, "name": "atomic.bin", "size": len(payload)}
+    assert [item[0] for item in observations] == ["fsync", "link"]
+    _, final_visible, temp_payloads, list_status, listing = observations[0]
+    assert final_visible is False
+    assert temp_payloads == [payload]
+    assert list_status == 200
+    assert listing["files"] == [], "an in-progress temp file must not appear in Files"
+    assert observations[1] == ("link", payload, False)
+    assert dest.read_bytes() == payload
+    assert list(upload_dir.iterdir()) == [dest], "the request's temp file/directory leaked"
+
+
+def test_concurrent_duplicate_uploads_never_overwrite_an_existing_file(tmp_path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    existing = upload_dir / "same.bin"
+    existing.write_bytes(b"existing")
+    barrier = threading.Barrier(2)
+
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+
+        def send(payload):
+            barrier.wait(timeout=5.0)
+            status, result = _upload_http(cfg.web_port, "sekret", "same.bin", payload)
+            assert status == 200
+            return result
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(send, b"first concurrent upload")
+            second = pool.submit(send, b"second concurrent upload")
+            results = [first.result(timeout=10.0), second.result(timeout=10.0)]
+
+    assert {result["name"] for result in results} == {"same (1).bin", "same (2).bin"}
+    assert existing.read_bytes() == b"existing"
+    assert {
+        (upload_dir / "same (1).bin").read_bytes(),
+        (upload_dir / "same (2).bin").read_bytes(),
+    } == {b"first concurrent upload", b"second concurrent upload"}
+    assert {path.name for path in upload_dir.iterdir()} == {
+        "same.bin",
+        "same (1).bin",
+        "same (2).bin",
+    }
+
+
+@pytest.mark.parametrize("operation", ["fsync", "link"])
+def test_failed_upload_publication_leaves_no_final_or_temp_file(tmp_path, monkeypatch, operation):
+    upload_dir = tmp_path / "uploads"
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated disk failure")
+
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+        monkeypatch.setattr(web_server.os, operation, fail)
+        status, result = _upload_http(cfg.web_port, "sekret", "failed.bin", b"payload")
+
+    assert status == 400
+    assert result == {"ok": False, "error": "could not save file"}
+    assert list(upload_dir.iterdir()) == []
+
+
 def test_cross_site_write_is_refused_when_the_token_was_cleared(tmp_path, monkeypatch):
     with _write_server(tmp_path, monkeypatch, "") as cfg:
         status, headers, _payload = _http(
@@ -1458,6 +1561,7 @@ def test_tokenless_write_without_a_browser_origin_is_refused(tmp_path, monkeypat
             cfg.web_port, "POST", "/api/window", body=_body({"action": "close"})
         )
         assert status == 403
+
 
 def test_cross_site_delete_is_refused(tmp_path, monkeypatch):
     with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
@@ -1637,7 +1741,9 @@ def test_the_validator_names_the_encoding_it_validates(tmp_path, monkeypatch):
     with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
         _status, plain, _body = _http(cfg.web_port, "GET", "/js/format.js?token=sekret")
         _status, zipped, _body = _http(
-            cfg.web_port, "GET", "/js/format.js?token=sekret",
+            cfg.web_port,
+            "GET",
+            "/js/format.js?token=sekret",
             headers={"Accept-Encoding": "gzip"},
         )
         assert plain["ETag"] != zipped["ETag"]
@@ -1646,7 +1752,9 @@ def test_the_validator_names_the_encoding_it_validates(tmp_path, monkeypatch):
         # And each revalidates against its own: the gzip request 304s with the
         # gzip tag, and keeps saying Vary on the 304 itself.
         status, headers, payload = _http(
-            cfg.web_port, "GET", "/js/format.js?token=sekret",
+            cfg.web_port,
+            "GET",
+            "/js/format.js?token=sekret",
             headers={"Accept-Encoding": "gzip", "If-None-Match": zipped["ETag"]},
         )
         assert status == 304
@@ -1654,7 +1762,9 @@ def test_the_validator_names_the_encoding_it_validates(tmp_path, monkeypatch):
         assert headers.get("Vary") == "Accept-Encoding"
         # The plain tag is not this request's, so it gets a body.
         status, _headers, payload = _http(
-            cfg.web_port, "GET", "/js/format.js?token=sekret",
+            cfg.web_port,
+            "GET",
+            "/js/format.js?token=sekret",
             headers={"Accept-Encoding": "gzip", "If-None-Match": plain["ETag"]},
         )
         assert status == 200
@@ -1665,7 +1775,11 @@ def _format_js_version() -> str:
     """The fingerprint the server should be serving for `js/format.js`."""
     path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "internal", "web", "static", "js", "format.js",
+        "internal",
+        "web",
+        "static",
+        "js",
+        "format.js",
     )
     with open(path, "rb") as handle:
         return hashlib.sha256(handle.read()).hexdigest()[:12]
@@ -1761,7 +1875,10 @@ def test_the_payload_drops_keys_this_locale_does_not_have():
     """
     payload = json.loads(
         web_server._mobile_i18n_payload(
-            {"chat.system.peer_offline": "Peer went offline.", "settings_window.about_version": "v1"}
+            {
+                "chat.system.peer_offline": "Peer went offline.",
+                "settings_window.about_version": "v1",
+            }
         )
     )
     assert payload == {"chat.system.peer_offline": "Peer went offline."}

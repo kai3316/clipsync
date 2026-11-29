@@ -102,6 +102,8 @@ def split_frame(frame: bytes, chunk_size: int, transfer_id: str) -> list[bytes]:
     if not is_clip_transfer_id(transfer_id):
         raise ValueError("transfer_id is not in the clipboard chunk namespace")
     total = max(1, (len(frame) + size - 1) // size)
+    if total > MAX_CHUNKS:
+        raise ValueError("clipboard frame requires too many chunks")
     return [
         encode_binary_chunk(transfer_id, index, total, frame[index * size : (index + 1) * size])
         for index in range(total)
@@ -129,6 +131,20 @@ class ClipChunkAssembler:
         self._max_bytes = int(max_bytes)
         self._lock = threading.Lock()
         self._pending: OrderedDict[str, dict] = OrderedDict()
+
+    def set_max_bytes(self, max_bytes: int) -> int:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+        with self._lock:
+            self._max_bytes = max_bytes
+            oversized = [
+                transfer_id
+                for transfer_id, state in self._pending.items()
+                if state["bytes"] > max_bytes
+            ]
+            for transfer_id in oversized:
+                self._pending.pop(transfer_id, None)
+        return len(oversized)
 
     def add(
         self,
@@ -186,8 +202,6 @@ class ClipChunkAssembler:
                 )
                 return None
             elif chunk_index in state["chunks"]:
-                # A resend of a chunk already held: not progress, not an error.
-                state["last"] = now
                 return None
             elif state["bytes"] + len(data) > self._max_bytes:
                 logger.warning(
@@ -218,12 +232,15 @@ class ClipChunkAssembler:
         self,
         grace: float = STALL_GRACE,
         max_rounds: int = MAX_REQUEST_ROUNDS,
+        *,
+        peer_available: Callable[[str], bool] | None = None,
     ) -> list[tuple[str, str, list[int]]]:
         """Gaps that have gone quiet long enough to ask the sender about again.
 
         Returns ``[(transfer_id, peer_id, missing_indices), ...]``.  Each claim
         counts against that assembly's round budget and restarts its grace, so a
-        peer that never answers is asked a bounded number of times.
+        peer that never answers is asked a bounded number of times.  When given,
+        *peer_available* keeps an unreachable peer from consuming a round.
         """
         now = self._clock()
         claimed: list[tuple[str, str, list[int]]] = []
@@ -231,6 +248,8 @@ class ClipChunkAssembler:
             for transfer_id, state in self._pending.items():
                 missing = sorted(set(range(state["total"])) - set(state["chunks"]))
                 if not missing or not state["peer"]:
+                    continue
+                if peer_available is not None and not peer_available(str(state["peer"])):
                     continue
                 if state["rounds"] >= max_rounds:
                     continue
@@ -349,9 +368,7 @@ class ClipChunkSends:
         now = self._clock()
         with self._lock:
             expired = [
-                transfer_id
-                for transfer_id, state in self._sends.items()
-                if now > state["expires"]
+                transfer_id for transfer_id, state in self._sends.items() if now > state["expires"]
             ]
             for transfer_id in expired:
                 self._sends.pop(transfer_id, None)

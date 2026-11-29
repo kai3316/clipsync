@@ -41,8 +41,9 @@ def published():
 
 @pytest.fixture
 def service(published, tmp_path):
-    instance = UpdateService(publish=lambda name, data: published.append((name, data)),
-                             home=str(tmp_path))
+    instance = UpdateService(
+        publish=lambda name, data: published.append((name, data)), home=str(tmp_path)
+    )
     yield instance
     instance.stop()
 
@@ -101,7 +102,8 @@ def test_a_peer_blob_is_verified_against_the_release_digest(service, monkeypatch
     path = _write_asset(str(tmp_path), name=name)
     seen = {}
     monkeypatch.setattr(
-        updater, "fetch_latest_asset_info",
+        updater,
+        "fetch_latest_asset_info",
         lambda timeout=None: {"version": "2.0.0", "sha256": "abc"},
     )
 
@@ -136,7 +138,8 @@ def test_a_peer_blob_without_a_release_reference_is_refused_not_re_downloaded(
     downloads = []
     monkeypatch.setattr(updater, "fetch_latest_asset_info", lambda timeout=None: None)
     monkeypatch.setattr(
-        updater, "download_latest_release",
+        updater,
+        "download_latest_release",
         lambda dest_dir, progress_cb=None: (downloads.append(dest_dir), (None, "offline", ""))[1],
     )
     service.finish_from_peer(path)
@@ -151,7 +154,8 @@ def test_a_peer_blob_without_a_release_reference_is_refused_not_re_downloaded(
 def test_a_peer_blob_that_fails_the_digest_is_discarded(service, monkeypatch, tmp_path):
     path = _write_asset(str(tmp_path))
     monkeypatch.setattr(
-        updater, "fetch_latest_asset_info",
+        updater,
+        "fetch_latest_asset_info",
         lambda timeout=None: {"version": "2.0.0", "sha256": "abc"},
     )
     monkeypatch.setattr(updater, "verify_update_blob", lambda *a, **k: (False, "hash_mismatch"))
@@ -162,9 +166,19 @@ def test_a_peer_blob_that_fails_the_digest_is_discarded(service, monkeypatch, tm
 
 def test_auto_check_respects_the_setting_and_the_window(published, monkeypatch):
     checks = []
-    monkeypatch.setattr(updater, "check_for_update", lambda timeout=None: checks.append(1) or {
-        "available": True, "latest": "v2", "current": "1.0.0", "url": "",
-    })
+    monkeypatch.setattr(
+        updater,
+        "check_for_update",
+        lambda timeout=None: (
+            checks.append(1)
+            or {
+                "available": True,
+                "latest": "v2",
+                "current": "1.0.0",
+                "url": "",
+            }
+        ),
+    )
     cfg = SimpleNamespace(auto_update_check=False)
     service = UpdateService(publish=lambda n, d: published.append((n, d)), config=lambda: cfg)
     assert service.maybe_auto_check() is False
@@ -190,11 +204,20 @@ def test_auto_check_fires_when_uptime_is_below_the_window(published, monkeypatch
     throttle suppressed the very first check -- a laptop rebooted daily could
     never run one at all.
     """
-    monkeypatch.setattr(updater, "check_for_update", lambda timeout=None: {
-        "available": False, "latest": "1.0.1", "current": "1.0.1", "url": "",
-    })
-    service = UpdateService(publish=lambda n, d: published.append((n, d)),
-                            config=lambda: SimpleNamespace(auto_update_check=True))
+    monkeypatch.setattr(
+        updater,
+        "check_for_update",
+        lambda timeout=None: {
+            "available": False,
+            "latest": "1.0.1",
+            "current": "1.0.1",
+            "url": "",
+        },
+    )
+    service = UpdateService(
+        publish=lambda n, d: published.append((n, d)),
+        config=lambda: SimpleNamespace(auto_update_check=True),
+    )
     assert service._last_auto_check is None  # not 0.0: see the docstring
     with monkeypatch.context() as scoped:
         # 42 seconds of uptime, far below the 6h window.
@@ -223,8 +246,10 @@ def test_stop_waits_for_a_request_already_in_flight(published, monkeypatch):
         return {"available": False, "latest": "", "current": "", "url": ""}
 
     monkeypatch.setattr(updater, "check_for_update", slow_check)
-    service = UpdateService(publish=lambda n, d: published.append((n, d)),
-                            config=lambda: SimpleNamespace(auto_update_check=True))
+    service = UpdateService(
+        publish=lambda n, d: published.append((n, d)),
+        config=lambda: SimpleNamespace(auto_update_check=True),
+    )
     assert service.maybe_auto_check() is True
     assert entered.wait(5.0), "the check never started"
 
@@ -241,11 +266,20 @@ def test_stop_waits_for_a_request_already_in_flight(published, monkeypatch):
 
 
 def test_auto_check_is_silent_when_up_to_date(published, monkeypatch):
-    monkeypatch.setattr(updater, "check_for_update", lambda timeout=None: {
-        "available": False, "latest": "1.0.0", "current": "1.0.0", "url": "",
-    })
-    service = UpdateService(publish=lambda n, d: published.append((n, d)),
-                            config=lambda: SimpleNamespace(auto_update_check=True))
+    monkeypatch.setattr(
+        updater,
+        "check_for_update",
+        lambda timeout=None: {
+            "available": False,
+            "latest": "1.0.0",
+            "current": "1.0.0",
+            "url": "",
+        },
+    )
+    service = UpdateService(
+        publish=lambda n, d: published.append((n, d)),
+        config=lambda: SimpleNamespace(auto_update_check=True),
+    )
     assert service.maybe_auto_check() is True
     time.sleep(0.1)
     assert published == []
@@ -281,7 +315,127 @@ def test_staging_copies_moves_and_signs_one_arrived_file(tmp_path, monkeypatch):
     assert ready_archive_dir().name == "clipsync-update"
 
 
+def test_staging_claims_are_reentrant_only_on_the_owning_thread(tmp_path, monkeypatch):
+    monkeypatch.setattr(updater, "cache_asset", lambda blob: None)
+    stager = UpdateStaging(home=str(tmp_path))
+    first = _write_asset(str(tmp_path / "first"), name="first.zip")
+    second = _write_asset(str(tmp_path / "second"), name="second.zip")
+
+    assert stager.claim()
+    try:
+        stager.stage(first)
+        # stage() is nested inside the service's verify-and-stage claim.  Its
+        # release must not clear the outer claim while verification is done.
+        assert stager.busy
+        other_claims = []
+        other = threading.Thread(target=lambda: other_claims.append(stager.claim()), daemon=True)
+        other.start()
+        other.join(timeout=5.0)
+        assert not other.is_alive()
+        assert other_claims == [False]
+        assert stager.busy
+    finally:
+        stager.release()
+    assert not stager.busy
+
+    # The released guard is usable again, including by a later direct caller.
+    assert Path(stager.stage(second).path).read_bytes() == b"payload"
+    assert not stager.busy
+
+
+def test_finish_claims_before_verification_and_skips_a_concurrent_arrival(
+    service, monkeypatch, tmp_path
+):
+    entered = threading.Event()
+    release = threading.Event()
+    lookups = []
+    errors = []
+    first = _write_asset(str(tmp_path / "first"), name="first.zip")
+    second = _write_asset(str(tmp_path / "second"), name="second.zip")
+    monkeypatch.setattr(updater, "cache_asset", lambda blob: None)
+    monkeypatch.setattr(
+        updater, "verify_update_blob", lambda *args, **kwargs: (True, "peer_verified")
+    )
+
+    def fetch_latest_asset_info(timeout=None):
+        lookups.append(1)
+        if len(lookups) == 1:
+            entered.set()
+            assert release.wait(5.0)
+        return None
+
+    monkeypatch.setattr(updater, "fetch_latest_asset_info", fetch_latest_asset_info)
+
+    def finish(path):
+        try:
+            service.finish_from_peer(path, sha256="sender-digest")
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=finish, args=(first,), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5.0)
+        assert service._stager.busy
+        service.finish_from_peer(second, sha256="sender-digest")
+        assert len(lookups) == 1, "the second arrival entered the long verification"
+        assert Path(second).exists(), "a skipped arrival must remain available to retry"
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert not service._stager.busy
+    assert not Path(first).exists()
+    assert service.status()["state"]["path"] == str(ready_archive_dir(str(tmp_path)) / "first.zip")
+
+    service.finish_from_peer(second, sha256="sender-digest")
+    assert len(lookups) == 2
+    assert service.status()["state"]["path"] == str(ready_archive_dir(str(tmp_path)) / "second.zip")
+    assert not service._stager.busy
+
+
+@pytest.mark.parametrize(
+    "outcome", ["missing", "rejected", "verify_crash", "stage_failed", "ready"]
+)
+def test_finish_releases_its_claim_on_every_outcome(service, monkeypatch, tmp_path, outcome):
+    path = None if outcome == "missing" else _write_asset(str(tmp_path), name=f"{outcome}.zip")
+    monkeypatch.setattr(updater, "fetch_latest_asset_info", lambda timeout=None: None)
+    monkeypatch.setattr(updater, "cache_asset", lambda blob: None)
+    if outcome == "rejected":
+        monkeypatch.setattr(
+            updater, "verify_update_blob", lambda *args, **kwargs: (False, "hash_mismatch")
+        )
+    elif outcome == "verify_crash":
+
+        def crash(*args, **kwargs):
+            raise RuntimeError("verifier crashed")
+
+        monkeypatch.setattr(updater, "verify_update_blob", crash)
+    elif outcome == "stage_failed":
+        monkeypatch.setattr(
+            updater, "verify_update_blob", lambda *args, **kwargs: (True, "peer_verified")
+        )
+
+        def fail_copy(blob):
+            raise OSError("cache is full")
+
+        monkeypatch.setattr(updater, "cache_asset", fail_copy)
+    else:
+        monkeypatch.setattr(
+            updater, "verify_update_blob", lambda *args, **kwargs: (True, "peer_verified")
+        )
+
+    service.finish_from_peer(path, sha256="sender-digest")
+
+    assert not service._stager.busy
+    assert service._stager.claim(), "a later update must be able to claim the stager"
+    service._stager.release()
+
+
 # ── verify_update_blob: the real branches, not a monkeypatched verifier ──
+
 
 def _release(version="2.0.0", sha256=""):
     return {"version": version, "sha256": sha256, "asset": "ClipSync_2.0.0_x64-setup.exe"}
@@ -295,24 +449,33 @@ def test_verify_blob_refuses_a_release_that_is_not_newer(tmp_path):
     path = _write_asset(str(tmp_path))
     digest = _digest(path)
     assert updater.verify_update_blob(
-        path, _release(version="1.0.0", sha256=digest), "1.0.0",
-        source="p2p", peer_digest=digest,
+        path,
+        _release(version="1.0.0", sha256=digest),
+        "1.0.0",
+        source="p2p",
+        peer_digest=digest,
     ) == (False, "not_newer")
 
 
 def test_verify_blob_refuses_bytes_that_do_not_match_the_published_digest(tmp_path):
     path = _write_asset(str(tmp_path))
     assert updater.verify_update_blob(
-        path, _release(version="2.0.0", sha256="0" * 64), "1.0.0",
-        source="p2p", peer_digest="0" * 64,
+        path,
+        _release(version="2.0.0", sha256="0" * 64),
+        "1.0.0",
+        source="p2p",
+        peer_digest="0" * 64,
     ) == (False, "hash_mismatch")
 
 
 def test_verify_blob_accepts_the_published_digest(tmp_path):
     path = _write_asset(str(tmp_path))
     assert updater.verify_update_blob(
-        path, _release(version="2.0.0", sha256=_digest(path)), "1.0.0",
-        source="p2p", peer_digest="",
+        path,
+        _release(version="2.0.0", sha256=_digest(path)),
+        "1.0.0",
+        source="p2p",
+        peer_digest="",
     ) == (True, "ok")
 
 
@@ -333,7 +496,11 @@ def test_verify_blob_accepts_another_release_asset_by_its_own_digest(tmp_path):
         },
     }
     assert updater.verify_update_blob(
-        path, release, "1.0.0", source="p2p", peer_digest="",
+        path,
+        release,
+        "1.0.0",
+        source="p2p",
+        peer_digest="",
     ) == (True, "ok")
 
 
@@ -346,27 +513,30 @@ def test_verify_blob_without_release_info_falls_back_to_the_sender_digest(tmp_pa
 
 def test_verify_blob_without_release_info_or_sender_digest_is_refused(tmp_path):
     path = _write_asset(str(tmp_path))
-    assert updater.verify_update_blob(
-        path, None, "1.0.0", source="p2p", peer_digest=""
-    ) == (False, "no_release_info")
+    assert updater.verify_update_blob(path, None, "1.0.0", source="p2p", peer_digest="") == (
+        False,
+        "no_release_info",
+    )
 
 
 def test_verify_blob_github_download_passes_without_release_info(tmp_path):
     path = _write_asset(str(tmp_path))
-    assert updater.verify_update_blob(
-        path, None, "1.0.0", source="github"
-    ) == (True, "ok")
+    assert updater.verify_update_blob(path, None, "1.0.0", source="github") == (True, "ok")
 
 
 def test_verify_blob_release_without_a_digest_falls_back_to_the_sender(tmp_path):
     path = _write_asset(str(tmp_path))
     assert updater.verify_update_blob(
-        path, _release(version="2.0.0", sha256=""), "1.0.0",
-        source="p2p", peer_digest=_digest(path),
+        path,
+        _release(version="2.0.0", sha256=""),
+        "1.0.0",
+        source="p2p",
+        peer_digest=_digest(path),
     ) == (True, "peer_verified")
 
 
 # ── release-asset matchers: Linux ARM64 spells the two bundles differently ──
+
 
 def test_linux_arm64_assets_use_each_bundlers_own_arch_spelling(monkeypatch):
     monkeypatch.setattr(updater, "_machine", lambda: ("Linux", True))
@@ -392,6 +562,7 @@ def test_linux_x64_assets_keep_one_pattern_for_both_bundles(monkeypatch):
 
 
 # ── get_cached_asset: a newer .dmg beats the older .app.tar.gz ──
+
 
 def test_cached_asset_ranks_version_before_pattern_and_mtime(tmp_path, monkeypatch):
     cache = tmp_path / "cache"
@@ -422,6 +593,7 @@ def test_cached_asset_ranks_version_before_pattern_and_mtime(tmp_path, monkeypat
 
 
 # ── a peer's signature: cached, staged, and in the state ─────────────────
+
 
 def test_cache_signature_round_trips_beside_the_asset(tmp_path, monkeypatch):
     cache = tmp_path / "cache"

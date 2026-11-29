@@ -12,6 +12,11 @@ def test_open_link_refuses_unknown_targets_and_raw_urls(monkeypatch):
     assert opened == []
 
 
+def test_sponsor_is_a_known_about_target():
+    assert "sponsor" in about.LINKS
+    assert about.LINKS["sponsor"].startswith("https://")
+
+
 def test_open_link_refuses_a_non_https_table_entry(monkeypatch):
     opened = []
     monkeypatch.setattr(about.webbrowser, "open", opened.append)

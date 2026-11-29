@@ -6,12 +6,14 @@ passwords, hashes) are never sent to clients.
 All handlers return a (data_dict, status_code) tuple.
 """
 
-import contextlib
 import copy
 import csv
 import json
 import logging
 import os
+import time
+import uuid
+from pathlib import Path
 
 from internal.config.config import FIELD_RULES, _config_path
 from internal.config.config import save as save_config
@@ -43,6 +45,7 @@ _SAFE_FIELDS = {
     "skip_password_manager_clips",
     "skip_prelaunch_clipboard",
     "max_non_file_paste_mb",
+    "max_clipboard_sync_mb",
     "source_exclusion_patterns",
     # File transfer limits (1.3.1): the per-file policy ceiling in MB (0 = the
     # protocol ceiling), the large-paste confirmation threshold (0 = never
@@ -150,9 +153,8 @@ _SAFE_FIELDS = {
 # true here and false on load -- which is what happened to
 # ``max_reconnect_attempts`` (100 here, 1000 in the restore path) and
 # ``web_history_limit`` (500 here, 100000 there).
-_RANGE_LIMITS = {
-    name: (rule[1], rule[2]) for name, rule in FIELD_RULES.items() if len(rule) == 3
-}
+_RANGE_LIMITS = {name: (rule[1], rule[2]) for name, rule in FIELD_RULES.items() if len(rule) == 3}
+_FLOAT_FIELDS = {name for name, rule in FIELD_RULES.items() if rule[0] == "float"}
 
 # The HTTP surface refuses the privileged ports, which the config's own floor
 # does not: an API client asking for port 80 is asking this machine to serve
@@ -192,6 +194,7 @@ def _port_conflict(cfg, updated) -> str | None:
         return None
     return None
 
+
 # Fields whose value must never reach the log.  Every update is logged, and the
 # log is served to any client holding the web token (`GET /api/logs`), so a line
 # naming a new value is that value leaving the device — which is exactly what
@@ -216,6 +219,7 @@ _MUTABLE_FIELDS = {
     "skip_password_manager_clips",
     "skip_prelaunch_clipboard",
     "max_non_file_paste_mb",
+    "max_clipboard_sync_mb",
     "source_exclusion_patterns",
     # File transfer limits (1.3.1).  Writable here for the same reason: the
     # desktop settings page saves the whole form through settings.update, and
@@ -420,6 +424,51 @@ def _type_mismatch(old, new) -> bool:
     return False
 
 
+class _SettingsValidationProbe:
+    """Receive a validated sidecar payload without applying it."""
+
+    def update_settings(self, values):
+        return values
+
+
+def _sidecar_settings_error(data: dict) -> str | None:
+    """Reuse the sidecar's strict schema without duplicating its rules.
+
+    The import is deliberately lazy: ``rpc`` imports the application bootstrap,
+    which imports this module.  A validation-only probe lets the real dispatcher
+    check recognized fields without mutating the live Config.  HTTP-only fields
+    are absent from the sidecar schema and retain this API's existing checks.
+    """
+    from internal.adapters.sidecar.rpc import Dispatcher
+    from internal.application.errors import ApplicationError
+
+    candidates = {key: value for key, value in data.items() if key in _MUTABLE_FIELDS}
+    if not candidates:
+        return None
+    dispatcher = Dispatcher(_SettingsValidationProbe())
+    try:
+        dispatcher.call("settings.update", candidates)
+        return None
+    except ApplicationError as exc:
+        if exc.code != "VALIDATION_ERROR" or str(exc) != "Unexpected or missing parameter":
+            return str(exc)
+
+    # A mixed HTTP/sidecar form contains fields the sidecar intentionally does
+    # not expose.  Validate those it does recognize one at a time; an invalid
+    # recognized value rejects the whole update rather than being silently
+    # skipped while its neighbours are saved.
+    for key, value in candidates.items():
+        try:
+            dispatcher.call("settings.update", {key: value})
+        except ApplicationError as exc:
+            if exc.code == "VALIDATION_ERROR" and str(exc) == "Unexpected or missing parameter":
+                continue
+            if exc.code == "VALIDATION_ERROR":
+                return str(exc)
+            raise
+    return None
+
+
 def _persist_preserving_at_rest_private_key(cfg) -> None:
     """Persist cfg to config.json without writing the private key in plaintext.
 
@@ -482,6 +531,12 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
         data = json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return {"ok": False, "error": "invalid json"}, 400
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "invalid json"}, 400
+
+    validation_error = _sidecar_settings_error(data)
+    if validation_error is not None:
+        return {"ok": False, "error": validation_error}, 400
 
     # The pairing passphrase is strength-validated server-side too, so the
     # rules (length ≥ 12 + uppercase/lowercase/digit/special) can't be
@@ -564,7 +619,20 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
         if field in data:
             new_val = data[field]
             old_val = getattr(cfg, field, None)
-            if _type_mismatch(old_val, new_val):
+            if field in _FLOAT_FIELDS:
+                try:
+                    if isinstance(new_val, bool) or not isinstance(new_val, (int, float)):
+                        raise ValueError
+                    new_val = float(new_val)
+                except (TypeError, ValueError, OverflowError):
+                    logger.warning(
+                        "Settings update rejected for %s: type mismatch (%s -> %s)",
+                        field,
+                        type(old_val).__name__,
+                        type(new_val).__name__,
+                    )
+                    continue
+            elif _type_mismatch(old_val, new_val):
                 logger.warning(
                     "Settings update rejected for %s: type mismatch (%s -> %s)",
                     field,
@@ -576,7 +644,7 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
             if limits is not None:
                 try:
                     in_range = limits[0] <= float(new_val) <= limits[1]
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     in_range = False
                 if not in_range:
                     logger.warning(
@@ -620,6 +688,7 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
     # native picker re-nagged on every launch, and the config kept reading as
     # "fresh" to every later page load.
     if "language" in updated and not getattr(cfg, "language_chosen", False):
+        previous["language_chosen"] = getattr(cfg, "language_chosen", False)
         cfg.language_chosen = True
         logger.info("language_chosen set via web language selection")
 
@@ -682,19 +751,32 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
 # ---------------------------------------------------------------------------
 
 
-def export_data(body, cfg, history):
+def _new_history_export_path(directory: Path, suffix: str) -> Path:
+    """Choose an unreserved name; atomic publication enforces no-clobber.
+
+    Reserving the final name with O_EXCL would make the exporter's no-replace
+    publication refuse its own placeholder.  A timestamp plus random suffix
+    keeps names readable and unique, while the final filesystem operation —
+    not this check — decides whether a concurrent writer already won.
+    """
+    return directory / f"clipsync-history-{time.time_ns()}-{uuid.uuid4().hex[:8]}{suffix}"
+
+
+def export_data(body, cfg, history, allow_custom_path=False):
     """Export clipboard history to a persistent file (JSON, CSV, or Markdown).
 
     Request body: {"format": "json" | "csv" | "markdown", "path"?: string}
-    With no ``path`` a uniquely-named file lands in the user's Downloads folder
-    (falling back to the app data directory) — the web companion's only option.
-    The desktop window sends the destination the reader picked in a native save
-    dialog, which is what makes the export go where they expect instead of into
-    a folder they then have to find.  Returns the durable path and filename.
+    HTTP callers cannot choose a path.  The trusted desktop sidecar passes
+    ``allow_custom_path=True`` for a destination chosen in its native save
+    dialog.  With no ``path`` a uniquely-named file lands in Downloads (falling
+    back to the app data dir).  Existing destinations are never overwritten.
+    Returns the durable path and filename.
     """
     try:
         data = json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
+        return {"ok": False, "error": "invalid json"}, 400
+    if not isinstance(data, dict):
         return {"ok": False, "error": "invalid json"}, 400
 
     # Coerce to str first: a non-string "format" (number/null) would raise
@@ -704,28 +786,33 @@ def export_data(body, cfg, history):
         return {"ok": False, "error": "unsupported format (use json, csv or markdown)"}, 400
 
     suffix = {"json": ".json", "csv": ".csv", "markdown": ".md"}[fmt]
-    from pathlib import Path
-
     from internal.config.config import _config_dir
 
     requested = data.get("path")
     if requested is not None:
-        # The desktop window's native save picker supplies this.  It is a path
-        # the user just chose, so it is written as given (with the format's
-        # suffix added when they typed none); a directory is refused here
-        # rather than letting the file write fail with a confusing OSError.
+        if not allow_custom_path:
+            return {"ok": False, "error": "custom paths require a trusted native caller"}, 400
         if not isinstance(requested, str) or not requested.strip():
             return {"ok": False, "error": "invalid path"}, 400
         requested = requested.strip()
         if len(requested) > 4096:
             return {"ok": False, "error": "path too long"}, 400
-        dest = Path(requested).expanduser()
+        if "\0" in requested:
+            return {"ok": False, "error": "invalid path"}, 400
+        try:
+            dest = Path(requested).expanduser()
+            if dest.is_dir():
+                return {"ok": False, "error": "path is a directory"}, 400
+            if not dest.suffix:
+                dest = dest.with_suffix(suffix)
+        except (OSError, RuntimeError, ValueError):
+            return {"ok": False, "error": "invalid path"}, 400
         if dest.is_dir():
             return {"ok": False, "error": "path is a directory"}, 400
-        if not dest.suffix:
-            dest = dest.with_suffix(suffix)
         if not dest.parent.is_dir():
             return {"ok": False, "error": "destination folder does not exist"}, 400
+        if os.path.lexists(dest):
+            return {"ok": False, "error": "destination already exists"}, 409
         filename = dest.name
         dest_path = str(dest)
     else:
@@ -737,11 +824,7 @@ def export_data(body, cfg, history):
             dest_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             dest_dir = Path(_config_dir())
-        # A unique, exclusively-created name: same-second exports used to share a
-        # timestamp and open(..., "w") truncated the earlier file.
-        from internal.fsutil import unique_export_path
-
-        dest = unique_export_path(dest_dir, "clipsync-history", suffix, sep="-")
+        dest = _new_history_export_path(dest_dir, suffix)
         filename = dest.name
         dest_path = str(dest)
 
@@ -758,9 +841,6 @@ def export_data(body, cfg, history):
             count = export_history_markdown(history, dest_path)
         else:
             count = export_history_csv(history, dest_path)
-        # The export functions chmod the file 0600 (plaintext clipboard
-        # content).  Do NOT delete it — the whole point is that the user can
-        # find and use this file.
         return {
             "ok": True,
             "filepath": dest_path,
@@ -768,11 +848,15 @@ def export_data(body, cfg, history):
             "count": count,
             "format": fmt,
         }, 200
+    except FileExistsError:
+        # A destination can appear after the check above.  The exporter's
+        # atomic no-clobber publication is the authority in that race.
+        logger.warning("Export destination already exists: %s", dest_path)
+        return {"ok": False, "error": "destination already exists"}, 409
     except Exception as exc:
         logger.exception("Export failed")
-        # Remove a partial export on failure so no broken file is left behind.
-        with contextlib.suppress(OSError):
-            os.unlink(dest_path)
+        # The exporter cleans only its own unique temp file.  Never remove the
+        # final path here: on failure it may be a pre-existing user file.
         return {"ok": False, "error": str(exc)}, 500
 
 
@@ -890,8 +974,13 @@ def restore_backup_api(body, cfg, history):
         data = json.loads(body.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return {"ok": False, "error": "invalid json"}, 400
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "invalid json"}, 400
 
-    backup_path = data.get("backup_path", "").strip()
+    requested_path = data.get("backup_path")
+    if not isinstance(requested_path, str):
+        return {"ok": False, "error": "missing backup_path"}, 400
+    backup_path = requested_path.strip()
     if not backup_path:
         return {"ok": False, "error": "missing backup_path"}, 400
 
@@ -918,20 +1007,24 @@ def restore_backup_api(body, cfg, history):
     try:
         from internal.data.backup import restore_backup
 
-        summary = restore_backup(backup_path, cfg, history)
-        # Persist the restored config immediately.  A restore that only mutates
-        # the in-memory Config is silently discarded if the process crashes
-        # before some unrelated save happens, and the restored values would be
-        # lost on the next start.  This handler has no encryption manager, so
-        # reuse the at-rest-private-key-preserving helper used by
-        # update_settings to avoid downgrading an encrypted key to plaintext.
-        try:
-            _persist_preserving_at_rest_private_key(cfg)
-            logger.info("Restored config persisted to disk")
-        except Exception as exc:
-            # A save failure must not fail the restore request — the in-memory
-            # restore already succeeded — but it must not pass silently either.
-            logger.error("Failed to persist restored config: %s", exc)
+        # Persistence is part of the restore transaction: backup.py stages the
+        # Config, saves it before publishing it, and compensates history and
+        # favorites if that save fails.  Reusing this helper also keeps an
+        # encrypted at-rest private key from being downgraded to plaintext.
+        summary = restore_backup(
+            backup_path,
+            cfg,
+            history,
+            persist_config=_persist_preserving_at_rest_private_key,
+        )
+        if summary.get("errors"):
+            failed = ", ".join(summary["errors"])
+            logger.error("Backup restore failed: %s", failed)
+            return {
+                "ok": False,
+                "error": f"Backup restore failed: {failed}",
+                "summary": summary,
+            }, 500
         return {
             "ok": True,
             "summary": summary,

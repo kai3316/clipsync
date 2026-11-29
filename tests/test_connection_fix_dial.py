@@ -41,6 +41,14 @@ class _Pairing:
     def add_peer(self, *args, **kwargs):
         return None
 
+    def observe_peer_handshake(self, device_id, device_name, certificate_pem):
+        paired = self.is_peer_paired(device_id)
+        self.add_peer(device_id, device_name, certificate_pem, paired=paired)
+        return paired
+
+    def set_pairing_context(self, device_id, context):
+        return None
+
     def generate_shared_pairing_code(self, device_id):
         return "00000000"
 
@@ -86,7 +94,7 @@ def _wire(manager, dial, exchange):
     manager._dial = dial
     manager._build_ssl_context = lambda **kwargs: object()
     manager._wrap_socket = lambda context, sock, **kwargs: _FakeSocket()
-    manager._check_rejection = lambda sock, **kwargs: (0, b"")
+    manager._check_rejection = lambda sock, **kwargs: (None, b"")
     manager._identity_exchange = lambda sock, **kwargs: exchange
 
 
@@ -236,6 +244,54 @@ def test_a_second_dial_while_one_is_in_flight_is_ignored():
     finally:
         release.set()
         _wait_until(lambda: "dev-b" not in manager._dialing)
+        _shutdown(manager)
+
+
+# -------------------------------------- manual holds versus automatic dials
+
+
+@pytest.mark.parametrize("early_return", ["connected", "in_flight"])
+def test_only_explicit_connects_lift_manual_holds_even_on_early_return(early_return):
+    """Discovery/reconnect must not undo 断开连接, including duplicate calls."""
+    manager = _manager()
+    manager._hash_to_real_id["hash-b"] = "dev-b"
+    deadline = time.monotonic() + 180
+    manager._connect_holds.update({"hash-b": deadline, "dev-b": deadline})
+    manager._rejected_peer_ids.update({"hash-b", "dev-b"})
+    if early_return == "connected":
+
+        class Connected:
+            _recv_thread = None
+
+            def stop(self):
+                pass
+
+        manager._peers["dev-b"] = Connected()
+    else:
+        manager._dialing.add("hash-b")
+    try:
+        manager.connect_to_peer("hash-b", "Device B", "127.0.0.1", 7000, explicit=False)
+        assert manager._connect_holds == {"hash-b": deadline, "dev-b": deadline}
+        assert manager._rejected_peer_ids == {"hash-b", "dev-b"}
+
+        # Existing callers omit the keyword and retain explicit-user semantics.
+        # An explicit request still lifts both aliases even if no new dial starts.
+        manager.connect_to_peer("hash-b", "Device B", "127.0.0.1", 7000)
+        assert manager._connect_holds == {}
+        assert manager._rejected_peer_ids == set()
+    finally:
+        _shutdown(manager)
+
+
+def test_reconnect_is_marked_as_a_background_dial():
+    manager = _manager()
+    manager._peer_addresses["dev-b"] = ("Device B", "127.0.0.1", 7000)
+    calls = []
+    manager.connect_to_peer = lambda *args, **kwargs: calls.append((args, kwargs))
+    try:
+        manager._try_reconnect("dev-b")
+        assert calls and calls[0][1] == {"explicit": False}
+    finally:
         _shutdown(manager)
 
 

@@ -119,15 +119,18 @@ def capability_warnings(language: str = "") -> list[dict]:
 
 
 class SidecarApplication:
-    def __init__(self, clipboard_writer_factory=None, runtime_factory=None,
-                 companion_factory=None, update_checks=True):
+    def __init__(
+        self,
+        clipboard_writer_factory=None,
+        runtime_factory=None,
+        companion_factory=None,
+        update_checks=True,
+    ):
         self.events = EventJournal()
         # Owns the update lifecycle (check / download / stage / reveal). It needs
         # no lock state, so it exists before the first configuration load; the
         # periodic silent check reads auto_update_check through this callback.
-        self.updates = UpdateService(
-            publish=self.events.publish, config=lambda: self.config
-        )
+        self.updates = UpdateService(publish=self.events.publish, config=lambda: self.config)
         self.config = None
         self.history: HistoryUseCase | None = None
         self.favorites: FavoritesUseCase | None = None
@@ -173,11 +176,15 @@ class SidecarApplication:
                 Resource("data lock", acquire, lock.stop),
                 Resource("configuration and history", self._load, self._close),
                 Resource(
-                    "LAN runtime", self._start_runtime, self._stop_runtime,
+                    "LAN runtime",
+                    self._start_runtime,
+                    self._stop_runtime,
                     blocks_dependencies=True,
                 ),
                 Resource(
-                    "mobile companion", self._start_companion, self._stop_companion,
+                    "mobile companion",
+                    self._start_companion,
+                    self._stop_companion,
                     blocks_dependencies=True,
                 ),
             ]
@@ -217,6 +224,7 @@ class SidecarApplication:
         except IdentityInvalidError as exc:
             raise ApplicationError("DATA_INVALID", str(exc)) from exc
         from internal.clipboard.history_db import set_max_age_days
+
         set_max_age_days(cfg.history_max_age_days or 0)
         repository = ClipboardHistoryDB(
             storage_path=str(path),
@@ -240,7 +248,8 @@ class SidecarApplication:
         from internal.system.about import open_web_url
 
         self.history = HistoryUseCase(
-            repository, write_clipboard=self._write_clipboard,
+            repository,
+            write_clipboard=self._write_clipboard,
             prepare_restore=self._prepare_history_restore,
             paste_to_top=lambda: self.config.paste_to_top,
             open_url=open_web_url,
@@ -326,9 +335,7 @@ class SidecarApplication:
         names = {WEB_SOURCE: WEB_SOURCE_LABEL}
         if config is not None:
             names.update(known_device_names(config))
-        return source_name(
-            source_device, names, config.device_name if config is not None else ""
-        )
+        return source_name(source_device, names, config.device_name if config is not None else "")
 
     def _start_runtime(self):
         if self._runtime_factory is None or self.identity is None:
@@ -337,8 +344,12 @@ class SidecarApplication:
             return
         identity = self.identity
         self.runtime = self._runtime_factory(
-            self.config, identity.pairing, identity.encryption, self._repository,
-            self.events, lambda: save(self.config, identity.encryption),
+            self.config,
+            identity.pairing,
+            identity.encryption,
+            self._repository,
+            self.events,
+            lambda: save(self.config, identity.encryption),
         )
         # A peer can answer our update_request with its cached asset; the runtime
         # hands that blob to the update service for verification and staging.
@@ -403,8 +414,7 @@ class SidecarApplication:
             # the runtime really did not let go (`lifecycle`: "Resource did not release
             # ownership"), which is still reported at its own level.
             logger.debug(
-                "LAN runtime did not release ownership within its budget (attempt %d/%d); "
-                "retrying",
+                "LAN runtime did not release ownership within its budget (attempt %d/%d); retrying",
                 attempt + 1,
                 self.RUNTIME_STOP_ATTEMPTS,
             )
@@ -415,8 +425,12 @@ class SidecarApplication:
         return True
 
     def _start_companion(self):
-        if (self.identity is None or self.runtime is None
-                or not self.config.web_enabled or self.companion is not None):
+        if (
+            self.identity is None
+            or self.runtime is None
+            or not self.config.web_enabled
+            or self.companion is not None
+        ):
             return
         # Starting is not a reason to re-arm a token the user cleared: this runs
         # on every app launch, so minting here meant "clear the token" lasted
@@ -432,7 +446,10 @@ class SidecarApplication:
 
             factory = MobileCompanion
         self.companion = factory(
-            self.config, self._repository, self.runtime, self.identity.encryption,
+            self.config,
+            self._repository,
+            self.runtime,
+            self.identity.encryption,
             on_settings_change=self._on_companion_settings_change,
             on_restart=lambda: self._request_host_restart("restart"),
             get_overview_data=self.overview,
@@ -610,9 +627,15 @@ class SidecarApplication:
                 logger.debug("Companion tunnel status failed", exc_info=True)
         return status
 
-    def configure_companion_remote(self, enabled=None, brokers=None,
-                                   rotate_token=False, clear_token=False,
-                                   page_url=None, mode=None):
+    def configure_companion_remote(
+        self,
+        enabled=None,
+        brokers=None,
+        rotate_token=False,
+        clear_token=False,
+        page_url=None,
+        mode=None,
+    ):
         """Turn remote phone access on/off, or move it to another broker.
 
         Deliberately separate from ``configure_companion``: the LAN companion
@@ -673,8 +696,9 @@ class SidecarApplication:
         thread = server._thread if server is not None else None
         worker = owner._worker if owner is not None else None
         stopping = worker is not None and worker.is_alive()
-        return bool(listener is not None and thread is not None
-                    and thread.is_alive() and not stopping)
+        return bool(
+            listener is not None and thread is not None and thread.is_alive() and not stopping
+        )
 
     def companion_status(self):
         cfg = self.config
@@ -682,8 +706,9 @@ class SidecarApplication:
         server = owner.server if owner is not None else None
         listener = server._httpd if server is not None else None
         running = self._companion_running()
-        stopping = bool(owner is not None and owner._worker is not None
-                        and owner._worker.is_alive())
+        stopping = bool(
+            owner is not None and owner._worker is not None and owner._worker.is_alive()
+        )
         port = listener.server_address[1] if running else None
         token = cfg.web_token if running and self.identity is not None else None
         host = server._get_lan_ip() if running else None
@@ -695,8 +720,7 @@ class SidecarApplication:
             "actual_port": port,
             "url": f"http://{host}:{port}/mobile.html" if running else None,
             "access_url": (
-                f"http://{host}:{port}/mobile.html?token={quote(token, safe='')}"
-                if token else None
+                f"http://{host}:{port}/mobile.html?token={quote(token, safe='')}" if token else None
             ),
             "token": token,
             "remote": self.companion_remote_status(),
@@ -752,8 +776,7 @@ class SidecarApplication:
             return {"ok": False, "error": "QR_UNAVAILABLE", "url": url, "qr": None}
         return {"ok": True, "url": url, "qr": qr}
 
-    def configure_companion(self, enabled, port=None, rotate_token=False,
-                            clear_token=False):
+    def configure_companion(self, enabled, port=None, rotate_token=False, clear_token=False):
         # Serialize service replacement with lifecycle shutdown/rollback.
         with self.lifecycle._lock:
             if self.lifecycle.state != "running":
@@ -763,11 +786,13 @@ class SidecarApplication:
             old = (cfg.web_enabled, cfg.web_port, cfg.web_token, cfg.web_token_disabled)
             desired_port = cfg.web_port if port is None else port
             status = self.companion_status()
-            replace = (desired_port != cfg.web_port or rotate_token
-                       or not enabled or not status["running"])
+            replace = (
+                desired_port != cfg.web_port or rotate_token or not enabled or not status["running"]
+            )
             if replace and not self._stop_companion():
                 raise ApplicationError(
-                    "COMPANION_STOP_FAILED", "Mobile companion is still stopping",
+                    "COMPANION_STOP_FAILED",
+                    "Mobile companion is still stopping",
                     retryable=True,
                 )
             cfg.web_enabled = enabled
@@ -800,11 +825,11 @@ class SidecarApplication:
                 # Persist credentials before exposing the listener.
                 save(cfg, self.identity.encryption)
             except Exception:
-                (cfg.web_enabled, cfg.web_port, cfg.web_token,
-                 cfg.web_token_disabled) = old
+                (cfg.web_enabled, cfg.web_port, cfg.web_token, cfg.web_token_disabled) = old
                 self.events.publish("companion.changed", {})
                 raise ApplicationError(
-                    "SAVE_FAILED", "Companion configuration could not be saved",
+                    "SAVE_FAILED",
+                    "Companion configuration could not be saved",
                     retryable=True,
                 ) from None
             try:
@@ -815,7 +840,8 @@ class SidecarApplication:
                 # a failed bind as running. Retain ownership if cleanup times out.
                 self._stop_companion()
                 raise ApplicationError(
-                    "COMPANION_START_FAILED", "Mobile companion could not start",
+                    "COMPANION_START_FAILED",
+                    "Mobile companion could not start",
                     retryable=True,
                 ) from None
             finally:
@@ -935,33 +961,65 @@ class SidecarApplication:
             # directions; ``tests/sidecar/test_rpc.py`` reads the dispatcher's
             # source to hold both blocks to it.
             "capabilities": [
-                "history.list", "history.delete", "history.set_pinned", "history.copy",
-                "history.text", "history.preview", "history.open_link",
-                "history.batch_delete", "history.batch_set_pinned", "history.clear",
-                "favorites.list", "favorites.get", "favorites.add", "favorites.update",
-                "favorites.delete", "favorites.copy", "favorites.batch_add", "favorites.export",
-                "favorites.reorder", "favorites.group_create", "favorites.group_rename",
+                "history.list",
+                "history.delete",
+                "history.set_pinned",
+                "history.copy",
+                "history.text",
+                "history.preview",
+                "history.open_link",
+                "history.batch_delete",
+                "history.batch_set_pinned",
+                "history.clear",
+                "favorites.list",
+                "favorites.get",
+                "favorites.add",
+                "favorites.update",
+                "favorites.delete",
+                "favorites.copy",
+                "favorites.batch_add",
+                "favorites.export",
+                "favorites.reorder",
+                "favorites.group_create",
+                "favorites.group_rename",
                 "favorites.group_delete",
-                "settings.get", "settings.update",
-                "companion.status", "companion.qr",
+                "settings.get",
+                "settings.update",
+                "companion.status",
+                "companion.qr",
                 # Remote access is configured from the app object (config +
                 # tunnel), not the LAN engine: switch it on or off before the
                 # engine is up and it still answers.
-                "companion.remote_status", "companion.remote_configure",
+                "companion.remote_status",
+                "companion.remote_configure",
                 "companion.remote_qr",
-                "phone_chat.list", "phone_chat.send", "phone_chat.read",
-                "backups.list", "backups.create", "backups.restore",
-                "history.export", "history.import",
+                "phone_chat.list",
+                "phone_chat.send",
+                "phone_chat.read",
+                "backups.list",
+                "backups.create",
+                "backups.restore",
+                "history.export",
+                "history.import",
                 # Local-only, so it answers with the engine down: the context
                 # menu copies a device id or a path, and neither needs a LAN
                 # session to reach this machine's clipboard.
                 "clipboard.copy",
-                "translate.text", "ai.profiles", "ai.profiles.update",
-                "logs.tail", "logs.export", "logs.open_folder",
+                "translate.text",
+                "ai.profiles",
+                "ai.profiles.update",
+                "logs.tail",
+                "logs.export",
+                "logs.open_folder",
                 "overview.get",
-                "app.open_link", "app.factory_reset",
-                "diagnostics.report", "diagnostics.request",
-                "update.check", "update.status", "update.download", "update.open_folder",
+                "app.open_link",
+                "app.factory_reset",
+                "diagnostics.report",
+                "diagnostics.request",
+                "update.check",
+                "update.status",
+                "update.download",
+                "update.open_folder",
                 # The desktop shell reporting why it did or did not install a staged update.  It has
                 # to work with the runtime down: the install decision is made while the app is being
                 # replaced, and the whole point is that the reason reaches a log afterwards.
@@ -980,52 +1038,92 @@ class SidecarApplication:
                 # The pairing family's one member that needs no engine: it opens
                 # a socket to each broker, which is not a session in the mesh.
                 "internet_pairing.test",
-            # The runtime's own half -- and the internet-pairing family, the
-            # delivery ledger, the transfer history's clear and the answer to a
-            # certificate prompt, which the host has been calling all along
-            # without the list ever naming them.  The coarsest thing the window
-            # can check is that the engine is up, so that is the granularity
-            # these carry; a service that can still be absent with the engine
-            # running (the companion, the relay) answers with its own error.
-            ] + ([
-                "sync.set_enabled", "sync.pause", "sync.resume",
-                "pairing.start", "pairing.confirm", "pairing.reject", "pairing.unpair",
-                "devices.note", "devices.connect", "devices.manual_connect",
-                "devices.disconnect", "devices.forget",
-                "devices.restore", "devices.purge", "devices.test", "devices.certs",
-                # One device's share of the clipboard.  It needs the engine
-                # because the switch is read and written through the config the
-                # runtime owns, and it is answered from the same list the devices
-                # page draws.
-                "devices.set_sync",
-                "devices.set_receive_sync",
-                "devices.scan",
-                "devices.retrust", "devices.offer_update", "devices.fetch_update",
-                # Collecting logs from the network: the requests go out over the
-                # LAN session, and what comes back is filed by the runtime.
-                "logs.collect", "logs.collect_all",
-                "companion.configure",
-                "url.send", "clipboard.push", "discovery.status",
-                "discovery.set_enabled", "discovery.set_visible",
-                "transfers.list", "transfers.send", "transfers.action",
-                "transfers.cancel_all", "transfers.speed_test", "transfers.clear_history",
-                "transfers.request_entry_files",
-                # The on-demand paste verbs: both need the engine (the fetch
-                # travels the LAN/relay it owns), and the paste's events are
-                # published by the runtime.
-                "transfers.prepare_paste", "transfers.cancel_paste",
-                "chat.devices", "chat.sessions", "chat.messages", "chat.invite",
-                "chat.action", "chat.file", "chat.typing", "chat.mute", "chat.open_file",
-                "chat.reveal_file",
-                "ai.inventory", "ai.preview", "ai.pull",
-                "ai.local.listing", "ai.local.read", "ai.local.save",
-                "ai.local.trash", "ai.local.open",
-                "internet_pairing.status", "internet_pairing.generate",
-                "internet_pairing.enter", "internet_pairing.rename",
-                "internet_pairing.unpair",
-                "relay.delivery_status",
-            ] if self.runtime is not None and self.runtime.sync_state in ("running", "paused")
-                else []),
+                # The runtime's own half -- and the internet-pairing family, the
+                # delivery ledger, the transfer history's clear and the answer to a
+                # certificate prompt, which the host has been calling all along
+                # without the list ever naming them.  The coarsest thing the window
+                # can check is that the engine is up, so that is the granularity
+                # these carry; a service that can still be absent with the engine
+                # running (the companion, the relay) answers with its own error.
+            ]
+            + (
+                [
+                    "sync.set_enabled",
+                    "sync.pause",
+                    "sync.resume",
+                    "pairing.start",
+                    "pairing.confirm",
+                    "pairing.reject",
+                    "pairing.unpair",
+                    "devices.note",
+                    "devices.connect",
+                    "devices.manual_connect",
+                    "devices.disconnect",
+                    "devices.forget",
+                    "devices.restore",
+                    "devices.purge",
+                    "devices.test",
+                    "devices.certs",
+                    # One device's share of the clipboard.  It needs the engine
+                    # because the switch is read and written through the config the
+                    # runtime owns, and it is answered from the same list the devices
+                    # page draws.
+                    "devices.set_sync",
+                    "devices.set_receive_sync",
+                    "devices.scan",
+                    "devices.retrust",
+                    "devices.offer_update",
+                    "devices.fetch_update",
+                    # Collecting logs from the network: the requests go out over the
+                    # LAN session, and what comes back is filed by the runtime.
+                    "logs.collect",
+                    "logs.collect_all",
+                    "companion.configure",
+                    "url.send",
+                    "clipboard.push",
+                    "discovery.status",
+                    "discovery.set_enabled",
+                    "discovery.set_visible",
+                    "transfers.list",
+                    "transfers.send",
+                    "transfers.action",
+                    "transfers.cancel_all",
+                    "transfers.speed_test",
+                    "transfers.clear_history",
+                    "transfers.request_entry_files",
+                    # The on-demand paste verbs: both need the engine (the fetch
+                    # travels the LAN/relay it owns), and the paste's events are
+                    # published by the runtime.
+                    "transfers.prepare_paste",
+                    "transfers.cancel_paste",
+                    "chat.devices",
+                    "chat.sessions",
+                    "chat.messages",
+                    "chat.invite",
+                    "chat.action",
+                    "chat.file",
+                    "chat.typing",
+                    "chat.mute",
+                    "chat.open_file",
+                    "chat.reveal_file",
+                    "ai.inventory",
+                    "ai.preview",
+                    "ai.pull",
+                    "ai.local.listing",
+                    "ai.local.read",
+                    "ai.local.save",
+                    "ai.local.trash",
+                    "ai.local.open",
+                    "internet_pairing.status",
+                    "internet_pairing.generate",
+                    "internet_pairing.enter",
+                    "internet_pairing.rename",
+                    "internet_pairing.unpair",
+                    "relay.delivery_status",
+                ]
+                if self.runtime is not None and self.runtime.sync_state in ("running", "paused")
+                else []
+            ),
             # What the application cannot do on this machine, in the form the
             # window can show without asking a second question.  See
             # `capability_warnings` for why an unusable clipboard is reported
@@ -1417,6 +1515,7 @@ class SidecarApplication:
                     "VALIDATION_ERROR", "Submit translation key changes separately"
                 )
             from internal.config.config import config_lock
+
             with config_lock:
                 previous = self.config.translate_api_key
                 value = values.get("set_translate_key", "")
@@ -1443,6 +1542,7 @@ class SidecarApplication:
 
     def translate_text(self, text, target_lang="en", source_lang="auto"):
         from internal.web.api.translate import translate_text
+
         result = translate_text(text, target_lang, source_lang, self.config)
         if not result.get("ok"):
             raise ApplicationError(
@@ -1452,6 +1552,7 @@ class SidecarApplication:
 
     def ai_profiles(self):
         from internal.sync import ai_profiles
+
         return {
             "ok": True,
             "tools": ai_profiles.TOOLS,
@@ -1462,6 +1563,7 @@ class SidecarApplication:
     def update_ai_profiles(self, tools, custom_paths):
         from internal.config.config import config_lock
         from internal.sync import ai_profiles
+
         if self.identity is None:
             raise ApplicationError("APP_LOCKED", "Unlock ClipSync to change AI profiles")
         normalized_tools = ai_profiles.validate_tool_keys(tools)
@@ -1508,8 +1610,10 @@ class SidecarApplication:
         if manager is None:
             raise ApplicationError("AICONFIG_UNAVAILABLE", "AI config is unavailable")
         return manager.pull(
-            params["peer_id"], params["items"],
-            params.get("mode", "copy"), params.get("batch_id", ""),
+            params["peer_id"],
+            params["items"],
+            params.get("mode", "copy"),
+            params.get("batch_id", ""),
         )
 
     def ai_local(self, action, params):
@@ -1519,8 +1623,10 @@ class SidecarApplication:
         if action == "listing":
             return manager.local_listing()
         method = {
-            "read": "local_read", "save": "local_save",
-            "trash": "local_trash", "open": "local_open",
+            "read": "local_read",
+            "save": "local_save",
+            "trash": "local_trash",
+            "open": "local_open",
         }[action]
         if action == "save":
             return getattr(manager, method)(
@@ -1549,6 +1655,7 @@ class SidecarApplication:
             limits_changed = True
         if "history_max_age_days" in updated:
             from internal.clipboard.history_db import set_max_age_days
+
             set_max_age_days(updated["history_max_age_days"])
             limits_changed = True
         # Both limits are otherwise enforced as a side effect of the next
@@ -1725,7 +1832,8 @@ class SidecarApplication:
         if cfg.encryption_enabled:
             cfg.encryption_password_hash = (
                 make_password_hash(cfg.encryption_password, fingerprint)
-                if cfg.encryption_password else ""
+                if cfg.encryption_password
+                else ""
             )
             encryption = EncryptionManager(fingerprint, password=cfg.encryption_password)
         else:
@@ -1797,10 +1905,12 @@ class SidecarApplication:
 
     def backups(self) -> dict:
         from internal.data.backup import list_backups
+
         return {"backups": list_backups()}
 
     def create_backup(self) -> dict:
         from internal.data.backup import BackupIncompleteError, create_backup
+
         try:
             path = str(create_backup(self.config, self._repository))
         except BackupIncompleteError as exc:
@@ -1816,26 +1926,30 @@ class SidecarApplication:
         from copy import deepcopy
 
         from internal.data.backup import restore_backup
+
         live_fields = (
-            "device_name", "source_tracking_enabled", "sync_enabled",
-            "filter_enabled_categories", "history_max_entries", "history_max_age_days",
+            "device_name",
+            "source_tracking_enabled",
+            "sync_enabled",
+            "filter_enabled_categories",
+            "history_max_entries",
+            "history_max_age_days",
         )
         previous = {key: deepcopy(getattr(self.config, key)) for key in live_fields}
+        # The core restore persists its prepared config before committing any
+        # store. Saving again here could fail after that commit and report a
+        # partial restore with no corresponding rollback.
         result = restore_backup(path, self.config, self._repository)
         if result.get("config"):
+            updated = {
+                key: getattr(self.config, key)
+                for key in live_fields
+                if previous[key] != getattr(self.config, key)
+            }
             try:
-                save(self.config, self.identity.encryption if self.identity else None)
+                self._on_settings_change(updated, {})
             except Exception:
-                result.setdefault("errors", []).append("config persistence")
-            else:
-                updated = {
-                    key: getattr(self.config, key) for key in live_fields
-                    if previous[key] != getattr(self.config, key)
-                }
-                try:
-                    self._on_settings_change(updated, {})
-                except Exception:
-                    result.setdefault("errors", []).append("live configuration")
+                result.setdefault("errors", []).append("live configuration")
         self.events.publish("data.changed", result)
         if result.get("errors"):
             raise ApplicationError(
@@ -1845,16 +1959,18 @@ class SidecarApplication:
             )
         return result
 
-    def export_history(self, fmt: str) -> dict:
+    def export_history(self, fmt: str, path: str | None = None) -> dict:
         from internal.web.api.settings import export_data
-        body = json.dumps({"format": fmt}).encode("utf-8")
-        result, status = export_data(body, self.config, self._repository)
+
+        body = json.dumps({"format": fmt, "path": path}).encode("utf-8")
+        result, status = export_data(body, self.config, self._repository, allow_custom_path=True)
         if status >= 400:
             raise ApplicationError("EXPORT_FAILED", result.get("error", "Export failed"))
         return result
 
     def import_history(self, path: str) -> dict:
         from internal.web.api.settings import import_data
+
         body = json.dumps({"filepath": path}).encode("utf-8")
         result, status = import_data(body, self.config, self._repository)
         if status >= 400:
@@ -1869,6 +1985,7 @@ class SidecarApplication:
         # and here the dict is walked from the window's own refresh while a peer
         # can be added or archived underneath it.
         from internal.config.config import config_lock
+
         with config_lock:
             items = [
                 {
@@ -1891,6 +2008,10 @@ class SidecarApplication:
         # First: a deferred reconfigure still pending would restart the
         # companion listener after these services have been released.
         self._cancel_deferred()
+        # Manual companion stops keep the tunnel up to answer the phone with a
+        # 503.  Application exit has no such page to serve: release the relay
+        # connection and its event subscription even when remote access is on.
+        self._stop_companion_tunnel()
         self.updates.stop()
         if self._repository is not None:
             self._repository.close()

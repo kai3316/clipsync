@@ -610,7 +610,7 @@ const aiPullProgress = ref<{ peerId: string; mode: string; total: number; done: 
 /** The failed part of the last pull, kept for one more try.  Copy mode retries
  * straight away; overwrite and append ask again, because the second request
  * lands on files the first one may already have touched. */
-const aiPullRetry = ref<{ items: Array<Record<string, any>>; mode: string } | null>(null);
+const aiPullRetry = ref<{ items: Array<Record<string, any>>; mode: string; peerId: string } | null>(null);
 /** How the last pull ended, for the line that reports it: empty while a pull is
  * running or before one has. */
 const aiPullOutcome = ref<"" | "done" | "failed">("");
@@ -643,6 +643,7 @@ watch(() => state.aiInventoryEvent, (update) => {
 });
 
 watch(aiPeerId, () => {
+  aiPullRetry.value = null;
   aiPullPending.value = null;
   ++aiRemoteGeneration;
   ++aiInventoryGeneration;
@@ -973,7 +974,7 @@ function sameAiPullItem(left: Record<string, any>, right: Record<string, any>) {
  * they ask again — the same question the first attempt asked. */
 function retryAiPull() {
   const retry = aiPullRetry.value;
-  if (!retry || !retry.items.length) return;
+  if (!retry || !retry.items.length || retry.peerId !== aiPeerId.value) return;
   aiPullRetry.value = null;
   if (retry.mode === "copy") void pullAiRemote(retry.items, "copy");
   else aiPullPending.value = aiPullAbout(retry.items, retry.mode);
@@ -994,7 +995,7 @@ function finishAiPull() {  const pull = aiPullProgress.value;
       (pull.failures.length ? t("：{reasons}", { reasons: pull.failures.join("；") }) : "");
     // The part worth trying again, kept only while the failure is the last
     // thing that happened.
-    aiPullRetry.value = pull.failedItems.length ? { items: pull.failedItems.slice(), mode: pull.mode } : null;
+    aiPullRetry.value = pull.failedItems.length ? { items: pull.failedItems.slice(), mode: pull.mode, peerId: pull.peerId } : null;
   } else {
     aiPullOutcome.value = "done";
     aiRemoteMessage.value = t("拉取完成：{count} 个文件已更新", { count: pull.done });

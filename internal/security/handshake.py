@@ -37,18 +37,13 @@ MAX_IDENTITY_FRAME = 1 << 20
 
 # The first handshake version that promises a proof of key possession.
 #
-# A version number rather than "did the proof field arrive", and the difference is
-# the whole reason this constant exists: an attacker who has copied a certificate
-# simply omits the field, so a gate keyed on presence is a gate an attacker opens
-# by saying nothing.  A gate keyed on a *claim* cannot be dodged that way -- a peer
-# that claims this version has promised a signature, and silence is a refusal --
-# while a peer that does not claim it is a build from before the feature, which
-# keeps working.  That is what makes the proof enforceable without breaking every
-# existing pairing on the first upgrade.
+# The version is diagnostic, not an alternative to verifying the signature: a
+# copied certificate can omit the proof or claim any version. Pinned peers are
+# refused whenever the proof is absent or invalid, regardless of this number.
 PROOF_VERSION = 2
 
-# The first handshake version whose peers bind the displayed pairing code and
-# SAS to this exchange's nonces instead of only to the two certificates.
+# The first handshake version whose peers bind the displayed SAS to this
+# exchange's nonces instead of only to the two certificates.
 #
 # Certificate-only comparison catches a MITM who presents two different
 # certificates -- the two screens then show two different codes -- but the code
@@ -56,21 +51,41 @@ PROOF_VERSION = 2
 # of one pairing screen is a recording of every future one.  Mixing the two
 # live nonces into the derivation makes each prompt about *this* handshake.
 #
-# The version is negotiated rather than assumed: both ends read the other's
-# claimed version, so a new build talking to an older one falls back to the
-# certificate-only code on both sides and still pairs.  New-to-new binds.
+# Both ends read the peer's claimed version before deriving a context. A missing
+# or older claim yields the legacy certificate-only derivation; it never bypasses
+# the proof required to start pairing.
+#
+# The *shared pairing code* was certificate-only through version 2 as well; its
+# nonce binding is gated on :data:`PAIRING_CODE_CONTEXT_VERSION` instead, so that
+# a build pairing with a released 1.3.2-1.3.4 peer still shows the same code on
+# both screens.
 PAIRING_CONTEXT_VERSION = 2
+
+# The handshake version this build advertises.
+#
+# Version 3 adds one wire-visible capability: the shared pairing code is bound to
+# the live nonces as well as the certificates (see ``pairing_code_transcript``).
+# Every released build (1.3.2 through 1.3.4) advertises 2 and derives that code
+# from the certificates alone, so a build that bound it unconditionally would
+# show two different codes on the two screens and numeric-comparison pairing
+# could not succeed until both devices upgraded.  The version is how a peer says
+# which derivation it uses; the SAS keeps its older gate.
+HANDSHAKE_VERSION = 3
+
+# The first handshake version whose *shared pairing code* is nonce-bound.
+# Kept separate from ``PAIRING_CONTEXT_VERSION`` because the SAS has been
+# nonce-bound since version 2 while the shared code was certificate-only.
+PAIRING_CODE_CONTEXT_VERSION = 3
 
 
 def pairing_transcript(exchange) -> str:
     """The live-handshake context for the pairing code, or "" when unavailable.
 
     The two nonces are sorted so both ends derive the same string without
-    knowing which side dialed.  A peer that does not claim
-    ``PAIRING_CONTEXT_VERSION`` gets the old certificate-only derivation, which
-    is the only way an upgraded build and an older one can still pair.
+    knowing which side dialed. An unproved exchange, an incomplete nonce pair,
+    or a peer without ``PAIRING_CONTEXT_VERSION`` supplies no live context.
     """
-    if not exchange:
+    if not exchange or not exchange.get("proved"):
         return ""
     try:
         peer_version = int(exchange.get("peer_version") or 0)
@@ -78,10 +93,37 @@ def pairing_transcript(exchange) -> str:
         peer_version = 0
     if peer_version < PAIRING_CONTEXT_VERSION:
         return ""
-    nonces = sorted(
-        str(exchange.get(key) or "") for key in ("our_nonce", "peer_nonce")
-    )
-    return "|".join(nonces)
+    nonces = [str(exchange.get(key) or "") for key in ("our_nonce", "peer_nonce")]
+    if not all(nonces):
+        return ""
+    return "|".join(sorted(nonces))
+
+
+def pairing_code_transcript(exchange) -> str:
+    """The live-handshake context for the *shared pairing code*, or "".
+
+    The SAS has been bound to the nonces since :data:`PAIRING_CONTEXT_VERSION`,
+    but the shared pairing code -- the eight digits the user compares on the two
+    screens -- was derived from the certificates alone until this build.  Gating
+    it on the same version as the SAS would therefore show a nonce-bound code to
+    this build and a certificate-only one to the peer, which is precisely the
+    mismatch that makes numeric comparison impossible.  The gate is the handshake
+    version instead: peers that advertise :data:`PAIRING_CODE_CONTEXT_VERSION` or
+    newer derive it the same way this build does, older ones keep the legacy
+    derivation on both sides.
+    """
+    if not exchange or not exchange.get("proved"):
+        return ""
+    try:
+        peer_version = int(exchange.get("peer_version") or 0)
+    except (TypeError, ValueError):
+        peer_version = 0
+    if peer_version < PAIRING_CODE_CONTEXT_VERSION:
+        return ""
+    nonces = [str(exchange.get(key) or "") for key in ("our_nonce", "peer_nonce")]
+    if not all(nonces):
+        return ""
+    return "|".join(sorted(nonces))
 
 
 def should_refuse_unproven(pairing_mgr, claimed_device_id, proved, claimed_version=0):
@@ -143,7 +185,7 @@ def encode_identity(
     listen_port=0,
     device_name="",
     no_auto_pairing=False,
-    version=PROOF_VERSION,
+    version=HANDSHAKE_VERSION,
 ):
     """One identity frame: our certificate, plus what proves we hold its key.
 
@@ -265,8 +307,15 @@ def recv_frame(channel, max_frame=MAX_IDENTITY_FRAME):
     return body
 
 
-def exchange_identity(channel, pairing_mgr, server_side, device_name="", listen_port=0,
-                      no_auto_pairing=False, max_frame=MAX_IDENTITY_FRAME):
+def exchange_identity(
+    channel,
+    pairing_mgr,
+    server_side,
+    device_name="",
+    listen_port=0,
+    no_auto_pairing=False,
+    max_frame=MAX_IDENTITY_FRAME,
+):
     """Run one side of the handshake.  Returns what the caller needs to decide.
 
     The order is asymmetric on purpose and it is the whole design:
@@ -306,7 +355,7 @@ def exchange_identity(channel, pairing_mgr, server_side, device_name="", listen_
                 identity.certificate_pem,
                 nonce=our_nonce,
                 device_name=device_name or identity.device_name,
-                version=PROOF_VERSION,
+                version=HANDSHAKE_VERSION,
             ),
         )
         first = recv_frame(channel, max_frame=max_frame)
@@ -330,7 +379,7 @@ def exchange_identity(channel, pairing_mgr, server_side, device_name="", listen_
                 nonce=our_nonce,
                 proof=our_proof,
                 device_name=device_name or identity.device_name,
-                version=PROOF_VERSION,
+                version=HANDSHAKE_VERSION,
             ),
         )
     else:
@@ -357,7 +406,7 @@ def exchange_identity(channel, pairing_mgr, server_side, device_name="", listen_
                 listen_port=listen_port,
                 device_name=device_name or identity.device_name,
                 no_auto_pairing=no_auto_pairing,
-                version=PROOF_VERSION,
+                version=HANDSHAKE_VERSION,
             ),
         )
         second = recv_frame(channel, max_frame=max_frame)
@@ -380,9 +429,7 @@ def exchange_identity(channel, pairing_mgr, server_side, device_name="", listen_
                 _version2,
             ) = decode_identity(second)
 
-    proved = pairing_mgr.verify_handshake_nonce(
-        peer_cert_pem, peer_nonce, our_nonce, peer_proof
-    )
+    proved = pairing_mgr.verify_handshake_nonce(peer_cert_pem, peer_nonce, our_nonce, peer_proof)
     return {
         "peer_cert_pem": peer_cert_pem,
         "peer_nonce": peer_nonce,

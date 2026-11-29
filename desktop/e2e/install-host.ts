@@ -14,6 +14,7 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
     timestamp: number;
     preview: string;
     content_type: string;
+    content_key: string;
     pinned: boolean;
     source_name: string;
     /** The id `source_name` stands for; "" for a clip captured here. */
@@ -62,7 +63,7 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
    * would pass whether or not that mapping worked.  `HTML` and `RTF` are the two
    * kinds with no label of their own; the window shows the format's name, which
    * is a name in either language. */
-  const CLIPS: Array<{ text: string; type: string }> = [
+  const CLIPS: Array<{ text: string; type: string; key?: string }> = [
     { text: "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC", type: "TEXT" },
     { text: S("会议纪要 · 2026-09-14\n\n1. 迁移到 Tauri 的工作收尾\n2. 下周开始灰度\n3. 老版本继续维护到月底", "Meeting notes · 2026-09-14\n\n1. Wrapping up the move to Tauri\n2. Staged rollout starts next week\n3. The old build is maintained until month end"), type: "RTF" },
     { text: "https://github.com/kai3316/copyboard/pull/214", type: "URL" },
@@ -93,8 +94,9 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
   function makeHistory(): Row[] {
     const now = Math.floor(Date.now() / 1000);
     const rows: Row[] = [];
-    for (let i = 0; i < 47; i += 1) {
-      const clip = CLIPS[i % CLIPS.length];
+    const count = Number(fixtures.preview_history_count || 47);
+    for (let i = 0; i < count; i += 1) {
+      const clip = fixtures.preview_repeat_adjacent && (i === 1 || i === 3) ? CLIPS[0] : CLIPS[i % CLIPS.length];
       // A file that lives on another device necessarily came from one, so those
       // rows take a peer rather than whatever the generic cycle lands on: the
       // cycle would hand some of them 本机, and a row captured on this machine
@@ -105,6 +107,7 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
         timestamp: now - i * 137 - (i % 7) * 900,
         preview: clip.text.length > 160 ? `${clip.text.slice(0, 157)}…` : clip.text,
         content_type: clip.type,
+        content_key: clip.key || `${clip.type}:${CLIPS.indexOf(clip)}`,
         pinned: i % 13 === 5,
         source_name: SOURCES[source],
         source_device: SOURCE_IDS[source],
@@ -316,7 +319,9 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
 
   const dynamic: Record<string, (args: Record<string, unknown>) => unknown> = {
     list_history: historyPage,
+    quick_paste_list: historyPage,
     list_favorites: favoritesPage,
+    quick_paste_favorites: favoritesPage,
     get_overview: overview,
     list_chat_sessions: chatSessions,
     list_chat_messages: chatMessages,
@@ -338,6 +343,15 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
       return null;
     }
     if (dynamic[cmd]) return dynamic[cmd](args);
+    if (cmd === "quick_paste_settings") {
+      const settings = (fixtures.quick_paste_settings || {}) as Record<string, unknown>;
+      return {
+        appearance_mode: "dark",
+        auto_paste_enabled: true,
+        ...settings,
+        language: sample.lang,
+      };
+    }
     if (cmd in fixtures) return fixtures[cmd];
     // A preview fixture cannot know every command a new control calls before it
     // exists.  Report it in the browser console instead of painting an error

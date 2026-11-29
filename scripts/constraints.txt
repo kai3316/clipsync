@@ -16,12 +16,12 @@
 # this file.  Refresh it from the environment CI should use, e.g.:
 #   python -m pip install -e ".[dev]"
 #   python -m pip freeze | findstr /i "zeroconf ifaddr cryptography pillow qrcode certifi paho pytest ruff pyinstaller"
-zeroconf==0.148.0
+zeroconf==0.154.0
 ifaddr==0.2.0
-cryptography==46.0.5
-Pillow==12.2.0
+cryptography==50.0.2
+Pillow==13.0.0
 qrcode==8.2
-certifi==2026.1.4
+certifi==2026.11.20
 paho-mqtt==2.1.0
 pytest==9.0.3
 pytest-timeout==2.4.0

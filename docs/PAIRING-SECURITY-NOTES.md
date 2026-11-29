@@ -41,10 +41,14 @@ constraints so a later change starts from the same facts.
   two live handshake nonces**, sorted so both ends get the same value. The
   nonces are not reused outside the connection and are chosen immediately
   before the identity frame is sent.
-- **Not implemented:** binding the 8-digit confirmation code to the nonces.
-  Both sides would have to do it, and a reconnect during a pending prompt would
-  change the code while the two people are reading it. That is a UX and
-  protocol design change, not a hardening patch.
+- **Implemented (handshake version 3):** the 8-digit confirmation code is
+  derived from the two certificate fingerprints **and the two live handshake
+  nonces**, in addition to the informational SAS. The gate is the handshake
+  version rather than the SAS gate: every released build through 1.3.4
+  advertises version 2 and derives this code from the certificates alone, so a
+  version-2 peer keeps the legacy derivation and both screens show the same
+  code. A pending prompt therefore survives a reconnect against an older peer,
+  and rotates with the handshake between two version-3 builds.
 - **Not implemented:** SPAKE2 or another PAKE. It needs a second pairing
   protocol and a migration story for existing pairings; the value over numeric
   comparison is real but does not justify a rushed change in a patch release.
@@ -54,11 +58,13 @@ constraints so a later change starts from the same facts.
 
 ## Compatibility
 
-The handshake version is negotiated, not assumed. A 1.3.2 build and an older
-build each read the other's claimed version; when either side is older than 2,
-both keep the certificate-only SAS and still pair. New-to-new gets the bound
-SAS. The confirmation code is unchanged, so a pending prompt survives a
-reconnect and an existing pairing is not invalidated.
+The handshake version is negotiated, not assumed. A released 1.3.2-1.3.4 build
+sends version 2 and keeps the certificate-only SAS and confirmation code; this
+build reads 2 and falls back to the same derivations, so mixed-version pairing
+still shows one code on both screens. New-to-new (version 3) gets the nonce-bound
+SAS and confirmation code. A pending prompt still survives a reconnect against a
+version-2 peer; between two version-3 builds a reconnect rotates the code and
+returns a half-confirmed request to pending.
 
 ## Follow-up, if PAKE is pursued
 

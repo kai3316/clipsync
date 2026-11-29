@@ -254,11 +254,7 @@ def _clipboard_concealed() -> bool:
     momentary, and "not concealed" is the answer that never silently drops
     content — the capture that follows would fail its own read anyway.
     """
-    marker_formats = {
-        fmt
-        for fmt in (CF_EXCLUDE_FROM_MONITOR, CF_CLIPBOARD_VIEWER_IGNORE)
-        if fmt
-    }
+    marker_formats = {fmt for fmt in (CF_EXCLUDE_FROM_MONITOR, CF_CLIPBOARD_VIEWER_IGNORE) if fmt}
     if not marker_formats and not CF_CAN_INCLUDE_IN_HISTORY:
         return False  # registration refused; there is no marker to look for
     with _CLIPBOARD_LOCK:
@@ -724,39 +720,37 @@ class _ClipboardWriter(ClipboardWriter):
                 logger.warning("OpenClipboard failed after retries — dropping remote write")
                 return False
             try:
-                user32.EmptyClipboard()
+                if not user32.EmptyClipboard():
+                    logger.warning("EmptyClipboard failed — refusing remote write")
+                    return False
 
-                # Write ALL available formats so the receiving application
-                # can choose the richest one it supports.  This fixes:
-                #   - PowerPoint shapes appearing as images (EMF preserved)
-                #   - Formatted text losing RTF/HTML
-                #   - No plain-text fallback for RTF-only paste
+                written = True
                 for fmt_type, data in content.types.items():
                     logger.debug("Writing %s to clipboard (%d bytes)", fmt_type.name, len(data))
                     if fmt_type == ContentType.TEXT:
-                        self._set_text(data)
+                        landed = self._set_text(data)
                     elif fmt_type == ContentType.HTML:
-                        self._set_html(data)
+                        landed = self._set_html(data)
                     elif fmt_type == ContentType.RTF:
-                        self._set_custom_format(CF_RTF, data)
+                        landed = self._set_custom_format(CF_RTF, data)
                     elif fmt_type == ContentType.IMAGE_PNG:
-                        self._set_image(data, content.image_fmt)
+                        landed = self._set_image(data, content.image_fmt)
                     elif fmt_type == ContentType.IMAGE_EMF:
-                        self._set_emf(data)
+                        landed = self._set_emf(data)
                     elif fmt_type == ContentType.FILE:
-                        self._set_hdrop(data)
+                        landed = self._set_hdrop(data)
                     elif fmt_type == ContentType.URL:
-                        # A URL was the one format with no branch here: it fell
-                        # through the chain, so EmptyClipboard had already wiped
-                        # the user's clipboard and the write still reported
-                        # success.  The reader above produces URL rows now, so
-                        # the branch is what makes copying a link back work.
-                        self._set_url(data, text_fallback=ContentType.TEXT not in content.types)
+                        landed = self._set_url(
+                            data, text_fallback=ContentType.TEXT not in content.types
+                        )
+                    else:
+                        landed = False
+                    written = landed and written
+                return written and bool(content.types)
             finally:
                 user32.CloseClipboard()
-        return True
 
-    def _set_text(self, data: bytes):
+    def _set_text(self, data: bytes) -> bool:
         # A peer's TEXT bytes are not guaranteed to be UTF-8 — a zh_CN macOS
         # sends GBK, and a Windows legacy app writes the ANSI code page — so
         # they are decoded by the clipboard's own rules rather than as strict
@@ -772,7 +766,7 @@ class _ClipboardWriter(ClipboardWriter):
         # EmptyClipboard() had already wiped what the user was holding.
         text = decode_text(data)
         wide_text = text.encode("utf-16-le") + b"\x00\x00"
-        self._set_global_format(CF_UNICODETEXT, wide_text)
+        unicode_written = self._set_global_format(CF_UNICODETEXT, wide_text)
 
         # Also offer CF_TEXT (ANSI, system code page).  Legacy 16-bit apps
         # enumerate only CF_TEXT and paste empty text when the clipboard
@@ -783,10 +777,11 @@ class _ClipboardWriter(ClipboardWriter):
         except Exception:
             ansi_text = text.encode("latin-1", errors="replace") + b"\x00"
         self._set_global_format(CF_TEXT, ansi_text)
+        return unicode_written
 
-    def _set_html(self, data: bytes):
+    def _set_html(self, data: bytes) -> bool:
         cf_html = self._build_cf_html(data)
-        self._set_custom_format(CF_HTML, cf_html)
+        return self._set_custom_format(CF_HTML, cf_html)
 
     @staticmethod
     def _build_cf_html(html_bytes: bytes) -> bytes:
@@ -794,8 +789,16 @@ class _ClipboardWriter(ClipboardWriter):
         html = html_bytes.decode("utf-8", errors="replace")
         MARKER = "<!--StartFragment-->"  # noqa: N806
         END_MARKER = "<!--EndFragment-->"  # noqa: N806
-        if MARKER not in html:
+        frag_start_idx = html.find(MARKER)
+        frag_end_idx = html.find(END_MARKER)
+        if (
+            html.count(MARKER) != 1
+            or html.count(END_MARKER) != 1
+            or not 0 <= frag_start_idx < frag_end_idx
+        ):
             html = f"{MARKER}{html}{END_MARKER}"
+            frag_start_idx = 0
+            frag_end_idx = len(html) - len(END_MARKER)
         header_tmpl = (
             "Version:0.9\r\n"
             "StartHTML:{start_html:010d}\r\n"
@@ -816,8 +819,6 @@ class _ClipboardWriter(ClipboardWriter):
         html_encoded = html.encode("utf-8")
         prefix_encoded = prefix.encode("utf-8")
         suffix_encoded = suffix.encode("utf-8")
-        frag_start_idx = html.find(MARKER)
-        frag_end_idx = html.find(END_MARKER)
         start_frag = (
             header_len
             + len(prefix_encoded)
@@ -834,7 +835,7 @@ class _ClipboardWriter(ClipboardWriter):
         )
         return (header + prefix + html + suffix).encode("utf-8")
 
-    def _set_image(self, data: bytes, image_fmt: str = ""):
+    def _set_image(self, data: bytes, image_fmt: str = "") -> bool:
         """Publish a picture, keeping as much of what the sender meant as the
         clipboard can carry.
 
@@ -857,8 +858,7 @@ class _ClipboardWriter(ClipboardWriter):
         transparent PNG pasted on a white block.
         """
         png = png_payload(data)
-        if png is not None:
-            self._set_global_format(CF_PNG, png)
+        png_written = self._set_global_format(CF_PNG, png) if png is not None else False
 
         if image_fmt == "bmp" and data[:2] == b"BM":
             # BMP passthrough: strip the 14-byte file header → DIB.  The DIB
@@ -867,15 +867,15 @@ class _ClipboardWriter(ClipboardWriter):
             # ways rather than flattened here.
             dib = data[14:]
             if carries_alpha(dib):
-                self._set_dibs(as_bitmapinfoheader(dib), dib)
+                dib_written = self._set_dibs(as_bitmapinfoheader(dib), dib)
             else:
-                self._set_dibs(dib)
-            return
+                dib_written = self._set_dibs(dib)
+            return png_written or dib_written
 
         try:
             from PIL import Image
         except ImportError:
-            return
+            return png_written
         try:
             img = Image.open(BytesIO(data))
             width, height = img.size
@@ -892,11 +892,9 @@ class _ClipboardWriter(ClipboardWriter):
                     height,
                     _MAX_IMAGE_PIXELS,
                 )
-                return
+                return png_written
             alpha_dib = None
-            if img.mode in ("RGBA", "LA") or (
-                img.mode == "P" and "transparency" in img.info
-            ):
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
                 # Keep the alpha it came with: a V5 DIB states it in the
                 # header, which is the only way any consumer will believe it.
                 rgba = img.convert("RGBA")
@@ -912,11 +910,13 @@ class _ClipboardWriter(ClipboardWriter):
 
             buffer = BytesIO()
             img.save(buffer, format="BMP")
-            self._set_dibs(buffer.getvalue()[14:], alpha_dib)  # strip BMP header
+            dib_written = self._set_dibs(buffer.getvalue()[14:], alpha_dib)
+            return png_written or dib_written
         except Exception:
             logger.debug("Failed to write image to clipboard", exc_info=True)
+            return png_written
 
-    def _set_dibs(self, plain: bytes, alpha: bytes | None = None):
+    def _set_dibs(self, plain: bytes, alpha: bytes | None = None) -> bool:
         """Publish an image as a DIB, and as the alpha-carrying one behind it.
 
         ``plain`` is what a consumer reading CF_DIB gets: 32 bits without a
@@ -935,15 +935,18 @@ class _ClipboardWriter(ClipboardWriter):
         either way, and one that walks the list and takes the first gets the
         safest of the two.
         """
-        self._set_global_format(CF_DIB, plain)
+        plain_written = self._set_global_format(CF_DIB, plain)
+        alpha_written = False
         if alpha is not None:
-            self._set_global_format(CF_DIBV5, alpha)
-            logger.debug(
-                "Wrote image as CF_DIBV5 (header %d) behind a flattened CF_DIB",
-                header_size(alpha),
-            )
+            alpha_written = self._set_global_format(CF_DIBV5, alpha)
+            if alpha_written:
+                logger.debug(
+                    "Wrote image as CF_DIBV5 (header %d) behind a flattened CF_DIB",
+                    header_size(alpha),
+                )
+        return plain_written or alpha_written
 
-    def _set_url(self, data: bytes, text_fallback: bool = True):
+    def _set_url(self, data: bytes, text_fallback: bool = True) -> bool:
         """Publish a link as a link, and as text when there is no text.
 
         ``UniformResourceLocatorW`` is a wide string ending in a NUL — the form
@@ -955,23 +958,27 @@ class _ClipboardWriter(ClipboardWriter):
         """
         url = data.decode("utf-8", errors="replace").strip()
         if not url:
-            return
-        self._set_global_format(CF_URL, url.encode("utf-16-le") + b"\x00\x00")
+            return False
+        url_written = self._set_global_format(CF_URL, url.encode("utf-16-le") + b"\x00\x00")
         if text_fallback:
-            self._set_text(url.encode("utf-8"))
+            text_written = self._set_text(url.encode("utf-8"))
+            return url_written or text_written
+        return url_written
 
-    def _set_emf(self, data: bytes):
+    def _set_emf(self, data: bytes) -> bool:
         """Write EMF (Enhanced Metafile) to clipboard. Preserves editable
         vector shapes for PowerPoint, Visio, etc. (Windows only)."""
         enh_meta_file = gdi32.SetEnhMetaFileBits(len(data), data)
         if enh_meta_file:
-            if not user32.SetClipboardData(CF_ENHMETAFILE, enh_meta_file):
-                logger.warning("SetClipboardData(CF_ENHMETAFILE) failed")
-                gdi32.DeleteEnhMetaFile(enh_meta_file)
+            if user32.SetClipboardData(CF_ENHMETAFILE, enh_meta_file):
+                return True
+            logger.warning("SetClipboardData(CF_ENHMETAFILE) failed")
+            gdi32.DeleteEnhMetaFile(enh_meta_file)
         else:
             logger.warning("SetEnhMetaFileBits failed — EMF data may be corrupt")
+        return False
 
-    def _set_hdrop(self, data: bytes):
+    def _set_hdrop(self, data: bytes) -> bool:
         """Write file paths (newline-separated UTF-8) as CF_HDROP.
 
         Builds a DROPFILES structure followed by a double-null-terminated
@@ -982,19 +989,19 @@ class _ClipboardWriter(ClipboardWriter):
             paths = [p.strip() for p in paths_text.split("\n") if p.strip()]
         except Exception:
             logger.debug("Failed to decode file paths for CF_HDROP")
-            return
+            return False
 
         if not paths:
-            return
+            return False
 
         wide_paths = "\x00".join(paths) + "\x00\x00"
         wide_bytes = wide_paths.encode("utf-16-le")
 
         # DROPFILES header: 20 bytes (pFiles offset, pt, fNC, fWide)
         header = struct.pack("<IiiII", 20, 0, 0, 0, 1)  # pFiles=20, fWide=TRUE
-        self._set_global_format(CF_HDROP, header + wide_bytes)
+        return self._set_global_format(CF_HDROP, header + wide_bytes)
 
-    def _set_global_format(self, fmt: int, data: bytes):
+    def _set_global_format(self, fmt: int, data: bytes) -> bool:
         """Hand ``data`` to the clipboard in a movable global block.
 
         Every format this writer publishes goes through here, because the
@@ -1005,25 +1012,27 @@ class _ClipboardWriter(ClipboardWriter):
         leak in the process that copies all day.
         """
         if not data:
-            return
+            return False
         handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
         if not handle:
             logger.warning("GlobalAlloc failed for clipboard format %d", fmt)
-            return
+            return False
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
             logger.warning("GlobalLock failed for clipboard format %d", fmt)
             kernel32.GlobalFree(handle)
-            return
+            return False
         ctypes.memmove(ptr, data, len(data))
         kernel32.GlobalUnlock(handle)
         if not user32.SetClipboardData(fmt, handle):
             logger.warning("SetClipboardData(%d) failed", fmt)
             kernel32.GlobalFree(handle)
+            return False
+        return True
 
-    def _set_custom_format(self, fmt: int, data: bytes):
+    def _set_custom_format(self, fmt: int, data: bytes) -> bool:
         """A registered text format, which Windows expects NUL-terminated."""
-        self._set_global_format(fmt, data + b"\x00")
+        return self._set_global_format(fmt, data + b"\x00")
 
 
 class WindowsClipboardMonitor(ClipboardMonitor):
@@ -1052,9 +1061,7 @@ class WindowsClipboardMonitor(ClipboardMonitor):
             )
             if attempt < _LISTENER_ATTEMPTS:
                 time.sleep(_LISTENER_RETRY_DELAY)
-        self._failure = (
-            f"AddClipboardFormatListener failed after {_LISTENER_ATTEMPTS} attempts"
-        )
+        self._failure = f"AddClipboardFormatListener failed after {_LISTENER_ATTEMPTS} attempts"
         return False
 
     def __init__(self):
@@ -1104,9 +1111,7 @@ class WindowsClipboardMonitor(ClipboardMonitor):
             # there is nothing to post to and no way to make the pump return.
             # The thread is a daemon, so the process can still exit; say so
             # rather than leaving a silent non-stop.
-            logger.warning(
-                "Clipboard monitor never reached its message pump; it cannot be stopped"
-            )
+            logger.warning("Clipboard monitor never reached its message pump; it cannot be stopped")
         # Joining is what makes "stopped" true rather than merely requested:
         # without it the listener stays registered and callbacks keep firing
         # after the owner has moved on.

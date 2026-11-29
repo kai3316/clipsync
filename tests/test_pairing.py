@@ -88,6 +88,59 @@ class TestPeerManagement:
 
         assert mgr.get_peer_certificate("peer-4") == identity.certificate_pem
         assert mgr.get_peer_fingerprint("peer-4")
+        assert mgr.is_peer_paired("peer-4")
+
+    def test_paired_without_a_certificate_is_not_trusted(self):
+        mgr = PairingManager("self", "self-name")
+        mgr.add_peer("restored", "Restored", "", paired=True)
+
+        assert not mgr.is_peer_paired("restored")
+        attacker = PairingManager("restored", "Restored").load_or_create_identity("", "")
+        mgr.add_peer("restored", "Restored", attacker.certificate_pem, paired=False)
+
+        assert not mgr.is_peer_paired("restored")
+        assert mgr.get_peer_certificate("restored") == attacker.certificate_pem
+
+    def test_handshake_observation_cannot_revive_an_unpaired_peer(self):
+        """A handshake's earlier trust read is not a grant to restore trust."""
+        peer = PairingManager("peer", "Peer").load_or_create_identity("", "")
+        host = PairingManager("host", "Host")
+        host.add_peer("peer", "Peer", peer.certificate_pem, paired=True)
+        was_paired = host.is_peer_paired("peer")
+        assert was_paired
+
+        host.unpair_peer("peer")
+
+        assert host.observe_peer_handshake("peer", "Peer", peer.certificate_pem) is False
+        assert host.is_peer_paired("peer") is False
+        assert host.get_peer_certificate("peer") == peer.certificate_pem
+
+    def test_handshake_observation_preserves_current_pairing(self):
+        peer = PairingManager("peer", "Peer").load_or_create_identity("", "")
+        host = PairingManager("host", "Host")
+        host.add_peer("peer", "Old name", peer.certificate_pem, paired=True)
+
+        assert host.observe_peer_handshake("peer", "New name", peer.certificate_pem) is True
+        assert host.is_peer_paired("peer") is True
+        assert host.get_known_peers()[0].device_name == "New name"
+
+    def test_handshake_observation_still_rejects_a_changed_pin_while_paired(self):
+        old = PairingManager("peer", "Peer").load_or_create_identity("", "")
+        new = PairingManager("peer", "Peer").load_or_create_identity("", "")
+        host = PairingManager("host", "Host")
+        host.add_peer("peer", "Peer", old.certificate_pem, paired=True)
+
+        with pytest.raises(CertificateChangedError):
+            host.observe_peer_handshake("peer", "Peer", new.certificate_pem)
+        assert host.get_peer_certificate("peer") == old.certificate_pem
+
+    def test_handshake_observation_does_not_trust_a_pinless_restored_peer(self):
+        peer = PairingManager("peer", "Peer").load_or_create_identity("", "")
+        host = PairingManager("host", "Host")
+        host.add_peer("peer", "Peer", "", paired=True)
+
+        assert host.observe_peer_handshake("peer", "Peer", peer.certificate_pem) is False
+        assert host.is_peer_paired("peer") is False
 
     def test_certificate_change_detection(self):
         """Certificate change for a paired peer should raise CertificateChangedError."""
@@ -328,21 +381,17 @@ class TestUpdatePeerCertificate:
         assert host.update_peer_certificate("peer-a", "") is False
         assert host.get_peer_certificate("peer-a") == old_cert
 
-    def test_update_on_a_paired_peer_that_lost_its_pin_still_pins(self):
-        """The historical "paired but no certificate" state is repairable.
-
-        ``restore_peer``/an old config can leave a paired peer with an empty
-        pin; a genuine re-trust is exactly how that state acquires one.  It is
-        the only case where ``update_peer_certificate`` may write a pin without
-        a fingerprint to compare against.
-        """
+    def test_update_on_a_peer_without_a_pin_does_not_create_trust(self):
+        """Re-trust cannot turn a restored, unauthenticated record into a pairing."""
         _old_cert, new_cert = _two_certs()
 
         host = PairingManager("host", "Host")
         host.add_peer("peer-a", "Peer A", "", paired=True)
-        assert host.update_peer_certificate("peer-a", new_cert) is True
-        assert host.is_peer_paired("peer-a")
-        assert host.get_peer_fingerprint("peer-a") == fingerprint_pem(new_cert)
+
+        assert not host.is_peer_paired("peer-a")
+        assert host.update_peer_certificate("peer-a", new_cert) is False
+        assert not host.is_peer_paired("peer-a")
+        assert host.get_peer_certificate("peer-a") == ""
 
 
 class TestTerminalPairingStatuses:
@@ -502,6 +551,74 @@ class TestAPeerCertificateChangeDuringPairing:
         # The local confirmation was for a code derived from a certificate that
         # is no longer the peer's: the request is pending again.
         assert host.get_pairing_status("peer") == PAIRING_STATUS_PENDING
+
+
+class TestALiveHandshakeChangeDuringPairing:
+    def _host_with_peer(self):
+        host = PairingManager("host", "Host")
+        host.load_or_create_identity("", "")
+        peer = PairingManager("peer", "Peer")
+        certificate = peer.load_or_create_identity("", "").certificate_pem
+        host.add_peer("peer", "Peer", certificate, paired=False)
+        host.set_pairing_context("peer", "aaaa|bbbb")
+        host.set_pairing_code_context("peer", "aaaa|bbbb")
+        return host
+
+    def test_a_new_nonce_updates_the_code_without_extending_the_timeout(self):
+        host = self._host_with_peer()
+        old_code = host.generate_shared_pairing_code("peer")
+        with host._lock:
+            original_timestamp = time.time() - 120
+            host._pending_pairings["peer"] = (old_code, original_timestamp)
+
+        host.set_pairing_context("peer", "cccc|dddd")
+        host.set_pairing_code_context("peer", "cccc|dddd")
+        new_code = host.generate_shared_pairing_code("peer")
+
+        assert new_code != old_code
+        with host._lock:
+            assert host._pending_pairings["peer"] == (new_code, original_timestamp)
+
+    def test_reconnecting_does_not_clear_the_pairing_rate_limit(self):
+        host = self._host_with_peer()
+        host.generate_shared_pairing_code("peer")
+        for _ in range(MAX_PAIRING_ATTEMPTS):
+            assert host.confirm_pairing("peer", "99999999") is False
+
+        host.set_pairing_context("peer", "cccc|dddd")
+        host.set_pairing_code_context("peer", "cccc|dddd")
+        new_code = host.generate_shared_pairing_code("peer")
+        assert host.confirm_pairing("peer", new_code) is False
+
+    def test_a_confirmation_for_the_old_nonce_cannot_confirm_the_new_code(self):
+        host = self._host_with_peer()
+        host.generate_shared_pairing_code("peer")
+        assert host.mark_peer_confirmed("peer") == PAIRING_STATUS_PEER_CONFIRMED
+
+        host.set_pairing_context("peer", "cccc|dddd")
+        host.set_pairing_code_context("peer", "cccc|dddd")
+        host.generate_shared_pairing_code("peer")
+        assert host.get_pairing_status("peer") == PAIRING_STATUS_PENDING
+
+    def test_a_new_nonce_does_not_revive_an_expired_request(self):
+        host = self._host_with_peer()
+        old_code = host.generate_shared_pairing_code("peer")
+        with host._lock:
+            host._pending_pairings["peer"] = (old_code, time.time() - 400)
+
+        host.set_pairing_context("peer", "cccc|dddd")
+        host.set_pairing_code_context("peer", "cccc|dddd")
+        host.generate_shared_pairing_code("peer")
+        assert host.get_pending_pairings() == []
+        assert host.get_pairing_status("peer") == PAIRING_STATUS_EXPIRED
+
+    def test_completed_pairing_drops_its_pending_certificate_pair(self):
+        host = self._host_with_peer()
+        code = host.generate_shared_pairing_code("peer")
+        assert "peer" in host._pending_pairing_fingerprints
+        assert host.confirm_pairing("peer", code) is True
+        assert host.mark_peer_confirmed("peer") == PAIRING_STATUS_PAIRED
+        assert "peer" not in host._pending_pairing_fingerprints
 
 
 class TestAConfirmationWithNoRequest:

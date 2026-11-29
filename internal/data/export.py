@@ -9,6 +9,7 @@ import csv
 import json
 import logging
 import os
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,50 @@ logger = logging.getLogger(__name__)
 _DEDUP_WINDOW = 5.0  # seconds
 
 _HistoryType = ClipboardHistoryDB
+
+
+def _publish_no_clobber(part: Path, out: Path) -> None:
+    """Atomically publish *part* only when *out* does not already exist.
+
+    ``os.replace`` cannot provide this guarantee: it unconditionally replaces
+    the destination, including one created after an earlier existence check.
+    POSIX hard links fail with EEXIST and expose the completed file in one
+    operation.  Windows ``os.rename`` uses the no-replace move semantics (unlike
+    ``os.replace``); the temp file is in the same directory, so this stays on
+    one volume.  The caller removes the remaining temp alias after publication.
+    """
+    if os.name == "nt":
+        os.rename(part, out)
+    else:
+        os.link(part, out)
+
+
+@contextlib.contextmanager
+def _export_stream(filepath: str, *, newline: str | None = None):
+    """Yield a private, unique temp stream and publish it without overwriting."""
+    out = Path(filepath)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".part", dir=out.parent)
+    part = Path(temp_path)
+    stream = None
+    try:
+        stream = os.fdopen(fd, "w", encoding="utf-8", newline=newline)
+        fd = -1  # The stream owns the descriptor now.
+        with stream:
+            yield stream
+        # Set permissions before publication: the completed clipboard payload
+        # must never be visible at the final path with the temp file's defaults.
+        with contextlib.suppress(OSError):
+            os.chmod(part, 0o600)
+        _publish_no_clobber(part, out)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        # This path was created exclusively by this invocation.  Never unlink
+        # the final destination, which may belong to an existing/winning export.
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
 
 
 def _coerce_csv_float(value, default: float) -> float:
@@ -106,27 +151,15 @@ def export_history_json(history: _HistoryType, filepath: str) -> int:
             }
         )
 
-    out = Path(filepath)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Write to <name>.part and rename, so an interrupted export never leaves
-    # a truncated file at the final path that looks like a successful export.
-    part = out.with_name(out.name + ".part")
-    try:
-        with part.open("w", encoding="utf-8") as f:
-            f.write("[")
-            for i, item in enumerate(export_list):
-                if i:
-                    f.write(",")
-                f.write(json.dumps(item, indent=2, ensure_ascii=False))
-            f.write("]")
-        os.replace(part, out)
-    except Exception:
-        with contextlib.suppress(OSError):
-            part.unlink(missing_ok=True)
-        raise
-    # Clipboard content is sensitive; don't leave the export world-readable.
-    with contextlib.suppress(OSError):
-        os.chmod(out, 0o600)
+    # A unique temp file keeps concurrent exports from truncating each other;
+    # publication is atomic and refuses an existing destination.
+    with _export_stream(filepath) as f:
+        f.write("[")
+        for i, item in enumerate(export_list):
+            if i:
+                f.write(",")
+            f.write(json.dumps(item, indent=2, ensure_ascii=False))
+        f.write("]")
     logger.info("Exported %d history entries to %s", len(export_list), filepath)
     return len(export_list)
 
@@ -201,58 +234,42 @@ def export_history_csv(history: _HistoryType, filepath: str) -> int:
     size).  Returns the number of exported items.
     """
     entries = history.get_all()
-    out = Path(filepath)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    # Write to <name>.part and rename: an interrupted CSV export must not
-    # leave a truncated file at the final path.
-    part = out.with_name(out.name + ".part")
-    try:
-        with part.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=[
-                    "timestamp",
-                    "time_iso",
-                    "content_type",
-                    "text_preview",
-                    "source_device",
-                    "transport",
-                    "source_app",
-                    "source_title",
-                    "pinned",
-                    "paste_count",
-                    "byte_size",
-                ],
-                extrasaction="ignore",
+    with _export_stream(filepath, newline="") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "timestamp",
+                "time_iso",
+                "content_type",
+                "text_preview",
+                "source_device",
+                "transport",
+                "source_app",
+                "source_title",
+                "pinned",
+                "paste_count",
+                "byte_size",
+            ],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        for entry in entries:
+            ts = entry.get("timestamp", 0) or 0
+            writer.writerow(
+                {
+                    "timestamp": ts,
+                    "time_iso": _iso_timestamp(ts),
+                    "content_type": entry.get("content_type", ""),
+                    "text_preview": entry.get("text_preview", ""),
+                    "source_device": entry.get("source_device", ""),
+                    "transport": entry.get("transport", ""),
+                    "source_app": entry.get("source_app", ""),
+                    "source_title": entry.get("source_title", ""),
+                    "pinned": entry.get("pinned", False),
+                    "paste_count": entry.get("paste_count", 0),
+                    "byte_size": _types_byte_size(entry.get("types", {})),
+                }
             )
-            writer.writeheader()
-            for entry in entries:
-                ts = entry.get("timestamp", 0) or 0
-                writer.writerow(
-                    {
-                        "timestamp": ts,
-                        "time_iso": _iso_timestamp(ts),
-                        "content_type": entry.get("content_type", ""),
-                        "text_preview": entry.get("text_preview", ""),
-                        "source_device": entry.get("source_device", ""),
-                        "transport": entry.get("transport", ""),
-                        "source_app": entry.get("source_app", ""),
-                        "source_title": entry.get("source_title", ""),
-                        "pinned": entry.get("pinned", False),
-                        "paste_count": entry.get("paste_count", 0),
-                        "byte_size": _types_byte_size(entry.get("types", {})),
-                    }
-                )
-        os.replace(part, out)
-    except Exception:
-        with contextlib.suppress(OSError):
-            part.unlink(missing_ok=True)
-        raise
-
-    # Clipboard content is sensitive; don't leave the export world-readable.
-    with contextlib.suppress(OSError):
-        os.chmod(out, 0o600)
     logger.info("Exported %d history entries to %s", len(entries), filepath)
     return len(entries)
 
@@ -326,50 +343,36 @@ def export_history_markdown(history: _HistoryType, filepath: str) -> int:
         key=lambda e: e.get("timestamp", 0) or 0,
         reverse=True,
     )
-    out = Path(filepath)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    part = out.with_name(out.name + ".part")
     count = 0
-    try:
-        with part.open("w", encoding="utf-8") as f:
-            f.write("# ClipSync History Export\n\n")
-            current_day = None
-            for entry in entries:
-                dt = _local_datetime(entry.get("timestamp", 0))
-                if dt is None:
-                    continue
-                day = dt.strftime("%Y-%m-%d")
-                if day != current_day:
-                    current_day = day
-                    f.write(f"## {day}\n\n")
-                ctype = _CONTENT_LABELS.get(
-                    entry.get("content_type", ""),
-                    entry.get("content_type", "") or "Clip",
-                )
-                source = entry.get("source_app", "") or entry.get("source_device", "")
-                # The route joins the source on the same line: a reader
-                # comparing this file against the window's rows needs the same
-                # pair of facts, and the device name alone cannot say which
-                # path a clip took.
-                route = _TRANSPORT_LABELS.get(str(entry.get("transport", "")), "")
-                origin = " · ".join(part for part in (source, route) if part)
-                origin = f" · {origin}" if origin else ""
-                pastes = entry.get("paste_count", 0) or 0
-                pasted = f" · {pastes} paste(s)" if pastes else ""
-                preview = entry.get("text_preview", "") or ""
-                preview = preview.replace("\r", " ").replace("\n", " ").strip()
-                f.write(f"- {dt.strftime('%H:%M')} · {ctype}{origin}{pasted}: {preview}\n")
-                count += 1
-        os.replace(part, out)
-    except Exception:
-        with contextlib.suppress(OSError):
-            part.unlink(missing_ok=True)
-        raise
-
-    # Clipboard content is sensitive; don't leave the export world-readable.
-    with contextlib.suppress(OSError):
-        os.chmod(out, 0o600)
+    with _export_stream(filepath) as f:
+        f.write("# ClipSync History Export\n\n")
+        current_day = None
+        for entry in entries:
+            dt = _local_datetime(entry.get("timestamp", 0))
+            if dt is None:
+                continue
+            day = dt.strftime("%Y-%m-%d")
+            if day != current_day:
+                current_day = day
+                f.write(f"## {day}\n\n")
+            ctype = _CONTENT_LABELS.get(
+                entry.get("content_type", ""),
+                entry.get("content_type", "") or "Clip",
+            )
+            source = entry.get("source_app", "") or entry.get("source_device", "")
+            # The route joins the source on the same line: a reader
+            # comparing this file against the window's rows needs the same
+            # pair of facts, and the device name alone cannot say which
+            # path a clip took.
+            route = _TRANSPORT_LABELS.get(str(entry.get("transport", "")), "")
+            origin = " · ".join(part for part in (source, route) if part)
+            origin = f" · {origin}" if origin else ""
+            pastes = entry.get("paste_count", 0) or 0
+            pasted = f" · {pastes} paste(s)" if pastes else ""
+            preview = entry.get("text_preview", "") or ""
+            preview = preview.replace("\r", " ").replace("\n", " ").strip()
+            f.write(f"- {dt.strftime('%H:%M')} · {ctype}{origin}{pasted}: {preview}\n")
+            count += 1
     logger.info("Exported %d history entries to %s", count, filepath)
     return count
 

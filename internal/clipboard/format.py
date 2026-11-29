@@ -313,11 +313,15 @@ class ClipboardContent:
     entry_id: str = ""
 
     def hash_key(self) -> str:
-        """Content-based dedup key."""
+        """Content-based dedup key with unambiguous type and payload framing."""
         h = hashlib.sha256()
+        h.update(b"clipsync-content-v2\x00")
+        h.update(struct.pack(">I", len(self.types)))
         for t in sorted(self.types.keys(), key=lambda x: x.value):
+            payload = self.types[t]
             h.update(struct.pack(">I", t.value))
-            h.update(self.types[t])
+            h.update(struct.pack(">Q", len(payload)))
+            h.update(payload)
         return h.hexdigest()
 
     def is_empty(self) -> bool:

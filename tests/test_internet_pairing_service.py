@@ -188,6 +188,39 @@ def test_removing_the_device_first_is_the_supported_way_to_pair_it_again():
     assert service.status()["generated_code"] is None
 
 
+def test_unpair_during_hello_resolution_cannot_be_undone_by_the_stale_hello():
+    """Revocation wins even if the hello already resolved its channel and pin."""
+    secret = "K7Q2M9Z"
+    pinned = generate_keypair()[1]
+    config, service, _saves = a_service(
+        netpair_secrets={"remote": secret},
+        netpair_peer_keys={"remote": pinned},
+        peer_relay_secrets={"remote": "a" * 64},
+    )
+    original = service._channel_for_topic
+    unpaired = False
+
+    def resolve_then_unpair(topic):
+        nonlocal unpaired
+        resolved = original(topic)
+        if not unpaired:
+            unpaired = True
+            service.unpair("remote")
+        return resolved
+
+    service._channel_for_topic = resolve_then_unpair
+
+    result = service.handle_hello(
+        "remote", config.device_id, "Remote", netpair_topic(secret), dh_pub=pinned
+    )
+
+    assert result == IGNORED
+    assert config.netpair_secrets == {}
+    assert config.netpair_peer_keys == {}
+    assert config.peer_relay_secrets == {}
+    assert config.relay_unpaired_peers == ["remote"]
+
+
 def test_a_hello_repeating_a_confirmed_channel_is_still_idempotent():
     """The guard only refuses a *different* secret; a re-delivered hello works."""
     secret = "K7Q2M9Z"
@@ -266,5 +299,3 @@ def test_a_confirmed_code_pairing_clears_the_unpair_tombstone():
 
     assert result["accepted"] is True
     assert config.relay_unpaired_peers == []
-
-

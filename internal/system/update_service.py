@@ -109,23 +109,49 @@ class UpdateStaging:
       missing, so a signature cached first is deleted by the very copy it was
       meant to sit beside.
 
-    The ``busy`` flag is this class's too.  It is taken for the whole sequence
-    and released when the last step is done, so a second arrival landing
-    mid-sequence is refused by the caller rather than half-staged, and a caller
-    never sets or clears it -- the guard's lifetime is therefore something the
-    order above can be read against, instead of a line the caller may move.
+    The ``busy`` flag is this class's too.  ``UpdateService`` claims it before
+    verification and keeps it through staging, so a second arrival cannot pass
+    a check-then-stage race.  Claims are reentrant on the owning thread, which
+    lets that service call ``stage`` without releasing the outer claim early.
     """
 
     def __init__(self, home: str | None = None):
         self._home = home
         self._lock = threading.Lock()
         self._busy = False
+        self._claim_owner: int | None = None
+        self._claim_depth = 0
 
     @property
     def busy(self) -> bool:
-        """Whether an arrival is being staged right now."""
+        """Whether an arrival is being verified or staged right now."""
         with self._lock:
             return self._busy
+
+    def claim(self) -> bool:
+        """Atomically reserve staging; same-thread nested claims are allowed."""
+        owner = threading.get_ident()
+        with self._lock:
+            if self._busy:
+                if self._claim_owner != owner:
+                    return False
+                self._claim_depth += 1
+                return True
+            self._busy = True
+            self._claim_owner = owner
+            self._claim_depth = 1
+            return True
+
+    def release(self) -> None:
+        """Release one claim, and busy only when its outermost owner exits."""
+        owner = threading.get_ident()
+        with self._lock:
+            if not self._busy or self._claim_owner != owner:
+                raise RuntimeError("update staging claim released by another thread")
+            self._claim_depth -= 1
+            if self._claim_depth == 0:
+                self._busy = False
+                self._claim_owner = None
 
     def stage(self, blob: str, signature: str = "") -> StagedUpdate:
         """Copy, move and sign *blob*; return where it landed and what signed it.
@@ -136,8 +162,8 @@ class UpdateStaging:
         carried none: any signature already sitting beside the destination is
         then removed, so a stale one cannot later read as signing these bytes.
         """
-        with self._lock:
-            self._busy = True
+        if not self.claim():
+            raise RuntimeError("update staging already in progress")
         try:
             # The copy while the blob is still where it arrived, then the move
             # that takes it away, then the signature beside what it became.
@@ -145,8 +171,7 @@ class UpdateStaging:
             dest = stage_ready_archive(blob, self._home)
             return StagedUpdate(path=dest, signature=self._keep_signature(dest, signature))
         finally:
-            with self._lock:
-                self._busy = False
+            self.release()
 
     @staticmethod
     def _keep_signature(dest: str, signature: str) -> str:
@@ -351,17 +376,13 @@ class UpdateService:
             verified="",
             signature="",
         )
-        threading.Thread(
-            target=self._download_worker, name="update-download", daemon=True
-        ).start()
+        threading.Thread(target=self._download_worker, name="update-download", daemon=True).start()
         return {"ok": True, "started": True, "error": None}
 
     def _on_progress(self, downloaded: int, total: int) -> None:
         fraction = (downloaded / total) if total > 0 else 0
         with self._lock:
-            self._state.update(
-                {"fraction": fraction, "downloaded": downloaded, "total": total}
-            )
+            self._state.update({"fraction": fraction, "downloaded": downloaded, "total": total})
             snapshot = dict(self._state)
             now = time.monotonic()
             due = (now - self._last_progress) >= PROGRESS_MIN_INTERVAL
@@ -435,12 +456,28 @@ class UpdateService:
         transfer_id: str = "",
         signature: str = "",
     ) -> None:
-        """Verify an arrived asset and stage it, or surface the failure."""
-        if self._stager.busy:
-            logger.info(
-                "Update install already in progress — skipping %s arrival", source
-            )
+        """Atomically claim the whole verify-and-stage lifecycle."""
+        if not self._stager.claim():
+            logger.info("Update install already in progress — skipping %s arrival", source)
             return
+        try:
+            self._finish_claimed(path, reason, source, peer_digest, peer_id, transfer_id, signature)
+        finally:
+            # Every early return and exception releases the same outer claim;
+            # stage() below adds a same-thread nested claim, not a second owner.
+            self._stager.release()
+
+    def _finish_claimed(
+        self,
+        path: str | None,
+        reason: str | None,
+        source: str,
+        peer_digest: str,
+        peer_id: str,
+        transfer_id: str,
+        signature: str,
+    ) -> None:
+        """Verify and stage an arrival while the caller owns the claim."""
         if not path:
             self._set_state(
                 phase="failed", error=reason or T("tray.update_install_failed"), source=source

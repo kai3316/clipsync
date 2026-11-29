@@ -117,6 +117,19 @@ def test_retry_resends_exactly_what_failed():
     assert "uploadDismissBtn.addEventListener('click', hideUploadResult)" in text
 
 
+def test_selection_checks_each_file_instead_of_the_combined_size():
+    text = source()
+    start = text.index("fileInput.addEventListener('change'")
+    end = text.index("uploadCancelBtn.addEventListener", start)
+    handler = text[start:end]
+    assert "files[i].size > MAX_UPLOAD_BYTES - 64 * 1024" in handler
+    assert "else accepted.push(files[i]);" in handler
+    assert "startUpload(accepted);" in handler
+    assert "files.reduce" not in handler
+    # The same picker can be used again after a partial rejection.
+    assert handler.index("fileInput.value = '';") < handler.index("startUpload(accepted);")
+
+
 def test_cancelling_still_says_what_already_landed():
     """Stopping the batch is not the same as nothing having happened."""
     body = upload_body()

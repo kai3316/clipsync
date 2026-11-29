@@ -104,8 +104,10 @@ class _Peer:
         self.runtime.stop()
 
 
-def _pair(tmp_path, file_open_to_all=True):
+def _pair(tmp_path, monkeypatch, file_open_to_all=True):
+    monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(tmp_path / "a-config"))
     a = _Peer(A_ID, "A", B_ID, tmp_path / "a-received")
+    monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(tmp_path / "b-config"))
     b = _Peer(B_ID, "B", A_ID, tmp_path / "b-received", file_open_to_all)
     a.link.other, b.link.other = b.link, a.link
     return a, b
@@ -121,8 +123,8 @@ def _wait_until(predicate, timeout=10.0):
 
 
 @pytest.fixture
-def pair(tmp_path):
-    a, b = _pair(tmp_path)
+def pair(tmp_path, monkeypatch):
+    a, b = _pair(tmp_path, monkeypatch)
     a.start()
     b.start()
     try:
@@ -166,9 +168,11 @@ def test_b_presses_download_and_a_serves_the_file_over_the_relay(pair):
     assert rows[0]["success"] is True
 
 
-def test_a_download_is_taken_without_a_prompt_even_when_file_open_to_all_is_off(tmp_path):
+def test_a_download_is_taken_without_a_prompt_even_when_file_open_to_all_is_off(
+    tmp_path, monkeypatch
+):
     """The ledger, not the setting, is what admits the file this side asked for."""
-    a, b = _pair(tmp_path, file_open_to_all=False)
+    a, b = _pair(tmp_path, monkeypatch, file_open_to_all=False)
     a.start()
     b.start()
     try:
@@ -191,9 +195,9 @@ def test_a_download_is_taken_without_a_prompt_even_when_file_open_to_all_is_off(
         b.stop()
 
 
-def test_a_served_download_does_not_leave_the_archive_behind(tmp_path):
+def test_a_served_download_does_not_leave_the_archive_behind(tmp_path, monkeypatch):
     """A folder pulled by the peer is unlinked on the serving side, silently."""
-    a, b = _pair(tmp_path)
+    a, b = _pair(tmp_path, monkeypatch)
     a.start()
     b.start()
     try:
@@ -204,12 +208,12 @@ def test_a_served_download_does_not_leave_the_archive_behind(tmp_path):
         a.runtime.set_clip_file_source(lambda _entry: ([str(folder)], "ok"))
 
         assert b.runtime.request_entry_files(A_ID, "entry-1") == {"requested": True}
-        assert _wait_until(
-            lambda: bool(list((tmp_path / "b-received").glob("album*")))
-        ), f"folder download never landed: {list((tmp_path / 'b-received').glob('*'))}"
-        assert _wait_until(
-            lambda: not a.runtime.transfers()["active"]
-        ), "the served folder transfer stayed registered"
+        assert _wait_until(lambda: bool(list((tmp_path / "b-received").glob("album*")))), (
+            f"folder download never landed: {list((tmp_path / 'b-received').glob('*'))}"
+        )
+        assert _wait_until(lambda: not a.runtime.transfers()["active"]), (
+            "the served folder transfer stayed registered"
+        )
         # The archive this side built is reclaimed by the completion callback
         # even though no event is published for it.
         assert not list(tmp_path.glob("*.zip"))

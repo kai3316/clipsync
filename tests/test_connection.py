@@ -93,6 +93,14 @@ class MockPairingManager:
     def add_peer(self, *args, **kwargs):
         pass
 
+    def observe_peer_handshake(self, device_id, device_name, certificate_pem):
+        paired = self.is_peer_paired(device_id)
+        self.add_peer(device_id, device_name, certificate_pem, paired=paired)
+        return paired
+
+    def set_pairing_context(self, peer_id, context):
+        pass
+
     def generate_shared_pairing_code(self, peer_id):
         return "00000000"
 
@@ -490,6 +498,19 @@ class TestTheRejectionMarkerCarriesAReason:
             sender.close()
             receiver.close()
 
+    def test_an_incomplete_marker_is_still_a_rejection(self):
+        manager = TransportManager("dev-1", "Device 1", 9999, MockPairingManager())
+        sender, receiver = self._pair()
+        try:
+            sender.sendall(_REJECT_MARKER[:2])
+            sender.shutdown(socket.SHUT_WR)
+            reason, leftover = manager._check_rejection(receiver, timeout=0.05, max_wait=0.2)
+            assert reason == REJECT_UNSPECIFIED
+            assert leftover == b""
+        finally:
+            sender.close()
+            receiver.close()
+
     def test_ordinary_traffic_is_not_mistaken_for_a_rejection(self):
         """The probe runs on every connect, so a false positive would be fatal."""
         manager = TransportManager("dev-1", "Device 1", 9999, MockPairingManager())
@@ -498,7 +519,7 @@ class TestTheRejectionMarkerCarriesAReason:
             # A frame header (length zero) is what an idle peer sends.
             sender.sendall(b"\x00\x00\x00\x00")
             reason, leftover = manager._check_rejection(receiver, timeout=0.1, max_wait=0.2)
-            assert reason == 0
+            assert reason is None
             # The bytes must come back, or the first application frame is eaten.
             assert leftover == b"\x00\x00\x00\x00"
         finally:

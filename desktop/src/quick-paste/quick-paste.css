@@ -19,7 +19,7 @@
  * the overlay only keeps it off the window's edges and gives it the air a
  * floating palette needs. */
 .quick-paste-search {
-  margin: 12px 14px 10px;
+  margin: 12px 12px 8px;
   max-width: none;
   width: auto;
   flex-shrink: 0;
@@ -32,13 +32,13 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 0 14px 10px;
+  padding: 0 12px 8px;
   flex-shrink: 0;
 }
 
 .quick-paste-chip {
-  min-height: 26px;
-  padding: 2px 10px;
+  min-height: 30px;
+  padding: 2px 11px;
   font-size: 12px;
 }
 
@@ -60,7 +60,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 0 14px 10px;
+  margin: 0 12px 8px;
+  padding: 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
   flex-shrink: 0;
 }
 
@@ -79,7 +83,7 @@
 .quick-paste-device {
   margin-left: auto;
   max-width: 160px;
-  min-height: 26px;
+  min-height: 30px;
   padding: 2px 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -102,18 +106,37 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   margin: 0;
-  padding: 0 6px 6px;
+  padding: 0 8px 8px;
   list-style: none;
 }
 
+.quick-paste-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 16px;
+  flex-shrink: 0;
+}
+
+.quick-paste-more button {
+  min-height: 36px;
+  padding: 2px 12px;
+  font-size: 12px;
+}
+
 .quick-paste-row {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  min-height: 50px;
   padding: 8px 10px;
   border-radius: var(--radius);
   cursor: pointer;
+  transition: background-color 120ms ease;
 }
 
 .quick-paste-row:hover {
@@ -125,21 +148,28 @@
 .quick-paste-row--selected,
 .quick-paste-row--selected:hover {
   background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .quick-paste-glyph {
+  display: grid;
+  place-items: center;
   flex-shrink: 0;
-  width: 18px;
-  font-size: 14px;
-  line-height: 20px;
-  text-align: center;
+  width: 30px;
+  height: 30px;
+  margin-top: 1px;
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
 }
 
-/* A folder is the one row whose glyph is a shape rather than a document: it
- * gets a little more room so the folder reads at a glance. */
+.quick-paste-row--selected .quick-paste-glyph {
+  background: var(--raised);
+  color: var(--accent-text);
+}
+
 .quick-paste-row--folder .quick-paste-glyph {
-  width: 22px;
-  font-size: 17px;
+  color: var(--accent-text);
 }
 
 .quick-paste-row--folder .quick-paste-remote {
@@ -154,6 +184,7 @@
   align-self: center;
   width: 40px;
   height: 40px;
+  margin-top: 0;
   line-height: 0;
   overflow: hidden;
   border-radius: 6px;
@@ -170,7 +201,7 @@
 .quick-paste-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -179,15 +210,67 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 500;
   line-height: 20px;
 }
 
 .quick-paste-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--muted);
   font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.quick-paste-type,
+.quick-paste-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-paste-source {
+  min-width: 0;
+}
+
+.quick-paste-source::before {
+  content: "·";
+  margin-right: 6px;
+}
+
+.quick-paste-time {
+  margin-left: auto;
+  padding-left: 6px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.quick-paste-pin {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.quick-paste-row__action {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  justify-content: center;
+  width: 22px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: var(--radius);
+  color: var(--accent-text);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.quick-paste-row--selected .quick-paste-row__action,
+.quick-paste-row:hover .quick-paste-row__action {
+  opacity: 1;
 }
 
 .quick-paste-note {
@@ -197,23 +280,50 @@
   font-size: 12px;
 }
 
-/* Load and paste failures.  The overlay keeps the list under the sentence for a
- * paste failure (the clipboard already holds the clip) and drops it for a read
- * failure (there is nothing to show), so this is only a colour rule. */
+/* The sentence inside a read-failure card, a paste-failure band, or a retry
+ * failure under the list. */
 .quick-paste-error {
   color: var(--danger-text);
 }
 
-/* The state that is not a list: no history, no match, or a query in flight. */
-.quick-paste-empty {
+/* The states that are not a list: loading, no history, no match, or a failed
+ * read.  They share one centred composition instead of leaving a blank window. */
+.quick-paste-empty,
+.quick-paste-loading {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 0 24px 24px;
+  gap: 8px;
+  min-height: 0;
+  padding: 16px 24px 24px;
   text-align: center;
+}
+
+.quick-paste-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  margin-bottom: 2px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.quick-paste-empty--error .quick-paste-empty-icon {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.quick-paste-empty--error button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .quick-paste-empty-title {
@@ -221,18 +331,56 @@
   font-weight: 600;
 }
 
+.quick-paste-empty .quick-paste-note,
+.quick-paste-loading {
+  max-width: 420px;
+}
+
+.quick-paste-loading {
+  flex-direction: row;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.quick-paste-pasting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 5px 16px;
+  color: var(--accent-text);
+  font-size: 12px;
+}
+
 /* The key hints, and the one row that says what the overlay will do when the
  * host has auto-paste switched off. */
 .quick-paste-footer {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px 14px;
-  padding: 8px 14px;
+  align-items: center;
+  gap: 3px 16px;
+  min-height: 34px;
+  padding: 7px 12px;
   border-top: 1px solid var(--line);
   background: var(--surface);
   color: var(--muted);
   font-size: 11px;
+  line-height: 17px;
   flex-shrink: 0;
+}
+
+.quick-paste-footer__item {
+  white-space: nowrap;
+}
+
+.quick-paste-footer__item--primary {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.quick-paste-footer__item--pointer {
+  margin-left: auto;
 }
 
 /* A paste is one host round trip; the list stays readable but stops taking
@@ -271,13 +419,33 @@
   padding: 24px 28px;
 }
 
+.quick-paste-transfer-icon {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  width: 54px;
+  height: 54px;
+  border: 1px solid var(--accent-line);
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.quick-paste-transfer-icon--error {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
 .quick-paste-transfer-title {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+  text-align: center;
 }
 
 .quick-paste-transfer-name {
@@ -286,6 +454,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13px;
+  text-align: center;
 }
 
 .quick-paste-progress {
@@ -312,6 +481,7 @@
 .quick-paste-transfer-actions {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
 }
 
@@ -363,5 +533,84 @@
   color: var(--muted);
   font-size: 11px;
   text-align: right;
+}
+
+@media (max-width: 640px) {
+  .quick-paste-search {
+    margin: 10px 10px 7px;
+  }
+
+  .quick-paste-kinds {
+    gap: 5px;
+    padding: 0 10px 7px;
+  }
+
+  .quick-paste-chip {
+    min-height: 28px;
+    padding: 2px 9px;
+    font-size: 11px;
+  }
+
+  .quick-paste-filters {
+    gap: 5px;
+    margin: 0 10px 7px;
+    padding: 4px 5px;
+  }
+
+  .quick-paste-device {
+    max-width: 136px;
+    min-height: 28px;
+  }
+
+  .quick-paste-list {
+    padding-right: 6px;
+    padding-left: 6px;
+  }
+
+  .quick-paste-row {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .quick-paste-footer {
+    gap: 3px 12px;
+    padding-right: 10px;
+    padding-left: 10px;
+  }
+}
+
+@media (max-width: 520px) {
+  .quick-paste-times {
+    gap: 4px;
+  }
+
+  .quick-paste-device {
+    margin-left: 0;
+  }
+
+  .quick-paste-footer__item--pointer {
+    margin-left: 0;
+  }
+
+  .quick-paste-row__action {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  .quick-paste-row__action {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-paste-row,
+  .quick-paste-row__action {
+    transition: none;
+  }
+
+  .quick-paste .spinning {
+    animation: none;
+  }
 }
 

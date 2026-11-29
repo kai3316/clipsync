@@ -70,7 +70,7 @@ export function chatReceipt(
 
 /** One peer's delivery state: what the send list and the card read.
  *
- * `pending` is the queued total; `lastStatus` is the newest transition;
+ * `pending` is the unacknowledged total; `lastStatus` is the newest transition;
  * `msgStatus` is the id → status map the fold uses to tell a re-broadcast
  * `queued` from a fresh one, so the count cannot drift.
  */
@@ -98,9 +98,23 @@ export function createDeliveryStore(enabled: () => boolean) {
   // abandons its write-back: a live transition is fresher than the snapshot it
   // was racing, and letting the snapshot win would walk the count backwards.
   const ticks: Record<string, number> = {};
-  const inFlight: Record<string, boolean> = {};
+  // A snapshot includes every transition through its event cursor.  Events can
+  // reach the window after that snapshot's response, so the cursor also rejects
+  // transitions the snapshot has already absorbed.
+  const cursors: Record<string, number> = {};
+  // A lifecycle boundary (forget, reset, dispose) must invalidate a request even
+  // when it belongs to a peer that has never received an event.  The in-flight
+  // value is the request's generation, so its finally block cannot clear a newer
+  // request for the same peer.
+  const generations: Record<string, number> = {};
+  const inFlight: Record<string, number> = {};
   let disposed = false;
   const available = () => !disposed && enabled();
+
+  function invalidate(peerId: string) {
+    generations[peerId] = (generations[peerId] || 0) + 1;
+    delete inFlight[peerId];
+  }
 
   function emptyPeer(loaded: boolean): PeerDelivery {
     return { pending: 0, lastStatus: null, msgStatus: {}, loaded, loadFailed: false };
@@ -136,26 +150,29 @@ export function createDeliveryStore(enabled: () => boolean) {
    * Returns what it did, so a caller — and a test — can tell a folded event
    * from one this host does not understand.
    */
-  function apply(data: Record<string, unknown> | null | undefined) {
+  function apply(data: Record<string, unknown> | null | undefined, sequence?: number) {
     if (!available() || !data || typeof data !== "object") return null;
     const peerId = data.peer_id === undefined || data.peer_id === null ? "" : String(data.peer_id);
     const status = asDeliveryStatus(data.status);
     if (!peerId || !status) return null;
+    const eventSeq = Number.isSafeInteger(sequence) ? sequence! : null;
+    if (eventSeq !== null && eventSeq <= (cursors[peerId] || 0)) return null;
     const msgId = data.msg_id === undefined || data.msg_id === null ? "" : String(data.msg_id);
     stamp(msgId, status);
     const entry = state.peers[peerId] || emptyPeer(true);
-    const wasQueued = !!msgId && entry.msgStatus[msgId] === "queued";
+    const wasPending = !!msgId && (
+      entry.msgStatus[msgId] === "queued" || entry.msgStatus[msgId] === "sent"
+    );
     if (msgId) entry.msgStatus[msgId] = status;
-    // The queue count moves only on a real transition in or out of `queued`;
-    // the ledger re-broadcasts a status on every retry, and counting each one
-    // would inflate the badge.
-    if (status === "queued") {
-      if (!wasQueued) entry.pending += 1;
-    } else if (wasQueued) {
+    // Both queued and sent rows remain pending until a receipt settles them.
+    if (status === "queued" || status === "sent") {
+      if (msgId && !wasPending) entry.pending += 1;
+    } else if (wasPending) {
       entry.pending = Math.max(0, entry.pending - 1);
     }
     entry.lastStatus = status;
     state.peers[peerId] = entry;
+    if (eventSeq !== null) cursors[peerId] = eventSeq;
     ticks[peerId] = (ticks[peerId] || 0) + 1;
     return { peerId, msgId, status };
   }
@@ -171,20 +188,22 @@ export function createDeliveryStore(enabled: () => boolean) {
    */
   async function load(peerId: string) {
     if (!available() || !peerId) return false;
-    if (inFlight[peerId]) return false;
-    inFlight[peerId] = true;
+    if (inFlight[peerId] !== undefined) return false;
+    const generation = (generations[peerId] || 0) + 1;
+    generations[peerId] = generation;
+    inFlight[peerId] = generation;
     const entry = state.peers[peerId] || emptyPeer(false);
     entry.loaded = false;
     entry.loadFailed = false;
     const tick = ticks[peerId] || 0;
     try {
       const result = await bridge.relayDeliveryStatus(peerId);
-      if (!available() || (ticks[peerId] || 0) !== tick) return false;
+      if (!available() || (generations[peerId] || 0) !== generation || (ticks[peerId] || 0) !== tick) return false;
       const rows = Array.isArray(result.items) ? result.items : [];
       let queued = 0;
       let last: DeliveryStatus | null = null;
       const msgStatus: Record<string, DeliveryStatus> = {};
-      rows.forEach((row, index) => {
+      rows.forEach((row) => {
         const id = (row as Record<string, unknown>)?.msg_id;
         // A row the shell cannot key is skipped whole: counted, it would put a
         // number on the badge that no later transition could ever retire.
@@ -192,13 +211,13 @@ export function createDeliveryStore(enabled: () => boolean) {
         const status = asDeliveryStatus((row as Record<string, unknown>).status) || "sent";
         // Rows arrive newest first, so the first keyable one is the latest
         // result — the one the card names.
-        if (index === 0) last = status;
+        if (last === null) last = status;
         msgStatus[String(id)] = status;
         // The fetched rows feed the bubbles too: a receipt from before this
         // window opened is still the truth about that message, and the host
         // only remembers the newest rows, so this cannot outlive the ledger.
         stamp(String(id), status);
-        if (status === "queued") queued += 1;
+        if (status === "queued" || status === "sent") queued += 1;
       });
       entry.pending = typeof result.pending === "number" ? result.pending : queued;
       entry.lastStatus = last;
@@ -206,6 +225,9 @@ export function createDeliveryStore(enabled: () => boolean) {
       entry.loaded = true;
       entry.loadFailed = false;
       state.peers[peerId] = entry;
+      if (Number.isSafeInteger(result.seq)) {
+        cursors[peerId] = Math.max(cursors[peerId] || 0, result.seq!);
+      }
       return true;
     } catch {
       // 404 / no relay / an older backend: settle so the row can hide itself,
@@ -213,14 +235,14 @@ export function createDeliveryStore(enabled: () => boolean) {
       // that peer's `loadFailed`, not as a store-wide error: a host with no
       // relay refuses this call for every peer, and legacy hid the line rather
       // than nag about a capability the reader may never have paired for.
-      if (available() && (ticks[peerId] || 0) === tick) {
+      if (available() && (generations[peerId] || 0) === generation && (ticks[peerId] || 0) === tick) {
         entry.loaded = true;
         entry.loadFailed = true;
         state.peers[peerId] = entry;
       }
       return false;
     } finally {
-      delete inFlight[peerId];
+      if (inFlight[peerId] === generation) delete inFlight[peerId];
     }
   }
 
@@ -232,13 +254,13 @@ export function createDeliveryStore(enabled: () => boolean) {
     peer(peerId: string): PeerDelivery | null {
       return peerId ? state.peers[peerId] || null : null;
     },
-    /** How many rows are queued across every peer that has reported. */
+    /** How many unacknowledged rows across every peer that has reported. */
     get total(): number {
       return Object.values(state.peers).reduce((sum, peer) => sum + (peer.loaded ? peer.pending : 0), 0);
     },
     /** Whether a peer's delivery line has anything to say.
      *
-     * "Nothing queued and nothing sent yet" and "this host cannot tell us" both
+     * "Nothing pending and nothing sent yet" and "this host cannot tell us" both
      * leave the row off, so the card never shows a zero it cannot stand behind.
      */
     shown(peerId: string): boolean {
@@ -254,15 +276,25 @@ export function createDeliveryStore(enabled: () => boolean) {
     },
     /** Drop a peer's state (unpair, or a peer the host no longer knows). */
     forget(peerId: string) {
-      if (peerId) delete state.peers[peerId];
+      if (peerId) {
+        invalidate(peerId);
+        delete state.peers[peerId];
+        delete cursors[peerId];
+      }
     },
     reset() {
+      for (const key of Object.keys(generations)) invalidate(key);
+      for (const key of Object.keys(inFlight)) invalidate(key);
       state.messages = {};
       state.peers = {};
       order.length = 0;
       for (const key of Object.keys(ticks)) delete ticks[key];
-      for (const key of Object.keys(inFlight)) delete inFlight[key];
+      for (const key of Object.keys(cursors)) delete cursors[key];
     },
-    dispose() { disposed = true; },
+    dispose() {
+      for (const key of Object.keys(generations)) invalidate(key);
+      for (const key of Object.keys(inFlight)) invalidate(key);
+      disposed = true;
+    },
   };
 }

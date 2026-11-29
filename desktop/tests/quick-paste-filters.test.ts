@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { HistoryItem } from "../src/api/types";
 import {
-  filterPasteRows, isLocalRow, matchesPasteDevice, matchesPasteTime, pasteDeviceChoices,
+  collapseAdjacentDuplicates, filterPasteRows, isLocalRow, matchesPasteDevice, matchesPasteTime,
+  pasteDeviceChoices,
 } from "../src/lib/quick-paste-filters";
 
 /** A row as the overlay receives one; only the fields the filters read matter. */
@@ -71,6 +72,51 @@ describe("quick-paste filters", () => {
       .toEqual(["a", "c"]);
     expect(filterPasteRows(page, { time: "hour", device: "peer-1" }, NOON).map((item) => item.id))
       .toEqual(["b"]);
+  });
+
+  it("collapses adjacent equal content without removing non-adjacent repeats", () => {
+    const page = [
+      row({ id: "a", content_key: "text:one" }),
+      row({ id: "b", content_key: "text:one", timestamp: 2 }),
+      row({ id: "c", content_key: "text:two" }),
+      row({ id: "d", content_key: "text:one", timestamp: 3 }),
+    ];
+    expect(collapseAdjacentDuplicates(page).map((item) => item.id)).toEqual(["a", "c", "d"]);
+    expect(page).toHaveLength(4);
+  });
+
+  it("uses content identity rather than a picture or file's display name", () => {
+    const page = [
+      row({ id: "img-a", content_type: "IMAGE_PNG", preview: "[Image]", content_key: "png:a" }),
+      row({ id: "img-b", content_type: "IMAGE_PNG", preview: "[Image]", content_key: "png:b" }),
+      row({ id: "file-a", content_type: "FILE", preview: "report.pdf", content_key: "file:a" }),
+      row({ id: "file-b", content_type: "FILE", preview: "report.pdf", content_key: "file:b" }),
+    ];
+    expect(collapseAdjacentDuplicates(page).map((item) => item.id))
+      .toEqual(["img-a", "img-b", "file-a", "file-b"]);
+  });
+
+  it("lets a row without an identity break a duplicate run", () => {
+    const page = [
+      row({ id: "a", content_key: "text:one" }),
+      row({ id: "unknown", content_type: "IMAGE_PNG", preview: "[Image]" }),
+      row({ id: "b", content_key: "text:one" }),
+    ];
+    expect(collapseAdjacentDuplicates(page).map((item) => item.id)).toEqual(["a", "unknown", "b"]);
+  });
+
+  it("uses only complete text previews when an older host sends no content key", () => {
+    const short = "same words";
+    const truncated = "x".repeat(200);
+    const page = [
+      row({ id: "a", preview: short }),
+      row({ id: "b", preview: short }),
+      row({ id: "c", preview: truncated }),
+      row({ id: "d", preview: truncated }),
+      row({ id: "e", preview: short, content_key: "" }),
+      row({ id: "f", preview: short, content_key: "" }),
+    ];
+    expect(collapseAdjacentDuplicates(page).map((item) => item.id)).toEqual(["a", "c", "d", "e", "f"]);
   });
 
   it("offers the devices the page contains, once each and named", () => {

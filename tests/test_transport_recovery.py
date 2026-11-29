@@ -70,6 +70,99 @@ def test_backoff_escalates_when_the_broker_drops_us_immediately(monkeypatch):
     assert delays[:3] == [2, 4, 8]
 
 
+# ------------------------------------------------------- relay connect races
+
+
+class _BlockingClient:
+    def __init__(self, transport=None, entered=None, release=None):
+        self.transport = transport
+        self.entered = entered
+        self.release = release
+        self.loop_started = threading.Event()
+        self.connect_calls = 0
+        self.loop_starts = 0
+        self.loop_stops = 0
+        self.disconnects = 0
+
+    def connect(self, host, port, keepalive):
+        self.connect_calls += 1
+        if self.entered is not None:
+            self.entered.set()
+            assert self.release.wait(5), "test did not release the blocked connect"
+
+    def loop_start(self):
+        self.loop_starts += 1
+        if self.transport is not None:
+            with self.transport._lock:
+                self.transport._connected_on_broker = 0
+        self.loop_started.set()
+
+    def loop_stop(self):
+        self.loop_stops += 1
+
+    def disconnect(self):
+        self.disconnects += 1
+
+
+def _blocking_relay(clients):
+    return R.RelayTransport(
+        ["mqtt://broker.example:1883/mqtt"],
+        get_channels=lambda: {},
+        on_frame=lambda frame, _topic=None, _key_index=0: None,
+        on_state=lambda state: None,
+        client_factory=lambda endpoint: clients.pop(0),
+    )
+
+
+def test_stop_during_blocking_connect_never_starts_the_retired_loop():
+    entered, release = threading.Event(), threading.Event()
+    client = _BlockingClient(entered=entered, release=release)
+    transport = _blocking_relay([client])
+    result = []
+    worker = threading.Thread(target=lambda: result.append(transport._connect_one(0)))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        transport.stop()
+        release.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert result == [False]
+        assert client.loop_starts == 0
+        assert client.loop_stops >= 1 and client.disconnects >= 1
+    finally:
+        release.set()
+        worker.join(timeout=5)
+        transport.stop()
+
+
+def test_restart_during_blocking_connect_keeps_the_replacement_client(monkeypatch):
+    monkeypatch.setattr(R, "STOP_JOIN_TIMEOUT", 0.01)
+    entered, release = threading.Event(), threading.Event()
+    old = _BlockingClient(entered=entered, release=release)
+    transport = _blocking_relay([old])
+    new = _BlockingClient(transport=transport)
+    transport.start()
+    old_worker = transport._thread
+    try:
+        assert entered.wait(5)
+        transport._client_factory = lambda endpoint: new
+        transport.restart()
+        assert new.loop_started.wait(5), "replacement broker never started"
+        release.set()
+        old_worker.join(timeout=5)
+        assert not old_worker.is_alive()
+        assert old.loop_starts == 0
+        assert new.loop_starts == 1
+        with transport._lock:
+            assert transport._client is new
+    finally:
+        release.set()
+        if old_worker is not None:
+            old_worker.join(timeout=5)
+        transport.stop()
+
+
 # ------------------------------------------------------------ mDNS advertising
 
 
@@ -94,6 +187,7 @@ class _FakeZeroconf:
 @pytest.fixture
 def disco(monkeypatch):
     monkeypatch.setattr(D, "get_all_local_addresses", lambda: ["192.168.1.5"])
+    monkeypatch.setattr(D, "_local_ipv6_endpoints", lambda: [])
     monkeypatch.setattr(D, "_get_local_address", lambda: "192.168.1.5")
     d = D.Discovery("dev-1", "Laptop", 45678, "_clipsync._tcp.local.")
     return d
@@ -152,6 +246,30 @@ def _mgr(monkeypatch):
     m._max_reconnect_attempts = 5
     m._pairing_mgr = _StubPairing()
     return m
+
+
+def test_invalidate_peer_closes_the_link_without_cancelling_recovery():
+    """A dead application must be replaced, not treated as a user disconnect."""
+    m = _mgr(None)
+
+    class Connection:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    connection = Connection()
+    timer = object()
+    m._peers["real-1"] = connection
+    m._hash_to_real_id["hash-1"] = "real-1"
+    m._reconnect_timers["real-1"] = timer
+    m._reconnect_attempts["real-1"] = 2
+
+    m.invalidate_peer("hash-1")
+
+    assert connection.stopped
+    assert m._reconnect_timers["real-1"] is timer
+    assert m._reconnect_attempts["real-1"] == 2
 
 
 def test_cert_pin_block_is_lifted_once_the_pin_changes(monkeypatch):

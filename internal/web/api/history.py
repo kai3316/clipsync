@@ -27,6 +27,7 @@ def _storage_unavailable():
     """
     return {"ok": False, "error": "storage unavailable", "code": "STORAGE_ERROR"}, 500
 
+
 # The largest page an API client may ask for, taken from the one table that
 # owns this field's bounds so the API and the config loader cannot disagree.
 WEB_HISTORY_LIMIT_MAX = FIELD_RULES["web_history_limit"][2]
@@ -734,6 +735,16 @@ def paste_rich(body, history, on_reset_dedup=None):
         types=decoded_types,
         source_device=entry.get("source_device", ""),
     )
+    writer = create_writer()
+    try:
+        wrote = writer.write(content)
+    except Exception:
+        logger.debug("Rich paste clipboard write raised", exc_info=True)
+        wrote = False
+    if not wrote:
+        logger.warning("Rich paste: clipboard write failed for entry %s", entry.get("entry_id"))
+        return {"ok": False, "error": "clipboard write failed"}, 500
+
     # Clear dedup state so the monitor event from this write is not
     # suppressed and the pasted content re-syncs to peers.
     if on_reset_dedup is not None:
@@ -741,8 +752,6 @@ def paste_rich(body, history, on_reset_dedup=None):
             on_reset_dedup()
         except Exception:
             logger.debug("reset_dedup callback failed", exc_info=True)
-    writer = create_writer()
-    writer.write(content)
 
     # Increment paste count
     eid = entry.get("entry_id")

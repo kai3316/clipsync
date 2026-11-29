@@ -10,7 +10,9 @@ first is only what a peer older than that field can offer.
 import os
 import socket
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,6 +34,7 @@ def service(device_name="Desktop", device_id="peer-1"):
 
 def fast_addresses(monkeypatch, addresses=("192.168.1.5",)):
     monkeypatch.setattr(discovery_module, "get_all_local_addresses", lambda: list(addresses))
+    monkeypatch.setattr(discovery_module, "_local_ipv6_endpoints", lambda: [])
     monkeypatch.setattr(discovery_module, "_get_local_address", lambda: addresses[0])
 
 
@@ -271,6 +274,59 @@ def test_a_peer_that_published_nothing_falls_back_to_its_label(monkeypatch):
     assert named is False, "a label is not a name, and may not replace one"
 
 
+def test_advertised_clipboard_limit_is_carried_in_txt(monkeypatch):
+    class LimitedDiscovery(Discovery):
+        def advertised_facts(self):
+            return {**super().advertised_facts(), "max_clip": 24 * 1024 * 1024}
+
+    fast_addresses(monkeypatch)
+    props = LimitedDiscovery("peer-1", "Desktop", 9999, "_clipsync._tcp.local.")._service_props(
+        addresses=[]
+    )
+    assert props[b"max_clip"] == str(24 * 1024 * 1024).encode("ascii")
+
+
+def test_refreshing_an_advertisement_keeps_visibility_intact(monkeypatch):
+    subject = service()
+    subject._service_info = object()
+    subject._advertise_wanted = True
+    calls = []
+    monkeypatch.setattr(subject, "_stop_advertising_now", lambda: calls.append("stop"))
+    monkeypatch.setattr(subject, "start_advertising", lambda: calls.append("start"))
+
+    subject.refresh_advertisement()
+
+    assert calls == ["stop", "start"]
+    assert subject._advertise_wanted is True
+
+
+def test_a_peer_clipboard_limit_is_parsed_and_re_announced_when_it_changes(monkeypatch):
+    fast_addresses(monkeypatch)
+    subject, seen = discovered()
+    hashed = Discovery._hash_device_id("peer-2")
+    before = {b"device_id_hash": hashed.encode(), b"max_clip": b"12582912"}
+    after = {b"device_id_hash": hashed.encode(), b"max_clip": b"16777216"}
+
+    subject._handle_service_added(*sighting(before))
+    subject._handle_service_added(*sighting(before))
+    assert len(seen) == 1
+    assert subject.get_peer_clipboard_limit(hashed) == 12 * 1024 * 1024
+
+    subject._handle_service_added(*sighting(after))
+    assert len(seen) == 2
+    assert subject.get_peer_clipboard_limit(hashed) == 16 * 1024 * 1024
+
+
+def test_an_invalid_peer_clipboard_limit_is_not_trusted(monkeypatch):
+    fast_addresses(monkeypatch)
+    subject, _seen = discovered()
+    hashed = Discovery._hash_device_id("peer-2")
+    subject._handle_service_added(
+        *sighting({b"device_id_hash": hashed.encode(), b"max_clip": b"nan"})
+    )
+    assert subject.get_peer_clipboard_limit(hashed) == 10 * 1024 * 1024
+
+
 def test_a_rename_re_announces_as_a_change(monkeypatch):
     """The re-announcement is the only word this machine gets of a rename."""
     fast_addresses(monkeypatch)
@@ -305,18 +361,30 @@ def test_a_peer_that_upgrades_says_so_in_the_log(caplog, monkeypatch):
     hashed = Discovery._hash_device_id("peer-2").encode()
 
     with caplog.at_level(logging.INFO, logger="internal.transport.discovery"):
-        subject._handle_service_added(*sighting({
-            b"device_id_hash": hashed, b"n": b"Kais-MacBook", b"v": b"1.0.66",
-        }))
+        subject._handle_service_added(
+            *sighting(
+                {
+                    b"device_id_hash": hashed,
+                    b"n": b"Kais-MacBook",
+                    b"v": b"1.0.66",
+                }
+            )
+        )
     assert "version=1.0.66" in caplog.text
     # A first sighting is not a re-announcement: there is no "was".
     assert "re-announced" not in caplog.text
 
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="internal.transport.discovery"):
-        subject._handle_service_added(*sighting({
-            b"device_id_hash": hashed, b"n": b"Kais-MacBook", b"v": b"1.0.70",
-        }))
+        subject._handle_service_added(
+            *sighting(
+                {
+                    b"device_id_hash": hashed,
+                    b"n": b"Kais-MacBook",
+                    b"v": b"1.0.70",
+                }
+            )
+        )
     assert "re-announced with version 1.0.70 (was 1.0.66)" in caplog.text
     # And the record really moved, which is what the device list reads.
     assert seen[-1][4] == "1.0.70"
@@ -360,9 +428,14 @@ def test_a_peer_that_publishes_no_version_reads_as_unknown(caplog, monkeypatch):
     # And a peer that starts publishing one later is a change worth naming.
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="internal.transport.discovery"):
-        subject._handle_service_added(*sighting({
-            b"device_id_hash": hashed, b"v": b"1.0.70",
-        }))
+        subject._handle_service_added(
+            *sighting(
+                {
+                    b"device_id_hash": hashed,
+                    b"v": b"1.0.70",
+                }
+            )
+        )
     assert "re-announced with version 1.0.70 (was unknown)" in caplog.text
 
 
@@ -435,9 +508,7 @@ def rig(peers):
     # (see _sweep_presence), and it is what makes the deaf-browse repair a
     # repair of this machine rather than of the network.
     cache = SimpleNamespace(
-        get_all_by_details=lambda *_args: [
-            SimpleNamespace(alias=name) for name in infos
-        ]
+        get_all_by_details=lambda *_args: [SimpleNamespace(alias=name) for name in infos]
     )
     subject._zc = SimpleNamespace(
         get_service_info=lambda _type, name, timeout=None: infos.get(name),
@@ -472,9 +543,7 @@ def outlives_the_stale_window(subject):
     """
     with subject._lock:
         for pid in list(subject._stale_since):
-            subject._stale_since[pid] -= (
-                discovery_module.PRESENCE_STALE_TIMEOUT_SECONDS + 1
-            )
+            subject._stale_since[pid] -= discovery_module.PRESENCE_STALE_TIMEOUT_SECONDS + 1
 
 
 def pointer(alias, created, type_name="_clipsync._tcp.local.", ttl=4500):
@@ -490,9 +559,11 @@ def deliver(subject, now, records):
     round attaches: the listener carries nothing of its own — every stamp it
     makes lands on the Discovery it was built from.
     """
-    discovery_module._PresenceListener(subject).async_update_records(
-        None, now, [RecordUpdate(record) for record in records]
-    )
+    listener = discovery_module._PresenceListener(subject)
+    zc = object()
+    subject._listener = listener
+    subject._zc = zc
+    listener.async_update_records(zc, now, [RecordUpdate(record) for record in records])
 
 
 def test_a_silent_peer_is_kept_stale_then_reported_lost():
@@ -534,9 +605,7 @@ def test_a_peer_that_goes_silent_is_still_reported_lost_when_others_answer():
     *anyone*"; a round in which another device answered shows the listening path
     works, so a peer that did not answer has left after the ordinary timeout.
     """
-    subject, found, lost, answering = rig(
-        {"Kitchen-9f2a": "peer-2", "Hall-3c4d": "peer-3"}
-    )
+    subject, found, lost, answering = rig({"Kitchen-9f2a": "peer-2", "Hall-3c4d": "peer-3"})
     silent_peer = Discovery._hash_device_id("peer-2")
     subject._presence_round()
     assert {call[0] for call in found} == {
@@ -846,9 +915,7 @@ def test_the_question_claims_to_know_nothing():
     service query.
     """
     question = service()._build_query()
-    assert [(q.name, q.type) for q in question.questions] == [
-        ("_clipsync._tcp.local.", _TYPE_PTR)
-    ]
+    assert [(q.name, q.type) for q in question.questions] == [("_clipsync._tcp.local.", _TYPE_PTR)]
     assert question.answers == []
 
 
@@ -994,6 +1061,37 @@ def test_a_real_host_name_is_still_resolved(monkeypatch):
     assert "192.168.1.20" in found
 
 
+def test_a_stalled_host_lookup_is_coalesced_instead_of_piling_up_threads(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocked_lookup(name, *_args, **_kwargs):
+        calls.append(name)
+        entered.set()
+        release.wait(timeout=5)
+        return [(2, 1, 6, "", ("192.168.1.20", 0))]
+
+    monkeypatch.setattr(discovery_module.socket, "gethostname", lambda: "host-a")
+    monkeypatch.setattr(discovery_module.socket, "getfqdn", lambda: "host-a.lan")
+    monkeypatch.setattr(discovery_module.socket, "getaddrinfo", blocked_lookup)
+    resolver = discovery_module._HostAddressResolver()
+
+    def resolve():
+        return resolver.resolve(timeout=0.02)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(resolve) for _ in range(2)]
+            assert entered.wait(timeout=2)
+            for _ in range(3):
+                assert resolver.resolve(timeout=0.01) == []
+            assert [future.result(timeout=2) for future in futures] == [[], []]
+            assert calls == ["host-a"], f"one stalled lookup was repeated: {calls}"
+    finally:
+        release.set()
+
+
 def test_the_predicate_matches_the_shapes_it_names():
     """Table-driven, because the cases are the specification."""
     predicate = discovery_module._is_resolvable_name
@@ -1012,9 +1110,12 @@ def test_the_predicate_matches_the_shapes_it_names():
     ]
     wrong = [(n, predicate(n)) for n, want in cases if predicate(n) != want]
     assert wrong == [], f"unexpected answers: {wrong}"
+
+
 # ── The presence round asks, rather than waiting to be told ───────────────────
 
-def a_discovery(browsing=True, settled=True):
+
+def a_discovery(browsing=True, stopping=False):
     """A real Discovery with its network collaborators replaced.
 
     Only `_zc` and `_browser` are stood in for: everything else is what the constructor
@@ -1034,11 +1135,11 @@ def a_discovery(browsing=True, settled=True):
     )
     discovery._zc = Recorder()
     discovery._browser = object() if browsing else None
-    # The round waits on this event for its settle window.  Set, it returns at once, which
-    # keeps the test quick -- but the event is *also* how the advertisement repair knows a
-    # shutdown is in progress, so a test that expects a repair has to leave it clear.
-    if settled:
-        discovery._netmon_stop.set()
+    # Settle immediately without pretending the runtime is stopping.
+    discovery._netmon_stop = SimpleNamespace(
+        wait=lambda *_: True,
+        is_set=lambda: stopping,
+    )
     return discovery, sent
 
 
@@ -1150,6 +1251,7 @@ def test_a_round_still_survives_a_failing_send():
 
 # ── The discovery state line and the advertisement repair ─────────────────────
 
+
 def test_the_state_line_is_reported_on_its_cadence(caplog):
     """One line a minute, not one a round: it is a status, and it is read by a person.
 
@@ -1182,7 +1284,7 @@ def test_a_lost_advertisement_is_re_registered(caplog):
     """
     import logging
 
-    discovery, _ = a_discovery(settled=False)
+    discovery, _ = a_discovery()
     discovery._service_info = None  # the advertisement has gone
 
     calls: list[int] = []
@@ -1204,7 +1306,7 @@ def test_a_lost_advertisement_is_re_registered(caplog):
 
 def test_a_healthy_advertisement_is_left_alone():
     """A repair that fires when nothing is wrong is worse than none."""
-    discovery, _ = a_discovery(settled=False)
+    discovery, _ = a_discovery()
     discovery._service_info = object()
 
     calls: list[int] = []
@@ -1217,7 +1319,7 @@ def test_a_healthy_advertisement_is_left_alone():
 
 def test_nothing_is_repaired_while_stopping():
     """A registration that loses the race with shutdown is not a fault to report."""
-    discovery, _ = a_discovery(settled=True)
+    discovery, _ = a_discovery(stopping=True)
     discovery._service_info = None  # and a shutdown is in progress
 
     calls: list[int] = []

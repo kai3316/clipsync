@@ -87,7 +87,7 @@ vi.mock("../src/api/bridge", () => ({
     })])),
     quit: vi.fn(),
     minimize: vi.fn().mockResolvedValue(null),
-    settings: vi.fn().mockResolvedValue({ settings: {} }),
+    settings: vi.fn().mockResolvedValue({ settings: { device_name: "Local" } }),
     pauseSync: vi.fn().mockResolvedValue({ enabled: false, until: 0 }),
     resumeSync: vi.fn().mockResolvedValue({ enabled: true }),
     setSyncEnabled: vi.fn().mockResolvedValue({ enabled: true }),
@@ -406,7 +406,7 @@ describe("history rendering", () => {
   });
   it("loads and saves application filtering without discarding disabled patterns", async () => {
     vi.mocked(bridge.settings).mockResolvedValue({ settings: {
-      app_filter_enabled: true, app_filter_mode: "whitelist",
+      device_name: "Local", app_filter_enabled: true, app_filter_mode: "whitelist",
       app_filter_list: ["editor.exe", "code*"],
     } });
     const app = mount(App);
@@ -427,7 +427,7 @@ describe("history rendering", () => {
       }));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
   it("says which filter lines cannot match a process name, and still saves the rest", async () => {
@@ -435,7 +435,7 @@ describe("history rendering", () => {
     // carries a folder matches nothing and its rule simply never fires —
     // silently, which is the failure this field cannot otherwise show.
     vi.mocked(bridge.settings).mockResolvedValue({ settings: {
-      app_filter_enabled: true, app_filter_mode: "blacklist", app_filter_list: [],
+      device_name: "Local", app_filter_enabled: true, app_filter_mode: "blacklist", app_filter_list: [],
     } });
     const app = mount(App);
     try {
@@ -464,7 +464,7 @@ describe("history rendering", () => {
       }));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
 
@@ -513,7 +513,56 @@ describe("history rendering", () => {
     } finally {
       app.unmount();
       document.documentElement.classList.remove("no-motion");
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
+    }
+  });
+
+  it("reloads saved settings before announcing that unsaved edits were undone", async () => {
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      const name = app.get('[aria-label="设备名称"]');
+      await name.setValue("Unsaved name");
+      await flushPromises();
+      expect(app.get(".settings-save-status").text()).toContain("有未保存的更改");
+
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Saved name" } } as any);
+      await button(app, "撤销").trigger("click");
+      await flushPromises();
+
+      expect((app.get('[aria-label="设备名称"]').element as HTMLInputElement).value).toBe("Saved name");
+      expect(app.find(".settings-save-status").exists()).toBe(false);
+      expect(app.get('[role="status"].status-message').text()).toBe("已撤销未保存的更改");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+    }
+  });
+
+  it("keeps unsaved edits and reports the error when the undo reload fails", async () => {
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      const name = app.get('[aria-label="设备名称"]');
+      await name.setValue("Unsaved name");
+      await flushPromises();
+      expect(app.get(".settings-save-status").text()).toContain("有未保存的更改");
+
+      vi.mocked(bridge.settings).mockRejectedValue({
+        code: "SETTINGS_READ_FAILED", message: "settings unavailable", retryable: true,
+      });
+      await button(app, "撤销").trigger("click");
+      await flushPromises();
+
+      expect((app.get('[aria-label="设备名称"]').element as HTMLInputElement).value).toBe("Unsaved name");
+      expect(app.get(".settings-save-status").text()).toContain("有未保存的更改");
+      expect(app.get(".error-band[role='alert']").text()).toContain("settings unavailable");
+      expect(app.get('[role="status"].status-message').text()).not.toContain("已撤销未保存的更改");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
     }
   });
 
@@ -574,7 +623,7 @@ describe("history rendering", () => {
     } finally {
       app.unmount();
       vi.mocked(bridge.chooseFolder).mockReset();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
 
@@ -747,6 +796,64 @@ describe("history rendering", () => {
       vi.mocked(bridge.history).mockResolvedValue(historyPage([
         historyRow({ preview: '<img src=x onerror="window.injected=true">' }),
       ]));
+    }
+  });
+
+  it("collapses adjacent duplicate rows and keeps keyboard and batch actions on displayed records", async () => {
+    const slides = "第3章 数据结构02(已优化).pptx";
+    const rows = [
+      historyRow({ id: "823", preview: slides, content_type: "FILE", content_key: "file:slides" }),
+      historyRow({ id: "826", preview: slides, content_type: "FILE", content_key: "file:slides" }),
+      historyRow({ id: "822", preview: slides, content_type: "FILE", content_key: "file:slides" }),
+      historyRow({ id: "900", preview: "notes.docx", content_type: "FILE", content_key: "file:notes" }),
+      historyRow({ id: "825", preview: slides, content_type: "FILE", content_key: "file:slides" }),
+      historyRow({ id: "824", preview: slides, content_type: "FILE", content_key: "file:slides" }),
+    ];
+    vi.mocked(bridge.history).mockResolvedValue(historyPage(rows));
+    vi.mocked(bridge.deleteHistory).mockResolvedValue({ deleted: true });
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    const app = mountOn("history", document.body);
+    const press = async (key: string, modifiers: Record<string, boolean> = {}) => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers }));
+      await flushPromises();
+    };
+    try {
+      await flushPromises();
+      expect(app.findAll(".history-row")).toHaveLength(3);
+      expect(app.findAll('.history-selection input').map(input => input.attributes("aria-label")))
+        .toEqual(["选择记录 823", "选择记录 900", "选择记录 825"]);
+      expect(app.find('[aria-label="选择记录 826"]').exists()).toBe(false);
+      expect(app.findAll(".history-content p").filter(node => node.text() === slides)).toHaveLength(2);
+      expect(app.get(".pagination").text()).toContain("1–6 / 6");
+
+      await press("a", { ctrlKey: true });
+      expect(app.findAll('.history-selection input').every(input => (input.element as HTMLInputElement).checked)).toBe(true);
+      await app.get('[aria-label="批量置顶"]').trigger("click");
+      await flushPromises();
+      expect(bridge.batchPinHistory).toHaveBeenLastCalledWith(["823", "900", "825"], true);
+
+      await press("ArrowDown");
+      vi.mocked(bridge.previewHistoryEntry).mockClear();
+      await press(" ");
+      await new Promise(resolve => setTimeout(resolve, 200));
+      await flushPromises();
+      expect(bridge.previewHistoryEntry).toHaveBeenCalledExactlyOnceWith("823");
+      await press("Enter");
+      expect(bridge.copyHistory).toHaveBeenLastCalledWith("823");
+
+      await press("ArrowDown");
+      await press("Delete");
+      expect(HTMLDialogElement.prototype.showModal).toHaveBeenCalled();
+      const dialog = app.get('[aria-labelledby="delete-title"]');
+      await dialog.findAll("button").find(button => button.text() === t("删除"))!.trigger("click");
+      await flushPromises();
+      expect(bridge.deleteHistory).toHaveBeenLastCalledWith("900");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
     }
   });
 
@@ -929,14 +1036,14 @@ describe("history rendering", () => {
       ]);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
       vi.mocked(bridge.testRelayBrokers).mockReset().mockResolvedValue({ results: [], reachable: 0, total: 0 });
     }
   });
 
   it("round-trips the advanced network settings and clamps out-of-range numbers", async () => {
     vi.mocked(bridge.settings).mockResolvedValue({ settings: {
-      port: 19990, service_type: "_clipsync._tcp.local.", web_history_limit: 30,
+      device_name: "Local", port: 19990, service_type: "_clipsync._tcp.local.", web_history_limit: 30,
       sync_debounce: 0.3, clipboard_poll_interval: 1, file_receive_dir: "",
       transfer_timeout: 120, max_reconnect_attempts: 10, log_level: "INFO",
       low_memory_mode: false, retry_capture_enabled: true, dedup_method: "sha256", data_dir: "",
@@ -971,7 +1078,7 @@ describe("history rendering", () => {
       }));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
   it("submits the encryption password only when it passes the strength rules", async () => {
@@ -979,7 +1086,7 @@ describe("history rendering", () => {
     HTMLDialogElement.prototype.showModal = vi.fn();
     HTMLDialogElement.prototype.close = vi.fn();
     vi.mocked(bridge.settings).mockResolvedValue({
-      settings: { encryption_enabled: false, password_set: false },
+      settings: { device_name: "Local", encryption_enabled: false, password_set: false },
     });
     vi.mocked(bridge.updateSettings).mockResolvedValue({ password_set: true });
     const app = mount(App);
@@ -1006,7 +1113,7 @@ describe("history rendering", () => {
       expect(app.text()).toContain("已设置加密密码");
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
       vi.mocked(bridge.updateSettings).mockResolvedValue({});
     }
   });
@@ -1095,7 +1202,7 @@ describe("history rendering", () => {
     HTMLDialogElement.prototype.showModal = vi.fn();
     HTMLDialogElement.prototype.close = vi.fn();
     vi.mocked(bridge.settings).mockResolvedValue({
-      settings: { encryption_enabled: false, password_set: false },
+      settings: { device_name: "Local", encryption_enabled: false, password_set: false },
     });
     const app = mount(App);
     try {
@@ -1115,9 +1222,37 @@ describe("history rendering", () => {
       expect(app.find(".settings-save-block").exists()).toBe(false);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
+  it("keeps the device name required when native form validation is bypassed", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+    vi.mocked(bridge.updateSettings).mockResolvedValue({} as any);
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      const saveButton = () => app.findAll("button").find(button => button.text().includes("保存设置"))!;
+      await app.get('[aria-label="设备名称"]').setValue("");
+      await flushPromises();
+      expect(saveButton().attributes("disabled")).toBeDefined();
+      expect(app.get("#settings-error-device-name").text()).toBe(t("设备名称不能留空。"));
+      expect(bridge.updateSettings).not.toHaveBeenCalled();
+
+      await app.get('[aria-label="设备名称"]').setValue("Local");
+      await flushPromises();
+      expect(saveButton().attributes("disabled")).toBeUndefined();
+      expect(app.find("#settings-error-device-name").exists()).toBe(false);
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+      setLocale("zh-CN");
+    }
+  });
+
   it("resets every data file only after the factory-reset word is typed", async () => {
     HTMLDialogElement.prototype.showModal = vi.fn();
     HTMLDialogElement.prototype.close = vi.fn();
@@ -1194,7 +1329,7 @@ describe("history rendering", () => {
       expect(app.text()).not.toContain("有未保存的更改");
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
       vi.mocked(bridge.updateSettings).mockResolvedValue({});
       delete document.documentElement.dataset.theme;
     }
@@ -1353,7 +1488,7 @@ describe("history rendering", () => {
       expect(vi.mocked(bridge.settings).mock.calls.length).toBe(reads);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
 
@@ -3117,7 +3252,29 @@ describe("history rendering", () => {
     await dialog.findAll("button").find((button) => button.text() === "推送")!.trigger("click");
     await flushPromises();
     expect(bridge.pushText).toHaveBeenCalledExactlyOnceWith("hello");
-    expect(app.text()).toContain("已推送到本机剪贴板并同步到所有设备");
+    expect(app.text()).toContain("已推送到本机剪贴板并提交同步");
+    app.unmount();
+  });
+
+  it("reports a local-only push when no peer route accepted the text", async () => {
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+      device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started",
+      capabilities: ["clipboard.push"] } as any);
+    vi.mocked(bridge.pushText).mockResolvedValueOnce({ ok: true, len: 5, sent: false });
+    const app = mount(App);
+    await flushPromises();
+    await app.get('[aria-label="设备"]').trigger("click");
+    await app.get('[aria-label="推送文本"]').trigger("click");
+    await flushPromises();
+    const dialog = app.get('[aria-labelledby="push-text-title"]');
+    await dialog.get('[aria-label="要推送的文本"]').setValue("hello");
+    await dialog.findAll("button").find((button) => button.text() === "推送")!.trigger("click");
+    await flushPromises();
+
+    expect(app.text()).toContain("已推送到本机剪贴板（未同步到其他设备）");
+    expect(app.text()).not.toContain("已推送到本机剪贴板并提交同步");
     app.unmount();
   });
 
@@ -3765,7 +3922,7 @@ describe("history rendering", () => {
     } finally {
       app.unmount();
       vi.mocked(bridge.internetPairingStatus).mockResolvedValue({ peers: [], enabled: true });
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
       vi.mocked(bridge.updateSettings).mockResolvedValue({});
     }
   });
@@ -3962,7 +4119,7 @@ describe("first-run onboarding", () => {
       app.unmount();
       setLocale("zh-CN");
       delete document.documentElement.dataset.theme;
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} });
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } });
     }
   });
 
@@ -4493,8 +4650,8 @@ describe("the window's right-click menus", () => {
     app.unmount();
     closeContextMenu();
     vi.mocked(bridge.history).mockResolvedValue(historyPage([
-      historyRow({ id: "rich", preview: "hello", content_type: "HTML" }),
-      historyRow({ id: "plain", preview: "hello", content_type: "TEXT" }),
+      historyRow({ id: "rich", preview: "hello", content_type: "HTML", content_key: "html:hello" }),
+      historyRow({ id: "plain", preview: "hello", content_type: "TEXT", content_key: "text:hello" }),
     ]));
     app = mountOn("history");
     await flushPromises();
@@ -5364,7 +5521,7 @@ describe("global hotkeys", () => {
       fire = handler;
       return () => {};
     });
-    vi.mocked(bridge.settings).mockResolvedValue({ settings } as any);
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local", ...settings } } as any);
     const app = mount(App);
     await flushPromises();
     return { app, fire: (action: string) => fire(action) };
@@ -5372,7 +5529,7 @@ describe("global hotkeys", () => {
 
   afterEach(() => {
     vi.mocked(bridge.onHotkey).mockResolvedValue(() => {});
-    vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
     vi.mocked(bridge.setHotkeys).mockResolvedValue([]);
     vi.mocked(bridge.injectPaste).mockReset().mockResolvedValue({ ok: true });
     vi.mocked(bridge.status).mockResolvedValue({
@@ -5918,7 +6075,7 @@ describe("the settings form's own numbers", () => {
       expect(bridge.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ port: 45871 }));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       vi.mocked(bridge.updateSettings).mockReset();
       setLocale("zh-CN");
     }
@@ -5944,7 +6101,7 @@ describe("the settings form's own numbers", () => {
       expect(app.text()).toContain("有 1 个字段还不能保存");
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6013,7 +6170,7 @@ describe("the paste and recording card", () => {
       expect(app.text()).toContain(t("所有更改都已保存"));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6046,7 +6203,7 @@ describe("the paste and recording card", () => {
       }));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6104,7 +6261,7 @@ describe("the file card", () => {
       expect(app.text()).toContain(t("所有更改都已保存"));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6132,7 +6289,7 @@ describe("the file card", () => {
     } finally {
       app.unmount();
       vi.mocked(bridge.chooseFolder).mockReset();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6162,7 +6319,7 @@ describe("the sync content-type switches", () => {
       expect(app.text()).toContain(t("关闭的类型只保留在本机历史，不再发送给其他设备；接收对方内容不受影响。"));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6195,7 +6352,7 @@ describe("the sync content-type switches", () => {
       expect(app.text()).toContain(t("所有更改都已保存"));
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6230,7 +6387,74 @@ describe("the sync content-type switches", () => {
       expect(checked(app)).toEqual([true, false, true, false, true, false]);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+      setLocale("zh-CN");
+    }
+  });
+});
+
+describe("the clipboard sync size limit", () => {
+  const input = (app: VueWrapper) => app.get('[aria-label="剪贴板同步大小上限"]').element as HTMLInputElement;
+
+  it("defaults to 10 MB and explains how it differs from capture", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+    vi.mocked(bridge.updateSettings).mockResolvedValue({} as any);
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      expect(input(app).value).toBe("10");
+      expect(input(app).min).toBe("1");
+      expect(input(app).max).toBe("64");
+      expect(app.get("#settings-sync").text()).toContain(t("还需同时提高“非文件类单条大小上限”"));
+      await app.findAll("button").find(button => button.text() === "保存设置")!.trigger("submit");
+      await flushPromises();
+      expect(bridge.updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+        max_clipboard_sync_mb: 10,
+      }));
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
+      setLocale("zh-CN");
+    }
+  });
+
+  it("loads, clamps and writes back the stored sync limit", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    vi.mocked(bridge.settings).mockResolvedValue({ settings: {
+      device_name: "Local", max_clipboard_sync_mb: 100,
+    } } as any);
+    vi.mocked(bridge.updateSettings).mockResolvedValue({} as any);
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      expect(input(app).value).toBe("64");
+      await app.get('[aria-label="剪贴板同步大小上限"]').setValue("0");
+      await flushPromises();
+      await app.findAll("button").find(button => button.text() === "保存设置")!.trigger("submit");
+      await flushPromises();
+      expect(bridge.updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+        max_clipboard_sync_mb: 1,
+      }));
+      expect(input(app).value).toBe("1");
+
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: {
+        device_name: "Local", max_clipboard_sync_mb: 24,
+      } } as any);
+      await app.get('[aria-label="概览"]').trigger("click");
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      expect(input(app).value).toBe("24");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6298,7 +6522,7 @@ describe("dialog chrome", () => {
       expect(isOpen()).toBe(true);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
       setLocale("zh-CN");
     }
   });
@@ -6413,7 +6637,7 @@ describe("the settings rail", () => {
       expect(chip("诊断与维护").find(".settings-edited").exists()).toBe(false);
     } finally {
       app.unmount();
-      vi.mocked(bridge.settings).mockResolvedValue({ settings: {} } as any);
+      vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);
     }
   });
 });

@@ -110,6 +110,7 @@ const phoneDraft = computed({
   set: (value: string) => setChatDraft(PHONE_CHAT_ID, value),
 });
 const busy = ref(false);
+const initialLoading = ref(true);
 const error = ref("");
 const attachmentError = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -190,7 +191,7 @@ async function loadPhoneChat(notifyNew = false) {
 }
 
 async function openPhoneConversation() {
-  if (!remoteAvailable.value) return;
+  if (!remoteAvailable.value || busy.value || phoneSending.value) return;
   attachmentError.value = "";
   selectedId.value = PHONE_CHAT_ID;
   // A conversation opens at its end, whichever one was left behind — and the
@@ -202,12 +203,13 @@ async function openPhoneConversation() {
 }
 
 async function sendPhoneConversation() {
-  const text = phoneDraft.value.trim();
+  const raw = phoneDraft.value;
+  const text = raw.trim();
   if (!text || phoneSending.value) return;
   phoneSending.value = true;
   try {
     await bridge.phoneChatSend(text);
-    phoneDraft.value = "";
+    if (selectedId.value === PHONE_CHAT_ID && phoneDraft.value === raw) phoneDraft.value = "";
     // Sending is the reader joining the conversation at its end, so the list
     // follows from here even if they had scrolled away from it.
     following = true;
@@ -311,7 +313,8 @@ function filePercent(entry: ChatEntry) {
   const fraction = Math.max(0, Math.min(1, Number(entry.fraction) || 0));
   return `${Math.round(fraction * 100)}%`;
 }
-async function refresh() {
+async function refresh(): Promise<boolean> {
+  let ok = true;
   try {
     const [deviceResult, result, remote] = await Promise.all([
       bridge.chatDevices(), bridge.chatSessions(), bridge.companionRemoteStatus(),
@@ -338,11 +341,16 @@ async function refresh() {
     // would ask for the same page a second time, on the one poll the page is
     // least likely to have anything cached for — the cold start.
     const opened = !selectedId.value && sessions.value.length > 0;
-    if (opened) await select(sessions.value[0]);
-    if (selectedId.value === PHONE_CHAT_ID) { error.value = ""; return; }
-    if (selectedId.value && !opened) await load(selectedId.value);
-    error.value = "";
-  } catch (reason: any) { error.value = reason?.message || t("无法读取聊天会话"); }
+    if (opened && !(await select(sessions.value[0]))) ok = false;
+    if (selectedId.value === PHONE_CHAT_ID) {
+      if (ok) error.value = "";
+      return ok;
+    }
+    if (selectedId.value && !opened && !(await load(selectedId.value))) ok = false;
+    if (ok) error.value = "";
+    return ok;
+  } catch (reason: any) { error.value = reason?.message || t("无法读取聊天会话"); return false; }
+  finally { initialLoading.value = false; }
 }
 /** The refresh button, which says what it found.
  *
@@ -351,7 +359,7 @@ async function refresh() {
  * the report belongs to the button rather than to the read.
  */
 async function refreshNow() {
-  await refresh();
+  if (!(await refresh())) return;
   props.notify?.(sessions.value.length
     ? t("已刷新 · {count} 个会话", { count: sessions.value.length })
     : t("已刷新 · 暂无会话"));
@@ -426,8 +434,11 @@ function sessionKeydown(event: KeyboardEvent, session: ChatSession) {
  * selected by hand.  A system line has neither, so it gets no menu at all —
  * the same silence the legacy menu kept for a target it could not copy.
  */
+function messageCopyValue(entry: ChatEntry) {
+  return entry.kind === "text" ? entry.text : (entry.file_name || "");
+}
 function messageMenu(event: MouseEvent, entry: ChatEntry) {
-  const value = entry.kind === "text" ? entry.text : (entry.file_name || "");
+  const value = messageCopyValue(entry);
   openContextMenu(event, [
     // Copy needs something to copy; delete only needs a row, which is why one
     // of the two can be absent and the other never is.
@@ -502,18 +513,19 @@ function arrived(previous: ChatEntry[], next: ChatEntry[]) {
   return at < 0 ? 0 : next.length - at - 1;
 }
 
-async function load(id: string) {
+async function load(id: string): Promise<boolean> {
   try {
     const result = await bridge.chatMessages(id, messageLimit.value + 1);
-    if (selectedId.value !== id) return;
+    if (selectedId.value !== id) return true;
     const all = result.messages || [];
     // The row that answers the question is not part of the page it proves.
     const next = all.length > messageLimit.value ? all.slice(-messageLimit.value) : all;
     unseen.value += arrived(messages.value, next);
     messages.value = next;
     hasEarlier.value = all.length > messageLimit.value;
+    return true;
   }
-  catch (reason: any) { error.value = reason?.message || t("无法读取聊天消息"); }
+  catch (reason: any) { error.value = reason?.message || t("无法读取聊天消息"); return false; }
 }
 /** Whether a stretch is being fetched right now.
  *
@@ -551,7 +563,8 @@ async function loadEarlier() {
   await nextTick();
   list.scrollTop += list.scrollHeight - heightBefore;
 }
-async function select(session: ChatSession) {
+async function select(session: ChatSession): Promise<boolean> {
+  if (busy.value || phoneSending.value) return false;
   messages.value = [];
   // A conversation opens at its end, whichever one was left behind: the page
   // it starts on is a fresh one, not the one the last conversation had grown
@@ -567,8 +580,9 @@ async function select(session: ChatSession) {
   selectedId.value = session.session_id;
   // A conversation opens at its newest message, whichever one was left behind.
   following = true;
-  await load(session.session_id);
+  const loaded = await load(session.session_id);
   if (session.unread) await markRead(session);
+  return loaded;
 }
 /** The message list is a scroll container with a poll behind it, so it can move
  *  for two reasons that want opposite things: a message arriving should carry
@@ -725,7 +739,8 @@ async function answer(session: ChatSession, accepted: boolean) {
 }
 async function send() {
   const session = selected.value;
-  const value = draft.value.trim();
+  const raw = draft.value;
+  const value = raw.trim();
   if (!session || session.status !== "active" || !value || busy.value) return;
   busy.value = true;
   try {
@@ -735,7 +750,7 @@ async function send() {
     // follows while it is following, and sending is the one thing that is
     // always about the newest message.
     following = true;
-    draft.value = "";
+    if (selectedId.value === session.session_id && draft.value === raw) draft.value = "";
     // The refresh is the read: it carries the transcript as well as the rail
     // and the route the message took, so asking for the transcript here as
     // well was the same page fetched twice on every message sent.
@@ -807,8 +822,10 @@ async function close(session: ChatSession) {
     // draft kept for a closed session would still be there if the peer is
     // ever talked to again, under a new session id, and would then come back
     // as text typed minutes or days ago.
+    if (!(await bridge.closeChat(session.session_id)).ok) throw new Error(t("会话未关闭"));
     setChatDraft(session.session_id, "");
-    if (!(await bridge.closeChat(session.session_id)).ok) throw new Error(t("会话未关闭")); await refresh(); }
+    await refresh();
+  }
   catch (reason: any) { error.value = reason?.message || t("关闭会话失败"); }
   finally { busy.value = false; }
 }
@@ -909,7 +926,12 @@ watch(() => props.dropped, (paths) => {
   void drainDropped();
 });
 function keydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); }
+}
+function phoneKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendPhoneConversation(); }
 }
 /** How often a reader who is still typing is reported as still typing.
  *
@@ -1014,7 +1036,7 @@ onUnmounted(() => {
         <div v-if="remoteAvailable" class="chat-session phone-chat-row"
           :class="{ active: phoneSelected }" data-session-id="__phone__">
           <button type="button" class="chat-session__open"
-            :aria-current="phoneSelected ? 'true' : undefined" @click="openPhoneConversation">
+            :aria-current="phoneSelected ? 'true' : undefined" :disabled="busy || phoneSending" @click="openPhoneConversation">
             <Smartphone :size="17" />
             <span><strong>{{ t("手机对话") }}</strong><small>{{ t("手机") }} · {{ phonePreview }}<template v-if="phoneLastTime"> · {{ phoneLastTime }}</template></small></span>
           </button>
@@ -1029,7 +1051,7 @@ onUnmounted(() => {
           :data-session-id="session.session_id"
           :class="{ active: selectedId === session.session_id, 'chat-session--muted': muted.includes(session.peer_id) }"
           @keydown="sessionKeydown($event, session)" @contextmenu.prevent="sessionMenu($event, session)">
-          <button type="button" class="chat-session__open" :aria-current="selectedId === session.session_id ? 'true' : undefined" @click="select(session)">
+          <button type="button" class="chat-session__open" :aria-current="selectedId === session.session_id ? 'true' : undefined" :disabled="busy || phoneSending" @click="select(session)">
             <MessageCircle :size="17" />
             <span><strong>{{ session.peer_name }}</strong><small>{{ label(session) }} · {{ session.last_preview || t("暂无消息") }}<template v-if="session.last_activity_ts"> · {{ shortTime(session.last_activity_ts) }}</template></small></span>
           </button>
@@ -1039,14 +1061,15 @@ onUnmounted(() => {
         <!-- A conversation starts from a device, and this column holds none:
              the sentence alone said 暂无聊天会话 and left the way in to be
              guessed at. -->
-        <EmptyState v-if="!sessions.length && !remoteAvailable" :icon="MessageCircle" size="inset"
+        <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取会话…')" />
+        <EmptyState v-else-if="!sessions.length && !remoteAvailable" :icon="MessageCircle" size="inset"
           :title="t('暂无聊天会话')"
           :description="t('会话在设备之间建立：挑一台在线的机器，或在手机伴侣上发起。')"
           :action="t('去设备页')" @action="emit('devices')" />
 
         <h3 class="chat-section card-sub">{{ t("发起新对话") }}</h3>
         <button class="chat-device" v-for="device in nearby" :key="`chat-${device.id}`"
-          :disabled="busy || !reachable(device)"
+          :disabled="busy || phoneSending || !reachable(device)"
           :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
           @click="invite({ peer_id: device.id, peer_name: deviceLabel(device) } as ChatSession)">
           <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
@@ -1058,7 +1081,7 @@ onUnmounted(() => {
       <div class="chat-conversation" v-if="selected">
         <header class="chat-heading card-head">
           <div><h2>{{ selected.peer_name }}</h2><small class="muted" :title="t('安全码是这台设备的身份摘要：两台设备上的码一致，才说明对面确实是它。')">{{ t("{label} · 安全码 {code}", { label: selected.peer_typing ? t('对方正在输入…') : label(selected), code: selected.fingerprint_short || t('该设备不支持核对') }) }}</small></div>
-          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" @click="close(selected)"><X :size="18" /></button>
+          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy" @click="close(selected)"><X :size="18" /></button>
         </header>
 
         <!-- A conversation that ended.  The composer is gone for these two and
@@ -1082,7 +1105,8 @@ onUnmounted(() => {
         <div v-else-if="selected.status === 'inviting'" class="chat-invite strip strip--band note">{{ t("正在等待对方接受邀请…") }}</div>
 
         <div ref="messageList" class="chat-messages" aria-live="polite" @scroll.passive="trackScroll">
-          <div v-if="!messages.length" class="empty"><MessageCircle :size="28" /><p class="note">{{ t("还没有消息") }}</p></div>
+          <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取消息…')" />
+          <div v-else-if="!messages.length" class="empty"><MessageCircle :size="28" /><p class="note">{{ t("还没有消息") }}</p></div>
           <!-- The part of the conversation the page is not carrying, said
                rather than left out: a reader who walked back up a long
                transcript and met the top of it would otherwise be entitled to
@@ -1118,6 +1142,9 @@ onUnmounted(() => {
               <span v-if="receiptGlyph(row.entry)" class="chat-delivery" :class="`chat-delivery--${receipt(row.entry)}`">
                 <component :is="receiptGlyphs[receiptGlyph(row.entry)!]" :size="12" />{{ receiptText(row.entry) }}
               </span>
+              <button v-if="messageCopyValue(row.entry).trim()" type="button" class="icon-button"
+                :aria-label="row.entry.kind === 'file' ? t('复制文件名') : t('复制消息')" :title="t('复制')"
+                @click="copyText(messageCopyValue(row.entry))"><Copy :size="14" /></button>
               <div v-if="row.entry.kind === 'file' && row.entry.transfer_id" class="file-actions">
                 <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="openFile(row.entry)">{{ t("打开") }}</button>
                 <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="revealFile(row.entry)">{{ t("打开所在文件夹") }}</button>
@@ -1154,7 +1181,7 @@ onUnmounted(() => {
              what used to be a failure reported after Enter is here instead. -->
         <p v-if="selected.status === 'active' && !selected.online" class="chat-offline note" role="status">{{ t("对方当前离线，消息暂时发不出去。") }}</p>
         <form v-if="selected.status === 'active'" class="chat-composer" @submit.prevent="send">
-          <textarea v-model="draft" :aria-label="t('聊天消息')" maxlength="16000"
+          <textarea v-model="draft" :aria-label="t('聊天消息')" maxlength="16000" :disabled="busy"
             :placeholder="selected.online ? t('输入消息，按 Enter 发送') : t('对方离线，暂时发不出去')" @keydown="keydown" @input="typing" />
           <button type="button" class="icon-button" :aria-label="t('发送附件')" :title="t('发送附件')" :disabled="busy" @click="sendFile"><Paperclip :size="18" /></button>
           <button class="primary icon-button" :aria-label="t('发送消息')"
@@ -1168,11 +1195,12 @@ onUnmounted(() => {
           <!-- The peer header closes its conversation; the phone one is a fixed
                contact, so this only steps back to the empty pane instead of
                ending anything.  Same place, same control, no surprise. -->
-          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')"
+          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy || phoneSending"
             @click="selectedId = ''"><X :size="18" /></button>
         </header>
         <div ref="messageList" class="chat-messages" aria-live="polite" @scroll.passive="trackScroll">
-          <div v-if="!phoneMessages.length" class="empty"><MessageCircle :size="28" /><p class="note">{{ t("暂无消息") }}</p></div>
+          <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取消息…')" />
+          <div v-else-if="!phoneMessages.length" class="empty"><MessageCircle :size="28" /><p class="note">{{ t("暂无消息") }}</p></div>
           <article v-for="message in phoneMessages" :key="message.id" class="chat-message"
             :class="{ outgoing: message.sender === 'desktop' }">
             <span>{{ message.text }}</span>
@@ -1183,13 +1211,14 @@ onUnmounted(() => {
           <ChevronDown :size="14" />{{ t("{count} 条新消息", { count: unseen }) }}
         </button>
         <form class="chat-composer" @submit.prevent="sendPhoneConversation">
-          <textarea v-model="phoneDraft" :aria-label="t('聊天消息')" maxlength="4000" :placeholder="t('输入消息…')" @keydown.enter.exact.prevent="sendPhoneConversation" />
+          <textarea v-model="phoneDraft" :aria-label="t('聊天消息')" maxlength="4000" :disabled="phoneSending" :placeholder="t('输入消息…')" @keydown="phoneKeydown" />
           <button class="primary icon-button" :aria-label="t('发送消息')" :title="t('发送消息')" :disabled="!phoneDraft.trim() || phoneSending"><Send :size="18" /></button>
         </form>
       </div>
       <!-- Nothing selected, which on a machine that has never chatted is the
            page's first sight.  It names the device list rather than assuming
            the reader has found it. -->
+      <EmptyState v-else-if="initialLoading" size="page" loading :title="t('正在读取聊天…')" />
       <div v-else class="empty chat-empty">
         <MessageCircle :size="42" />
         <h2>{{ t("选择一个会话") }}</h2>

@@ -31,6 +31,7 @@ from internal.application.events import EventJournal
 from internal.clipboard.format import ClipboardContent, ContentType, SyncMessage
 from internal.config.config import Config, PeerInfo
 from internal.infrastructure.runtime.lan import LanRuntime
+from internal.protocol.clipboard_limits import MIB, encoded_clipboard_limit
 from internal.protocol.codec import decode_message, encode_message
 from internal.sync.nearby_chat import ChatManager
 from internal.transport.relay import derive_topic, frame_limit_for
@@ -62,6 +63,7 @@ class FakeRelay:
     def __init__(self):
         self.published = []
         self.ok = True
+        self.state = "online"
 
     def publish(self, frame, topic, key, qos=0):
         self.published.append((frame, topic, key, qos))
@@ -294,26 +296,22 @@ def test_a_frame_that_fits_one_message_but_not_one_chunk_still_goes_as_one_frame
     assert frames[0] == expected
 
 
-def test_an_undeliverable_frame_is_reported_and_not_recorded_as_sent(relay_pair):
-    """The silent success: the clip never went out, so the send must not say it did."""
+def test_a_rejected_frame_stays_durable_and_is_reported_as_queued(relay_pair):
+    """A refused publish is accepted for retry, never reported as delivered."""
     sender = relay_pair.sender
     limit = frame_limit_for(sender.config.relay_max_message_bytes)
     sender.relay.ok = False  # the broker refuses every message
+    message = oversized_message("big-2", limit)
 
-    assert sender.runtime._on_local_sync(oversized_message("big-2", limit)) is False
+    assert sender.runtime._on_local_sync(message) is False
+    assert events_named(sender.events, "runtime.error")[-1]["code"] == "CLIPBOARD_TOO_LARGE"
 
-    errors = events_named(sender.events, "runtime.error")
-    assert errors, "a clipboard frame that did not go out has to be reported"
-    assert errors[-1]["code"] == "CLIPBOARD_TOO_LARGE"
-    # Which limit was hit, and which peer did not get it.
-    assert str(limit) in errors[-1]["detail"]
-    assert PEER_ID[:12] in errors[-1]["detail"]
-
-    # It was attempted, every piece of it, and the send list does not call it sent.
+    # It was attempted, every piece of it, and the durable send list stays queued.
     assert sender.relay.published, "the cut pieces were offered to the broker"
     assert {route[3] for route in sender.relay.published} == {1}
     rows = sender.runtime.relay_delivery_status()["items"]
     assert [(row["msg_id"], row["status"]) for row in rows] == [("big-2", "queued")]
+    assert sender.runtime.delivery_queue.get_frame(PEER_ID, "big-2") == encoded_frame(message)
 
 
 def test_a_lost_chunk_is_asked_for_again_and_the_frame_still_lands(relay_pair):
@@ -359,6 +357,77 @@ def test_a_lost_chunk_is_asked_for_again_and_the_frame_still_lands(relay_pair):
         receiver.clipboard.writes[-1].types[ContentType.TEXT]
         == message.content.types[ContentType.TEXT]
     )
+
+
+def test_lan_clipboard_chunks_keep_their_layout_when_a_gap_falls_back_to_relay(
+    relay_pair, monkeypatch
+):
+    """A resend must use the indices the receiver is already assembling."""
+    sender, receiver = relay_pair.sender, relay_pair.receiver
+    monkeypatch.setattr("internal.infrastructure.runtime.lan.MAX_FRAME_SIZE", 2048)
+    relay_limit = 1000
+    sender.runtime.relay.max_frame = relay_limit
+    sender.transport.connected.add(PEER_ID)
+    message = text_message(b"route-change-" * 600, "big-mixed")
+    frame = encoded_frame(message)
+    assert len(frame) > 2048
+
+    assert sender.runtime._send_clip_frame(PEER_ID, frame)
+    chunks = [message._raw_payload for _pid, message in sender.transport.sent]
+    assert len(chunks) > 1
+    assert all(len(chunk["_raw_data"]) + 46 <= relay_limit for chunk in chunks)
+
+    for chunk in chunks[1:]:
+        receiver.runtime._receive_clip_chunk(chunk, SENDER_ID, False)
+    assert receiver.runtime._clip_chunks.missing(chunks[0]["transfer_id"]) == [0]
+
+    sender.transport.connected.clear()
+    receiver.runtime._sweep_clip_chunks()
+    request_frame = published_frames(receiver)[-1]
+    request = decode_message(request_frame)
+    assert request._raw_payload["transfer_id"] == chunks[0]["transfer_id"]
+    assert request._raw_payload["missing_chunks"] == [0]
+    before = len(sender.relay.published)
+    sender.runtime._receive_relay(request_frame, relay_pair.topic)
+
+    resent = published_frames(sender)[before:]
+    assert len(resent) == 1
+    assert len(resent[0]) <= relay_limit
+    deliver(relay_pair, resent)
+    assert receiver.runtime._clip_chunks.pending_count() == 0
+    assert (
+        receiver.clipboard.writes[-1].types[ContentType.TEXT]
+        == message.content.types[ContentType.TEXT]
+    )
+
+
+def test_a_clipboard_over_ten_mib_crosses_when_both_peers_allow_it(relay_pair):
+    sender, receiver = relay_pair.sender, relay_pair.receiver
+    sender.config.max_clipboard_sync_mb = 16
+    receiver.config.max_clipboard_sync_mb = 16
+    receiver.runtime._clip_chunks.set_max_bytes(encoded_clipboard_limit(16 * MIB))
+    sender.runtime._note_clipboard_limit(PEER_ID, 16 * MIB)
+    message = text_message(b"x" * (12 * MIB), "big-16")
+
+    assert sender.runtime._on_local_sync(message) is True
+
+    frames = published_frames(sender)
+    assert len(frames) > 1
+    deliver(relay_pair, frames)
+    assert receiver.runtime._clip_chunks.pending_count() == 0
+    assert receiver.clipboard.writes[-1].types[ContentType.TEXT] == b"x" * (12 * MIB)
+
+
+def test_a_clipboard_over_the_peer_limit_is_not_published_or_queued(relay_pair):
+    sender = relay_pair.sender
+    sender.config.max_clipboard_sync_mb = 16
+    sender.runtime._note_clipboard_limit(PEER_ID, 10 * MIB)
+
+    assert sender.runtime._on_local_sync(text_message(b"x" * (12 * MIB), "too-big")) is False
+
+    assert published_frames(sender) == []
+    assert not sender.runtime.delivery_queue.has(PEER_ID, "too-big")
+    assert events_named(sender.events, "runtime.error")[-1]["code"] == "CLIPBOARD_TOO_LARGE"
 
 
 def test_a_clipboard_chunk_from_a_known_but_unpaired_peer_is_not_applied(relay_pair):

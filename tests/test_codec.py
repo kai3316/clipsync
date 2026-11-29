@@ -19,6 +19,7 @@ from internal.clipboard.format import (
 from internal.protocol.codec import (
     HEADER_SIZE,
     MAGIC,
+    MAX_MESSAGE_ID_BYTES,
     VERSION,
     decode_message,
     encode_frame,
@@ -137,6 +138,29 @@ class TestEncodeDecode:
         # Should be truncated to fit
         assert len(decoded.source_device.encode("utf-8")) <= 255
 
+    def test_message_id_accepts_the_bounded_length(self):
+        msg_id = "a" * MAX_MESSAGE_ID_BYTES
+        msg = SyncMessage(
+            content=ClipboardContent(types={ContentType.TEXT: b"x"}),
+            msg_id=msg_id,
+            source_device="test",
+        )
+
+        decoded = decode_message(encode_message(msg))
+
+        assert decoded is not None
+        assert decoded.msg_id == msg_id
+
+    def test_message_id_rejects_an_oversized_local_value(self):
+        msg = SyncMessage(
+            content=ClipboardContent(types={ContentType.TEXT: b"x"}),
+            msg_id="a" * (MAX_MESSAGE_ID_BYTES + 1),
+            source_device="test",
+        )
+
+        with pytest.raises(ValueError, match="msg_id exceeds"):
+            encode_message(msg)
+
 
 class TestDecodeErrors:
     """Edge cases that should return None from decode_message."""
@@ -146,6 +170,18 @@ class TestDecodeErrors:
 
     def test_too_short(self):
         assert decode_message(b"\x00\x00") is None
+
+    def test_oversized_message_id_is_rejected_before_decoding(self):
+        msg_id = b"a" * (MAX_MESSAGE_ID_BYTES + 1)
+        payload = b"{}"
+        frame = (
+            struct.pack(">HBII", MAGIC, VERSION, len(payload), len(msg_id))
+            + msg_id
+            + b"\x01s"
+            + payload
+        )
+
+        assert decode_message(frame) is None
 
     def test_wrong_magic(self):
         data = encode_message(
@@ -429,6 +465,19 @@ class TestHashKey:
             }
         )
         assert c1.hash_key() != c2.hash_key()
+
+    def test_hash_frames_format_boundaries_and_payload_lengths(self):
+        embedded_type = struct.pack(">I", ContentType.HTML.value)
+        single = ClipboardContent(types={ContentType.TEXT: embedded_type + b"x"})
+        split = ClipboardContent(types={ContentType.TEXT: b"", ContentType.HTML: b"x"})
+
+        assert single.hash_key() != split.hash_key()
+
+    def test_hash_includes_the_format_count(self):
+        text = ClipboardContent(types={ContentType.TEXT: b"x"})
+        with_empty_format = ClipboardContent(types={ContentType.TEXT: b"x", ContentType.HTML: b""})
+
+        assert text.hash_key() != with_empty_format.hash_key()
 
     def test_large_content_consistent(self):
         """1 MB of data produces a consistent, repeatable hash."""

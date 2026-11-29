@@ -9,10 +9,15 @@ config fresh re-surfaces the onboarding wizard, and a language choice made
 through POST /api/settings marks the first run done.
 """
 
+import csv
 import json
 import os
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -709,7 +714,12 @@ def test_export_writes_to_the_path_the_reader_picked(tmp_path):
     db = _make_db(tmp_path, text="chosen destination")
     target = tmp_path / "chosen" / "history-export.md"
     target.parent.mkdir(parents=True)
-    data, status = export_data(_body({"format": "markdown", "path": str(target)}), object(), db)
+    data, status = export_data(
+        _body({"format": "markdown", "path": str(target)}),
+        object(),
+        db,
+        allow_custom_path=True,
+    )
     assert status == 200
     assert data["ok"] is True
     assert data["filepath"] == str(target)
@@ -720,7 +730,12 @@ def test_export_writes_to_the_path_the_reader_picked(tmp_path):
 def test_export_gives_a_suffixless_chosen_path_the_format_suffix(tmp_path):
     db = _make_db(tmp_path, text="no suffix")
     target = tmp_path / "history-export"
-    data, status = export_data(_body({"format": "json", "path": str(target)}), object(), db)
+    data, status = export_data(
+        _body({"format": "json", "path": str(target)}),
+        object(),
+        db,
+        allow_custom_path=True,
+    )
     assert status == 200
     assert data["filepath"] == str(target.with_suffix(".json"))
 
@@ -729,11 +744,15 @@ def test_export_refuses_a_directory_or_a_missing_folder_as_the_chosen_path(tmp_p
     db = _make_db(tmp_path)
     folder = tmp_path / "exported"
     folder.mkdir()
-    data, status = export_data(_body({"format": "json", "path": str(folder)}), object(), db)
+    data, status = export_data(
+        _body({"format": "json", "path": str(folder)}), object(), db, allow_custom_path=True
+    )
     assert status == 400
     assert "directory" in data["error"]
     missing = tmp_path / "not-there" / "history.json"
-    data, status = export_data(_body({"format": "json", "path": str(missing)}), object(), db)
+    data, status = export_data(
+        _body({"format": "json", "path": str(missing)}), object(), db, allow_custom_path=True
+    )
     assert status == 400
     assert "does not exist" in data["error"]
 
@@ -744,6 +763,245 @@ def test_export_markdown_unsupported_format_is_400(tmp_path):
         data, status = export_data(_body({"format": bad}), object(), db)
         assert status == 400, bad
         assert "unsupported format" in data["error"], bad
+
+
+def test_http_export_refuses_requested_paths_in_former_export_roots(
+    isolated_downloads, tmp_path, monkeypatch
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(config_dir))
+    db = _make_db(tmp_path, text="must not be written")
+    for root in (isolated_downloads, config_dir):
+        target = root / "nested" / "history.json"
+        target.parent.mkdir()
+        data, status = export_data(_body({"format": "json", "path": str(target)}), object(), db)
+        assert status == 400
+        assert "trusted native caller" in data["error"]
+        assert not target.exists()
+
+
+def test_http_export_rejects_arbitrary_paths_and_traversal(isolated_downloads, tmp_path):
+    db = _make_db(tmp_path)
+    outside = tmp_path / "host.json"
+    outside.write_text("original", encoding="utf-8")
+    for requested in (outside, isolated_downloads / ".." / "host.json"):
+        data, status = export_data(_body({"format": "json", "path": str(requested)}), object(), db)
+        assert status == 400
+        assert "trusted native caller" in data["error"]
+        assert outside.read_text(encoding="utf-8") == "original"
+
+
+def test_http_export_rejects_a_symlink_escape(isolated_downloads, tmp_path):
+    link = isolated_downloads / "escape"
+    try:
+        link.symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is not permitted on this host")
+    target = link / "host.json"
+    target.write_text("original", encoding="utf-8")
+    db = _make_db(tmp_path)
+
+    data, status = export_data(_body({"format": "json", "path": str(target)}), object(), db)
+
+    assert status == 400
+    assert data["ok"] is False
+    # The HTTP surface refuses every caller-chosen path before the symlink check
+    # even runs -- only the trusted native sidecar may name a destination.
+    assert "trusted native caller" in data["error"]
+    assert target.read_text(encoding="utf-8") == "original"
+
+
+def test_native_export_never_overwrites_an_existing_destination(isolated_downloads, tmp_path):
+    target = isolated_downloads / "existing.json"
+    target.write_text("original", encoding="utf-8")
+    db = _make_db(tmp_path)
+
+    data, status = export_data(
+        _body({"format": "json", "path": str(target)}),
+        object(),
+        db,
+        allow_custom_path=True,
+    )
+
+    assert status == 409
+    assert data["ok"] is False
+    assert target.read_text(encoding="utf-8") == "original"
+
+
+def test_failed_native_export_does_not_delete_a_destination_that_appeared(
+    isolated_downloads, tmp_path, monkeypatch
+):
+    from internal.data import export as export_module
+
+    target = isolated_downloads / "race.json"
+    db = _make_db(tmp_path)
+
+    def fail_after_destination_appears(_history, filepath):
+        Path(filepath).write_text("original", encoding="utf-8")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(export_module, "export_history_json", fail_after_destination_appears)
+    data, status = export_data(
+        _body({"format": "json", "path": str(target)}),
+        object(),
+        db,
+        allow_custom_path=True,
+    )
+
+    assert status == 500
+    assert data["ok"] is False
+    assert target.read_text(encoding="utf-8") == "original"
+    assert not list(isolated_downloads.glob(".*.part"))
+
+
+class _ExportHistory:
+    def __init__(self, text):
+        self.entries = [
+            {
+                "timestamp": 1000.0,
+                "content_type": "TEXT",
+                "text_preview": text,
+                "types": {},
+            }
+        ]
+
+    def get_all(self):
+        return self.entries
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv", "markdown"])
+def test_concurrent_exports_use_unique_temp_files_and_one_winner(tmp_path, monkeypatch, fmt):
+    from internal.data import export as export_module
+
+    exporter = getattr(export_module, f"export_history_{fmt}")
+    target = tmp_path / f"history.{fmt}"
+    workers = 4
+    barrier = threading.Barrier(workers)
+    temp_paths = []
+    real_mkstemp = export_module.tempfile.mkstemp
+
+    def synchronized_mkstemp(*args, **kwargs):
+        result = real_mkstemp(*args, **kwargs)
+        temp_paths.append(result[1])
+        barrier.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(export_module.tempfile, "mkstemp", synchronized_mkstemp)
+
+    def run(index):
+        try:
+            return exporter(_ExportHistory(f"writer-{index}"), str(target))
+        except Exception as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = list(pool.map(run, range(workers)))
+
+    winners = [index for index, outcome in enumerate(outcomes) if isinstance(outcome, int)]
+    assert len(winners) == 1, outcomes
+    assert all(
+        isinstance(outcome, FileExistsError) for outcome in outcomes if not isinstance(outcome, int)
+    ), outcomes
+    assert len(temp_paths) == workers
+    assert len(set(temp_paths)) == workers
+    assert not list(tmp_path.glob(".*.part"))
+    winner = winners[0]
+    if fmt == "json":
+        rows = json.loads(target.read_text(encoding="utf-8"))
+        assert len(rows) == 1
+        assert rows[0]["text_preview"] == f"writer-{winner}"
+    elif fmt == "csv":
+        with target.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 1
+        assert rows[0]["text_preview"] == f"writer-{winner}"
+    else:
+        content = target.read_text(encoding="utf-8")
+        assert content.count("\n- ") == 1
+        assert f"writer-{winner}" in content
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv", "markdown"])
+def test_export_refuses_to_overwrite_an_existing_file(tmp_path, fmt):
+    from internal.data import export as export_module
+
+    exporter = getattr(export_module, f"export_history_{fmt}")
+    target = tmp_path / f"history.{fmt}"
+    target.write_text("original", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        exporter(_ExportHistory("replacement"), str(target))
+
+    assert target.read_text(encoding="utf-8") == "original"
+    assert not list(tmp_path.glob(".*.part"))
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv", "markdown"])
+def test_export_publication_refuses_a_destination_created_at_the_last_moment(
+    tmp_path, monkeypatch, fmt
+):
+    from internal.data import export as export_module
+
+    exporter = getattr(export_module, f"export_history_{fmt}")
+    target = tmp_path / f"history.{fmt}"
+    real_publish = export_module._publish_no_clobber
+
+    def occupy_then_publish(part, out):
+        out.write_text("concurrent winner", encoding="utf-8")
+        real_publish(part, out)
+
+    monkeypatch.setattr(export_module, "_publish_no_clobber", occupy_then_publish)
+    with pytest.raises(FileExistsError):
+        exporter(_ExportHistory("loser"), str(target))
+
+    assert target.read_text(encoding="utf-8") == "concurrent winner"
+    assert not list(tmp_path.glob(".*.part"))
+
+
+def test_failed_export_cleans_only_its_own_unique_temp_file(tmp_path, monkeypatch):
+    from internal.data import export as export_module
+
+    target = tmp_path / "history.json"
+    unrelated = tmp_path / ".another-export.part"
+    unrelated.write_text("not ours", encoding="utf-8")
+    observed = []
+
+    def fail_dumps(*args, **kwargs):
+        target.write_text("original", encoding="utf-8")
+        observed.extend(path for path in tmp_path.glob(".*.part") if path != unrelated)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(export_module.json, "dumps", fail_dumps)
+    with pytest.raises(OSError, match="disk full"):
+        export_module.export_history_json(_ExportHistory("broken"), str(target))
+
+    assert len(observed) == 1
+    assert observed[0] != unrelated
+    assert set(tmp_path.iterdir()) == {target, unrelated}
+    assert target.read_text(encoding="utf-8") == "original"
+    assert unrelated.read_text(encoding="utf-8") == "not ours"
+
+
+def test_windows_export_publication_uses_no_replace_rename(tmp_path, monkeypatch):
+    from internal.data import export as export_module
+
+    part = tmp_path / ".history.json.part"
+    part.write_text("complete", encoding="utf-8")
+    target = tmp_path / "history.json"
+    moved = []
+
+    def rename(src, dst):
+        moved.append((src, dst))
+        if os.path.lexists(dst):
+            raise FileExistsError(dst)
+        os.rename(src, dst)
+
+    monkeypatch.setattr(export_module, "os", SimpleNamespace(name="nt", rename=rename))
+    export_module._publish_no_clobber(part, target)
+    assert moved == [(part, target)]
+    assert target.read_text(encoding="utf-8") == "complete"
+    assert not part.exists()
 
 
 # ── 4b. settings-update stubs (used by the 4c/4d/4e groups) ────────────
@@ -1133,6 +1391,7 @@ class TestOneBadTransferRowDoesNotHideThePanel:
         assert status == 200
         assert [t["id"] for t in data["active"]] == ["good"]
 
+
 class TestPersistDoesNotMutateSharedConfig:
     """The persist helper blanked ``cfg.private_key_pem`` in place while
     saving.  cfg is the one live object every thread reads, so a peer
@@ -1231,8 +1490,12 @@ def _favorites_dispatch(method, path, payload, tmp_path, monkeypatch, on_favorit
 def _add_favorite(tmp_path, monkeypatch, title):
     """Store one favourite through the panel's own route and return its id."""
     status, _ct, body = _favorites_dispatch(
-        "POST", "/api/favorites", {"title": title, "content": title},
-        tmp_path, monkeypatch, None,
+        "POST",
+        "/api/favorites",
+        {"title": title, "content": title},
+        tmp_path,
+        monkeypatch,
+        None,
     )
     assert status == 200
     return json.loads(body)["favorite"]["id"]
@@ -1244,13 +1507,22 @@ def test_every_panel_favourite_write_tells_the_host(tmp_path, monkeypatch):
 
     favorite_id = _add_favorite(tmp_path, monkeypatch, "From the phone")
     status, _ct, _body = _favorites_dispatch(
-        "PATCH", "/api/favorites", {"id": favorite_id, "title": "Renamed"},
-        tmp_path, monkeypatch, notify,
+        "PATCH",
+        "/api/favorites",
+        {"id": favorite_id, "title": "Renamed"},
+        tmp_path,
+        monkeypatch,
+        notify,
     )
     assert status == 200 and seen == ["changed"]
 
     status, _ct, _body = _favorites_dispatch(
-        "DELETE", "/api/favorites", {"id": favorite_id}, tmp_path, monkeypatch, notify,
+        "DELETE",
+        "/api/favorites",
+        {"id": favorite_id},
+        tmp_path,
+        monkeypatch,
+        notify,
     )
     assert status == 200 and seen == ["changed", "changed"]
 
@@ -1263,13 +1535,15 @@ def test_every_panel_favourite_write_tells_the_host(tmp_path, monkeypatch):
         ({"updates": [{"id": "x", "position": "0"}]}, 400),
     ],
 )
-def test_a_rejected_favourite_write_tells_the_host_nothing(
-    payload, status, tmp_path, monkeypatch
-):
+def test_a_rejected_favourite_write_tells_the_host_nothing(payload, status, tmp_path, monkeypatch):
     """A 400/404 changed nothing, so no surface should hear about it."""
     seen = []
     got, _ct, _body = _favorites_dispatch(
-        "PATCH", "/api/favorites", payload, tmp_path, monkeypatch,
+        "PATCH",
+        "/api/favorites",
+        payload,
+        tmp_path,
+        monkeypatch,
         lambda: seen.append("changed"),
     )
     assert got == status
@@ -1299,8 +1573,9 @@ class _ClearableHistory:
         return count
 
 
-def _history_dispatch(path, payload, monkeypatch, on_history_change=None, dialog_mgr=None,
-                      ok=True, ids=("e1", "e2")):
+def _history_dispatch(
+    path, payload, monkeypatch, on_history_change=None, dialog_mgr=None, ok=True, ids=("e1", "e2")
+):
     """POST one panel history route with the api layer stubbed to succeed.
 
     What is under test here is the routing: which route tells the host, with
@@ -1373,8 +1648,11 @@ def test_a_history_route_without_a_host_still_broadcasts(monkeypatch):
     for path, payload, expected in [
         ("/api/delete", {"entry_id": "e1"}, [("history_item_deleted", ["e1"])]),
         ("/api/delete", {"index": 3}, [("history_updated", None)]),
-        ("/api/batch-delete", {"entry_ids": ["e1", "e2"]},
-         [("history_item_deleted", ["e1", "e2"])]),
+        (
+            "/api/batch-delete",
+            {"entry_ids": ["e1", "e2"]},
+            [("history_item_deleted", ["e1", "e2"])],
+        ),
         ("/api/pin", {"entry_id": "e1"}, [("history_updated", None)]),
         ("/api/batch-pin", {"entry_ids": ["e1"]}, [("history_updated", None)]),
         ("/api/history/clear", {}, [("history_clear", None)]),

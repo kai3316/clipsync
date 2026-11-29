@@ -24,7 +24,13 @@ if TYPE_CHECKING:
 
 import contextlib
 
+from internal.protocol.clipboard_limits import (
+    DEFAULT_MAX_CLIPBOARD_SYNC_MB,
+    MAX_CLIPBOARD_SYNC_MB,
+    MIN_MAX_CLIPBOARD_SYNC_MB,
+)
 from internal.sync import ai_profiles as _ai_profiles
+from internal.transport.endpoints import normalize_endpoints
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +48,10 @@ class PeerInfo:
     public_key_pem: str = ""  # pinned after pairing
     paired: bool = False
     notes: str = ""  # user-assigned alias or memo
-    last_ip: str = ""  # last known address, so a paired peer can be reached
+    last_ip: str = ""  # preferred endpoint, retained for older readers
     last_port: int = 0  # even when it is momentarily off mDNS / across restarts
     removed_at: float = 0  # wall-clock forget time when archived in removed_peers; 0 = active
+    endpoints: list[dict] = field(default_factory=list)
 
 
 def default_hotkeys(system: str | None = None) -> dict[str, str]:
@@ -239,6 +246,9 @@ class Config:
     # huge bitmap or a pasted document from occupying the clipboard pipeline
     # and every peer's history.
     max_non_file_paste_mb: float = 8.0
+    # Logical non-file clipboard size allowed by the sync protocol.  The
+    # separate capture limit above still applies before history and networking.
+    max_clipboard_sync_mb: float = DEFAULT_MAX_CLIPBOARD_SYNC_MB
     # Source applications whose process name / display name / window title
     # contains any of these substrings are not recorded (case-insensitive).
     # Independent of, and applied in addition to, the app_filter_* rules.
@@ -790,6 +800,11 @@ FIELD_RULES: dict[str, tuple] = {
     # guard rather than a meaningful ceiling (no clipboard holds a file that
     # size without going through the file path).
     "max_non_file_paste_mb": ("float", 0, 1024),
+    "max_clipboard_sync_mb": (
+        "float",
+        MIN_MAX_CLIPBOARD_SYNC_MB,
+        MAX_CLIPBOARD_SYNC_MB,
+    ),
     "source_exclusion_patterns": ("strlist_nonnull",),
     "auto_update_check": ("bool",),
     "app_filter_enabled": ("bool",),
@@ -922,6 +937,7 @@ def valid_service_type(value) -> bool:
     if any(char in value for char in "\0\r\n\t"):
         return False
     return _SERVICE_TYPE_RE.match(value) is not None
+
 
 # The floor the network surfaces (the HTTP settings API and the sidecar IPC)
 # apply to ``port``.  The config loader's own floor stays 1: a low port already
@@ -1092,6 +1108,11 @@ def _parse_peer_list(data: dict, key: str) -> dict[str, PeerInfo]:
             last_port = 0
         if not isinstance(removed_at, (int, float)) or isinstance(removed_at, bool):
             removed_at = 0.0
+        endpoints = normalize_endpoints(
+            peer_data.get("endpoints"), port=last_port, source="persisted"
+        )
+        if not endpoints and last_ip:
+            endpoints = normalize_endpoints([last_ip], port=last_port, source="persisted")
         result[device_id] = PeerInfo(
             device_id=device_id,
             device_name=device_name,
@@ -1100,6 +1121,7 @@ def _parse_peer_list(data: dict, key: str) -> dict[str, PeerInfo]:
             notes=notes,
             last_ip=last_ip,
             last_port=last_port,
+            endpoints=[endpoint.to_dict() for endpoint in endpoints],
             removed_at=float(removed_at),
         )
     return result
@@ -1169,6 +1191,7 @@ def load() -> Config:
                 "skip_password_manager_clips",
                 "skip_prelaunch_clipboard",
                 "max_non_file_paste_mb",
+                "max_clipboard_sync_mb",
                 "source_exclusion_patterns",
                 # 1.3.1 file transfer limits.
                 "max_file_mb",
@@ -1275,8 +1298,11 @@ def load() -> Config:
             # deliberately not consulted: the webview front end mints one
             # whether or not the companion was ever enabled
             # (``src/main.py``), so most configs carry one.
-            if (data.get("config_version", 1) < 3 and not cfg.web_enabled
-                    and not cfg.web_token_disabled):
+            if (
+                data.get("config_version", 1) < 3
+                and not cfg.web_enabled
+                and not cfg.web_token_disabled
+            ):
                 cfg.web_enabled = True
             # v4 (1.3.0): Ctrl+Shift+V now opens the quick-paste overlay, and
             # the plain-text paste moved to Ctrl+Alt+V.  Only the *old default*
@@ -1294,9 +1320,7 @@ def load() -> Config:
             if data.get("config_version", 1) < 4:
                 if cfg.hotkeys.get("paste_plain") == "Ctrl+Shift+V":
                     cfg.hotkeys["paste_plain"] = DEFAULT_HOTKEYS["paste_plain"]
-                cfg.hotkeys.setdefault(
-                    "show_quick_paste", DEFAULT_HOTKEYS["show_quick_paste"]
-                )
+                cfg.hotkeys.setdefault("show_quick_paste", DEFAULT_HOTKEYS["show_quick_paste"])
                 cfg.config_version = 4
             # v5 (1.3.0): the global hotkeys are on by default now that the
             # paste panel is the gesture the app is built around, and the
@@ -1419,6 +1443,7 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
             "skip_password_manager_clips": cfg.skip_password_manager_clips,
             "skip_prelaunch_clipboard": cfg.skip_prelaunch_clipboard,
             "max_non_file_paste_mb": cfg.max_non_file_paste_mb,
+            "max_clipboard_sync_mb": cfg.max_clipboard_sync_mb,
             "source_exclusion_patterns": cfg.source_exclusion_patterns,
             "max_file_mb": cfg.max_file_mb,
             "confirm_large_file_mb": cfg.confirm_large_file_mb,
@@ -1480,6 +1505,10 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
                     "notes": p.notes,
                     "last_ip": p.last_ip,
                     "last_port": p.last_port,
+                    "endpoints": [
+                        endpoint.to_dict()
+                        for endpoint in normalize_endpoints(p.endpoints, port=p.last_port)
+                    ],
                 }
                 for p in cfg.peers.values()
             ],
@@ -1492,6 +1521,10 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
                     "notes": p.notes,
                     "last_ip": p.last_ip,
                     "last_port": p.last_port,
+                    "endpoints": [
+                        endpoint.to_dict()
+                        for endpoint in normalize_endpoints(p.endpoints, port=p.last_port)
+                    ],
                     "removed_at": p.removed_at,
                 }
                 for p in cfg.removed_peers.values()

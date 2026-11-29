@@ -14,9 +14,13 @@ its hashed mDNS id.
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from internal.infrastructure.runtime.lan import LanRuntime  # noqa: E402
 from internal.transport.ids import peer_id_hash  # noqa: E402
 
 
@@ -28,6 +32,9 @@ class FakeConfig:
         # paused" rather than raising on every clip.
         self.sync_paused_peers = paused if paused is None else list(paused)
         self.peers = {}
+        self.internet_sync_enabled = True
+        self.netpair_secrets = {}
+        self.peer_relay_secrets = {}
 
 
 class FakeRuntime:
@@ -42,9 +49,49 @@ class FakeRuntime:
         return peer_id
 
 
-def syncs_to(paused, peer_id, resolve=None):
-    from internal.infrastructure.runtime.lan import LanRuntime
+class SendingRuntime(LanRuntime):
+    """Just enough runtime state to exercise the real outgoing route methods."""
 
+    def __init__(
+        self,
+        paused=(),
+        *,
+        lan_peers=(),
+        netpair_peers=(),
+        enrolled_peers=(),
+    ):
+        self.config = FakeConfig(paused)
+        self.config.netpair_secrets = {peer_id: "netpair-secret" for peer_id in netpair_peers}
+        self.config.peer_relay_secrets = {peer_id: "enrolled-secret" for peer_id in enrolled_peers}
+        for peer_id in set(lan_peers) | set(enrolled_peers):
+            self.config.peers[peer_id] = SimpleNamespace(device_id=peer_id, paired=True)
+        self._lan_peers = set(lan_peers)
+        self._clip_limits = {}
+        self.transport = SimpleNamespace(get_connected_peers=lambda: sorted(self._lan_peers))
+        self.pairing = SimpleNamespace(
+            is_peer_paired=lambda peer_id: (
+                peer_id in self._lan_peers or peer_id in self.config.peers
+            )
+        )
+        self.sent = []
+        self.delivery = SimpleNamespace(send_clipboard=self._record_send)
+
+    def _resolve(self, peer_id):
+        return peer_id
+
+    @staticmethod
+    def _delivery_metadata(_data):
+        return {"msg_id": "m1", "content_hash": "hash-1", "preview": "clip"}
+
+    def _record_send(self, peer_id, msg_id, content_hash, preview, frame):
+        self.sent.append((peer_id, msg_id, content_hash, preview, frame))
+        return "sent"
+
+    def _peer_is_internet_reachable(self, peer_id):
+        return peer_id in self.config.netpair_secrets or peer_id in self.config.peer_relay_secrets
+
+
+def syncs_to(paused, peer_id, resolve=None):
     runtime = FakeRuntime(paused)
     if resolve is not None:
         runtime._resolve = resolve
@@ -95,50 +142,40 @@ class TestOffMeansOff:
 
 
 class TestTheFilterIsWhereTheFrameActuallyLeaves:
-    """A switch that only filtered one route would be worse than none.
+    """Exercise outgoing behavior, not the source shape of the filter calls."""
 
-    Checking the predicate is not enough: `_send_local_sync` and `_publish_relay`
-    are two separate exits, and a user who turns a device off expects it to stop
-    receiving, not to stop receiving *over the local link*.
-    """
+    def test_the_lan_send_path_consults_the_switch(self):
+        paused = SendingRuntime(["peer-1"], lan_peers=["peer-1"])
+        assert paused._send_local_sync(b"clipboard-frame") == []
+        assert paused.sent == []
 
-    def test_both_send_paths_consult_the_switch(self):
-        source = (
-            Path(__file__).resolve().parents[2]
-            / "internal"
-            / "infrastructure"
-            / "runtime"
-            / "lan.py"
-        ).read_text(encoding="utf-8")
-        lan_sync = source.index("def _send_local_sync")
-        relay = source.index("def _publish_relay")
-        body_of_local = source[lan_sync:relay]
-        assert "self.syncs_to(pid)" in body_of_local, (
-            "_send_local_sync no longer consults the per-device switch"
-        )
-        body_of_relay = source[relay : source.index("def _relay_publish", relay)]
-        assert body_of_relay.count("self.syncs_to(peer_id)") >= 1, (
-            "_publish_relay does not consult the per-device switch, so a device "
-            "turned off still receives over the relay"
-        )
+        allowed = SendingRuntime(lan_peers=["peer-1"])
+        assert allowed._send_local_sync(b"clipboard-frame") == []
+        assert [row[0] for row in allowed.sent] == ["peer-1"]
+        assert all(row[4] == b"clipboard-frame" for row in allowed.sent)
 
-    def test_the_relay_filters_every_enrolment_route(self):
-        """Both relay loops -- enrolled secret and pairing-code -- must filter.
+    def test_the_relay_send_path_consults_the_switch(self):
+        paused = SendingRuntime(["peer-1"], netpair_peers=["peer-1"])
+        assert paused._publish_relay(b"clipboard-frame") == []
+        assert paused.sent == []
 
-        They reach the same peer by different keys; leaving one unfiltered means
-        the switch works for a device paired one way and not the other, which is
-        exactly the kind of half-truth a user cannot diagnose.
-        """
-        source = (
-            Path(__file__).resolve().parents[2]
-            / "internal"
-            / "infrastructure"
-            / "runtime"
-            / "lan.py"
-        ).read_text(encoding="utf-8")
-        relay = source.index("def _publish_relay")
-        body = source[relay : source.index("def _relay_publish", relay)]
-        assert body.count("self.syncs_to(peer_id)") == 2, (
-            f"expected the switch on both relay routes, found "
-            f"{body.count('self.syncs_to(peer_id)')}"
-        )
+        allowed = SendingRuntime(netpair_peers=["peer-1"])
+        assert allowed._publish_relay(b"clipboard-frame") == []
+        assert [row[0] for row in allowed.sent] == ["peer-1"]
+        assert all(row[4] == b"clipboard-frame" for row in allowed.sent)
+
+    @pytest.mark.parametrize("route", ["lan", "netpair", "enrolled"])
+    def test_each_clipboard_route_respects_the_switch(self, route):
+        """LAN, pairing-code and enrolled-secret targets all honor a pause."""
+        peers = {
+            "lan": {"lan_peers": ["peer-1"]},
+            "netpair": {"netpair_peers": ["peer-1"]},
+            "enrolled": {"enrolled_peers": ["peer-1"]},
+        }
+        runtime = SendingRuntime(["peer-1"], **peers[route])
+        assert runtime._publish_relay(b"clipboard-frame") == []
+        assert runtime.sent == []
+
+        runtime.config.sync_paused_peers = []
+        assert runtime._publish_relay(b"clipboard-frame") == []
+        assert [row[0] for row in runtime.sent] == ["peer-1"]

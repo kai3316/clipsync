@@ -10,6 +10,7 @@ thread-ownership and lock-ordering cases live with the transport itself.
 
 import base64
 import hashlib
+import socket
 import tempfile
 import time
 import zipfile
@@ -28,7 +29,8 @@ from internal.clipboard.history_db import ClipboardHistoryDB as HistoryDB
 from internal.config.config import Config, PeerInfo
 from internal.infrastructure.runtime import lan
 from internal.infrastructure.runtime.lan import CLIP_FILE_WINDOW, LanRuntime
-from internal.protocol.codec import decode_message, encode_frame
+from internal.protocol.clipboard_limits import MIB, encoded_clipboard_limit
+from internal.protocol.codec import decode_message, encode_frame, encode_message
 from internal.security.encryption import EncryptionManager
 from internal.security.pairing import (
     PAIRING_STATUS_NONE,
@@ -39,6 +41,7 @@ from internal.sync.ai_config import PENDING_TTL
 from internal.sync.file_transfer import CHUNK_SIZE
 from internal.system import updater
 from internal.transport.connection import TransportManager
+from internal.transport.endpoints import normalize_endpoints
 from internal.transport.ids import peer_id_hash
 
 
@@ -72,6 +75,7 @@ class History:
 
     def add(self, content, **kwargs):
         self.items.append(deepcopy(content))
+        return f"history-{len(self.items)}"
 
 
 class Discovery:
@@ -81,6 +85,12 @@ class Discovery:
         self.renames = []
         self.scans = 0
         self.forgotten_peers = []
+        self.link_checker = None
+        self.endpoint_records = {}
+        self.clipboard_limits = {}
+
+    def set_link_checker(self, checker):
+        self.link_checker = checker
 
     def set_callbacks(self, found, lost):
         self.found, self.lost = found, lost
@@ -116,6 +126,7 @@ class Discovery:
             "arch": "x86_64",
             "app": "tauri",
             "name": "Local",
+            "max_clip": 10 * 1024 * 1024,
         }
 
     def start_browsing(self):
@@ -140,6 +151,13 @@ class Discovery:
         # comes back visible again, and the runtime's callers are the proof it
         # happens on the way in and on the way out.
         self.forgotten_peers.append(peer_id)
+        self.endpoint_records.pop(peer_id, None)
+
+    def get_peer_endpoints(self, peer_id):
+        return deepcopy(self.endpoint_records.get(peer_id, []))
+
+    def get_peer_clipboard_limit(self, peer_id):
+        return self.clipboard_limits.get(peer_id, 0)
 
     def _wake_recovery(self):
         pass
@@ -152,7 +170,9 @@ class Transport:
         self.broadcasts = []
         self.dials = []
         self.dialed_without_pairing = []
+        self.dialed_explicitly = []
         self.addresses = {}
+        self.endpoints = {}
         self.resolved = {}
         self.stop_result = True
         self.forgotten = []
@@ -160,6 +180,9 @@ class Transport:
         self.disconnected = []
         self.allowed = []
         self.reconnects = {}
+        self.send_result = True
+        self.unproved = set()
+        self.invalidated = []
 
     def set_on_peer_message(self, callback):
         self.message = callback
@@ -195,13 +218,24 @@ class Transport:
     def get_saved_address(self, pid):
         return self.addresses.get(pid)
 
-    def connect_to_peer(self, pid, name, address, port, no_auto_pairing=False):
+    def set_peer_endpoints(self, pid, endpoints):
+        self.endpoints[pid] = normalize_endpoints(endpoints)
+
+    def get_peer_endpoints(self, pid):
+        return deepcopy(self.endpoints.get(pid, []))
+
+    def connect_to_peer(self, pid, name, address, port, no_auto_pairing=False, *, explicit=True):
         self.dials.append((pid, name, address, port))
+        self.dialed_explicitly.append(explicit)
         # Recorded, not just accepted: the chat dial's own case turns on it, and
         # a stub that swallowed it would let the pairing offer come back
         # unnoticed.
         self.dialed_without_pairing.append(no_auto_pairing)
         self.addresses[pid] = (name, address, port)
+
+    def invalidate_peer(self, pid):
+        self.invalidated.append(pid)
+        self.connected.discard(pid)
 
     def disconnect_peer(self, pid, reject=False):
         self.disconnected.append((pid, reject))
@@ -211,6 +245,7 @@ class Transport:
         self.forgotten.append(pid)
         self.connected.discard(pid)
         self.addresses.pop(pid, None)
+        self.endpoints.pop(pid, None)
 
     def hold_peer(self, pid, seconds=180):
         """Temporary refusal, distinct from a permanent forget."""
@@ -219,16 +254,25 @@ class Transport:
 
     def forget_saved_address(self, pid, *, include_callback=True):
         self.addresses.pop(pid, None)
+        self.endpoints.pop(pid, None)
         return True
 
     def allow_peer(self, pid):
         self.allowed.append(pid)
 
     def send_to_peer(self, pid, data):
-        if pid not in self.connected:
+        if not self.send_result or pid not in self.connected:
             return False
         self.sent.append((pid, decode_message(data)))
         return True
+
+    def peer_identity_proved(self, pid):
+        return pid in self.connected and pid not in self.unproved
+
+    def send_pairing_to_peer(self, pid, data):
+        if not self.peer_identity_proved(pid):
+            return False
+        return self.send_to_peer(pid, data)
 
     def broadcast(self, data):
         self.broadcasts.append(decode_message(data))
@@ -264,7 +308,8 @@ def connect(pairing, transport, pid="remote"):
 
 
 @pytest.fixture
-def rig():
+def rig(tmp_path, monkeypatch):
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
     config = Config(
         device_id="local",
         device_name="Local",
@@ -317,10 +362,15 @@ def test_chat_invitation_takes_the_fingerprint_from_the_frame(rig):
     """
     runtime, pairing, transport, *_ = rig
     transport.connected.add("remote")
-    runtime._receive(frame(
-        "chat_invite", session_id="abcdef0123456789",
-        from_name="Remote", fingerprint_short="FORGED",
-    ), "remote")
+    runtime._receive(
+        frame(
+            "chat_invite",
+            session_id="abcdef0123456789",
+            from_name="Remote",
+            fingerprint_short="FORGED",
+        ),
+        "remote",
+    )
     session = runtime.chat_sessions()["sessions"][0]
     assert session["status"] == "active"
     assert session["fingerprint_short"] == "FORGED"
@@ -366,9 +416,13 @@ def test_chat_reveal_opens_the_folder_holding_a_saved_attachment(rig, monkeypatc
     runtime = rig[0]
     saved = tmp_path / "attachment.bin"
     saved.write_bytes(b"hello")
-    monkeypatch.setattr(runtime.chat, "get_messages", lambda session_id: [
-        {"transfer_id": "t1", "saved_path": str(saved)},
-    ])
+    monkeypatch.setattr(
+        runtime.chat,
+        "get_messages",
+        lambda session_id: [
+            {"transfer_id": "t1", "saved_path": str(saved)},
+        ],
+    )
     calls = []
     monkeypatch.setattr(
         file_manager,
@@ -390,9 +444,13 @@ def test_chat_reveal_refuses_a_transfer_that_has_no_saved_file(rig, monkeypatch,
     # A message that still carries the path of a file the user has since moved
     # away is the same answer: what is revealed comes from disk, not from the
     # message.
-    monkeypatch.setattr(runtime.chat, "get_messages", lambda session_id: [
-        {"transfer_id": "t1", "saved_path": str(tmp_path / "deleted.bin")},
-    ])
+    monkeypatch.setattr(
+        runtime.chat,
+        "get_messages",
+        lambda session_id: [
+            {"transfer_id": "t1", "saved_path": str(tmp_path / "deleted.bin")},
+        ],
+    )
     with pytest.raises(ApplicationError) as error:
         runtime.chat_reveal_file("session", "t1")
     assert error.value.code == "NOT_FOUND"
@@ -498,8 +556,12 @@ def test_chat_invite_to_a_never_handshaked_device_reaches_the_real_id(rig):
     pairing.remove_peer("remote")
     alias = peer_id_hash("remote")
     runtime._discovered[alias] = {
-        "name": "Remote", "address": "127.0.0.1", "port": 9999,
-        "version": "", "os": "", "arch": "",
+        "name": "Remote",
+        "address": "127.0.0.1",
+        "port": 9999,
+        "version": "",
+        "os": "",
+        "arch": "",
     }
 
     def dial(pid, name, address, port, **kwargs):
@@ -542,6 +604,7 @@ def test_a_chat_dial_does_not_offer_to_pair_but_an_ordinary_one_does(rig):
     transport.connected.discard("remote")
     runtime.connect_device("remote")
     assert transport.dialed_without_pairing == [True, False]
+    assert transport.dialed_explicitly == [False, True]
 
 
 def test_chat_invite_an_internet_only_peer_needs_no_lan_address(rig):
@@ -576,9 +639,10 @@ def test_chat_invite_an_unreachable_peer_is_reported(rig):
     # thread's own timeout rather than from this call's return.
     assert runtime.chat_invite("remote", "Remote") is None
     assert wait_until(
-        lambda: events_named(events, "chat.connect_timeout") == [
-            {"peer_id": "remote", "name": "Remote"}
-        ]
+        lambda: (
+            events_named(events, "chat.connect_timeout")
+            == [{"peer_id": "remote", "name": "Remote"}]
+        )
     ), events_named(events, "chat.connect_timeout")
 
 
@@ -598,6 +662,7 @@ def test_discovery_hash_resolution_and_only_paired_auto_connect(rig):
     assert len(transport.dials) == 1
     discovery.found(hashed, "Remote-ad", "127.0.0.2", 9999)
     assert len(transport.dials) == 2
+    assert transport.dialed_explicitly == [False, False]
     transport.connected.add("remote")
     discovery.lost(hashed)
     # A lapsed announcement is not a lost peer: the sighting goes, the link
@@ -1001,6 +1066,94 @@ def test_push_text_writes_clipboard_history_and_sends_once(rig):
     assert runtime.sync._monitor.suppress_until > time.time()
 
 
+def test_push_text_reports_when_no_route_accepted_the_clipboard(rig):
+    runtime, pairing, transport, _, clipboard, history, events, *_ = rig
+    connect(pairing, transport)
+    transport.send_result = False
+
+    assert runtime.push_text("hello") == {"ok": True, "len": 5, "sent": False}
+    assert [item.types[ContentType.TEXT] for item in clipboard.writes] == [b"hello"]
+    assert [item.types[ContentType.TEXT] for item in history.items] == [b"hello"]
+    assert runtime._last_error == "SEND_FAILED"
+    assert events_named(events, "runtime.error")[-1]["code"] == "SEND_FAILED"
+
+
+def test_push_text_accepts_a_relay_fallback_after_the_lan_send_fails(rig):
+    runtime, pairing, transport, *_ = rig
+    connect(pairing, transport)
+    transport.send_result = False
+    runtime.config.internet_sync_enabled = True
+    runtime.config.netpair_secrets["remote"] = "netpair-secret"
+    published = []
+
+    class Relay:
+        state = "online"
+
+        def publish(self, data, topic, key, qos=0):
+            published.append(decode_message(data))
+            return True
+
+    runtime.relay = Relay()
+    try:
+        assert runtime.push_text("hello")["sent"] is True
+    finally:
+        runtime.relay = None
+    assert [message.msg_type for message in published] == ["clipboard"]
+
+
+def test_lan_heartbeat_is_cleared_by_trusted_traffic_and_times_out(rig, monkeypatch):
+    runtime, pairing, transport, *_ = rig
+    connect(pairing, transport)
+    clock = {"now": 100.0}
+    monkeypatch.setattr(lan.time, "monotonic", lambda: clock["now"])
+    runtime._last_lan_heartbeat = clock["now"] - runtime.LAN_HEARTBEAT_INTERVAL
+
+    runtime._probe_lan_online()
+    first_ping = transport.sent[-1][1]
+    assert first_ping.msg_type == "device_ping"
+    runtime._receive(
+        frame(
+            "device_pong",
+            ping_id=first_ping._raw_payload["ping_id"],
+            ts=first_ping._raw_payload["ts"],
+        ),
+        "remote",
+    )
+    assert runtime._lan_heartbeats == {}
+
+    clock["now"] += runtime.LAN_HEARTBEAT_INTERVAL
+    runtime._probe_lan_online()
+    assert transport.sent[-1][1].msg_type == "device_ping"
+    clock["now"] += runtime.LAN_HEARTBEAT_TIMEOUT + 1
+    runtime._probe_lan_online()
+
+    assert transport.invalidated == ["remote"]
+    assert runtime._lan_heartbeats == {}
+
+
+def test_lan_heartbeat_does_not_probe_unpaired_peers(rig):
+    runtime, _pairing, transport, *_ = rig
+    transport.connected.add("remote")
+    runtime._last_lan_heartbeat = 0
+
+    runtime._probe_lan_online()
+
+    assert transport.sent == []
+    assert runtime._lan_heartbeats == {}
+
+
+def test_lan_heartbeat_replaces_a_link_that_refuses_the_probe(rig):
+    runtime, pairing, transport, *_ = rig
+    connect(pairing, transport)
+    transport.send_result = False
+    runtime._last_lan_heartbeat = 0
+
+    runtime._probe_lan_online()
+
+    assert transport.invalidated == ["remote"]
+    assert runtime._lan_heartbeats == {}
+
+
 def test_push_text_reports_a_refused_clipboard_write(rig):
     runtime, pairing, transport, _, clipboard, history, *_ = rig
     connect(pairing, transport)
@@ -1011,6 +1164,16 @@ def test_push_text_reports_a_refused_clipboard_write(rig):
     assert error.value.retryable
     assert history.items == []
     assert transport.sent == []
+
+
+def test_discovery_link_checker_resolves_hashed_peer_ids(rig):
+    runtime, pairing, transport, discovery, *_ = rig
+    connect(pairing, transport)
+    hashed = peer_id_hash("remote")
+
+    assert discovery.link_checker(hashed) is True
+    transport.connected.clear()
+    assert discovery.link_checker(hashed) is False
 
 
 def test_discovery_toggles_publish_the_resulting_state(rig):
@@ -1030,7 +1193,9 @@ def test_discovery_toggles_publish_the_resulting_state(rig):
     assert discovery.browsing and discovery.advertising
 
 
-def test_discovery_toggle_reports_when_the_state_did_not_change():
+def test_discovery_toggle_reports_when_the_state_did_not_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
+
     class StubbornDiscovery(Discovery):
         def start_browsing(self):
             pass
@@ -1097,9 +1262,43 @@ def test_two_sided_confirmation_sas_and_persisted_trust(rig):
     assert runtime.devices()["items"][0]["pairing_code"] == ""
 
 
+def test_an_unproved_connection_cannot_start_or_adopt_pairing(rig):
+    runtime, pairing, transport, *_ = rig
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+
+    runtime.start_pairing(peer_id_hash("remote"))
+    transport.message(frame("pairing_confirm"), "remote")
+
+    assert pairing.get_pending_pairings() == []
+    assert pairing.get_pairing_status("remote") == PAIRING_STATUS_NONE
+    assert not pairing.is_peer_paired("remote")
+
+
+def test_an_unproved_connection_cannot_send_or_accept_confirmation(rig):
+    runtime, pairing, transport, *_ = rig
+    code = pairing.generate_shared_pairing_code("remote")
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+
+    result = runtime.confirm_pairing("remote", code)
+    assert result == {"paired": False, "status": "pending"}
+    assert transport.sent == []
+    transport.message(frame("pairing_confirm"), "remote")
+    assert pairing.get_pairing_status("remote") == "pending"
+    assert not pairing.is_peer_paired("remote")
+
+    transport.unproved.clear()
+    assert runtime.confirm_pairing("remote", code)["status"] == "confirmed_waiting"
+    assert transport.sent[-1][1].msg_type == "pairing_confirm"
+    transport.message(frame("pairing_confirm"), "remote")
+    assert pairing.is_peer_paired("remote")
+
+
 def test_peer_first_and_bad_code_do_not_bypass_local_confirmation(rig):
     runtime, pairing, transport, *_ = rig
     code = pairing.generate_shared_pairing_code("remote")
+    transport.connected.add("remote")
     transport.message(frame("pairing_confirm"), "remote")
     assert not pairing.is_peer_paired("remote")
     assert runtime.confirm_pairing("remote", "wrong") == {
@@ -1184,6 +1383,7 @@ def test_expiry_before_remote_confirm_rolls_back_and_persists(rig):
         # Exercise rollback of legacy persisted half-trust as well.
         pairing._peers["remote"].paired = True
     runtime.config.peers["remote"].paired = True
+    transport.connected.add("remote")
     transport.message(frame("pairing_confirm"), "remote")
     assert not pairing.is_peer_paired("remote")
     assert not runtime.config.peers["remote"].paired
@@ -1439,6 +1639,89 @@ def test_forget_keeps_discovered_address_and_never_clobbers_archive(rig):
     ]
 
 
+def test_fresh_discovery_endpoints_replace_persisted_address_priority(rig):
+    runtime, pairing, transport, discovery, *_ = rig
+    alias = peer_id_hash("remote")
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    runtime.config.peers["remote"] = PeerInfo(
+        "remote",
+        "Remote",
+        last_ip="192.168.1.1",
+        last_port=45678,
+        endpoints=[{"address": "192.168.1.1", "port": 45678, "scope_id": None}],
+    )
+    runtime._restore_peers()
+    discovery.endpoint_records[alias] = [
+        {"address": "192.168.1.9", "port": 45678, "scope_id": None},
+        {"address": "2001:db8::9", "port": 45678, "scope_id": None},
+    ]
+
+    discovery.found(alias, "Remote", "192.168.1.9", 45678)
+    runtime._persist()
+
+    assert [endpoint.address for endpoint in transport.endpoints["remote"]] == [
+        "192.168.1.9",
+        "2001:db8::9",
+    ]
+    assert runtime.config.peers["remote"].last_ip == "192.168.1.9"
+    assert [endpoint["address"] for endpoint in runtime.config.peers["remote"].endpoints] == [
+        "192.168.1.9",
+        "2001:db8::9",
+        "192.168.1.1",
+    ]
+
+
+def test_manual_connect_restores_all_persisted_candidates(rig):
+    runtime, _, transport, *_ = rig
+    endpoints = [
+        {"address": "192.168.1.8", "port": 45678, "scope_id": None},
+        {"address": "2001:db8::8", "port": 45678, "scope_id": None},
+    ]
+    runtime.config.peers["remote"] = PeerInfo(
+        "remote", "Remote", last_ip="192.168.1.8", last_port=45678, endpoints=endpoints
+    )
+
+    runtime._restore_peers()
+    assert runtime.connect_device("remote") == {"accepted": True}
+
+    assert [endpoint.to_dict() for endpoint in transport.endpoints["remote"]] == endpoints
+    assert transport.dials[-1] == ("remote", "Remote", "192.168.1.8", 45678)
+
+
+def test_archive_and_restore_keep_fresh_candidates_ahead_of_saved_ones(rig):
+    runtime, pairing, transport, discovery, *_ = rig
+    alias = peer_id_hash("remote")
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    runtime.config.peers["remote"] = PeerInfo(
+        "remote",
+        "Remote",
+        last_ip="192.168.1.1",
+        last_port=45678,
+        endpoints=[{"address": "192.168.1.1", "port": 45678, "scope_id": None}],
+    )
+    runtime._restore_peers()
+    discovery.endpoint_records[alias] = [
+        {"address": "192.168.1.9", "port": 45678, "scope_id": None},
+        {"address": "2001:db8::9", "port": 45678, "scope_id": None},
+    ]
+    discovery.found(alias, "Remote", "192.168.1.9", 45678)
+
+    assert runtime.forget_device("remote") == {"forgotten": True}
+    archived = runtime.config.removed_peers["remote"]
+    assert [endpoint["address"] for endpoint in archived.endpoints] == [
+        "192.168.1.9",
+        "2001:db8::9",
+        "192.168.1.1",
+    ]
+    assert (archived.last_ip, archived.last_port) == ("192.168.1.9", 45678)
+    assert "remote" not in transport.endpoints
+
+    assert runtime.restore_device("remote") == {"restored": True}
+    assert [endpoint.to_dict() for endpoint in transport.endpoints["remote"]] == archived.endpoints
+    assert runtime.config.peers["remote"].endpoints == archived.endpoints
+    assert runtime.config.peers["remote"].paired is False
+
+
 def test_purge_drops_archive_and_persists(rig):
     runtime, pairing, transport, _, _, _, _, saves, _ = rig
     transport.connected.add("remote")
@@ -1468,24 +1751,40 @@ def test_manual_connect_and_disconnect_validate_known_devices(rig):
     assert "remote" not in transport.connected
 
 
-def test_manual_connect_dials_a_typed_address(rig, monkeypatch):
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("192.168.1.5", "192.168.1.5"),
+        ("2001:db8::5", "2001:db8::5"),
+        ("[2001:db8::5]", "2001:db8::5"),
+        ("fe80::5%7", "fe80::5%7"),
+    ],
+)
+def test_manual_connect_dials_a_typed_address(rig, monkeypatch, typed, expected):
     runtime, pairing, transport, *_ = rig
 
-    def connect(pid, name, address, port, no_auto_pairing=False):
+    def connect(pid, name, address, port, no_auto_pairing=False, *, explicit=True):
         transport.dials.append((pid, name, address, port))
+        transport.dialed_explicitly.append(explicit)
         transport.connected.add("manual-peer")
 
     monkeypatch.setattr(transport, "connect_to_peer", connect)
-    result = runtime.manual_connect("192.168.1.5", 19990)
+    result = runtime.manual_connect(typed, 19990)
     assert result == {
         "accepted": True,
         "device_id": "manual-peer",
-        "address": "192.168.1.5",
+        "address": expected,
         "port": 19990,
     }
-    assert transport.dials[-1][2:] == ("192.168.1.5", 19990)
+    assert transport.dials[-1][2:] == (expected, 19990)
+    assert transport.dialed_explicitly == [True]
 
-    for address, port in (("", 19990), ("192.168.1.5", 0), ("192.168.1.5", 70000)):
+    for address, port in (
+        ("", 19990),
+        ("192.168.1.5", 0),
+        ("192.168.1.5", 70000),
+        ("fe80::5%eth0", 19990),
+    ):
         with pytest.raises(ApplicationError) as caught:
             runtime.manual_connect(address, port)
         assert caught.value.code == "INVALID_ARGUMENT"
@@ -1538,11 +1837,15 @@ def test_app_filter_drops_before_history_and_network(rig):
 
 def test_transfer_snapshot_normalizes_progress_and_pause(rig, monkeypatch):
     runtime = rig[0]
-    monkeypatch.setattr(runtime.file_transfer, "get_transfers", lambda: [
-        {"transfer_id": "half", "state": "receiving", "progress": 0.5, "paused": True},
-        {"transfer_id": "request", "state": "pending", "progress": 0},
-        {"transfer_id": "overflow", "state": "sending", "progress": 1.2},
-    ])
+    monkeypatch.setattr(
+        runtime.file_transfer,
+        "get_transfers",
+        lambda: [
+            {"transfer_id": "half", "state": "receiving", "progress": 0.5, "paused": True},
+            {"transfer_id": "request", "state": "pending", "progress": 0},
+            {"transfer_id": "overflow", "state": "sending", "progress": 1.2},
+        ],
+    )
     rows = runtime.transfers()["active"]
     assert rows[0]["progress"] == 50
     assert rows[0]["status"] == "paused"
@@ -1587,11 +1890,15 @@ def test_an_offer_cut_for_the_relay_publishes_the_internet_route(rig):
 def test_cancel_all_cancels_every_active_row_through_the_single_row_path(rig, monkeypatch):
     runtime = rig[0]
     seen = []
-    monkeypatch.setattr(runtime.file_transfer, "get_transfers", lambda: [
-        {"transfer_id": "a", "direction": "down"},
-        {"transfer_id": "b", "direction": "up"},
-        {"transfer_id": ""},
-    ])
+    monkeypatch.setattr(
+        runtime.file_transfer,
+        "get_transfers",
+        lambda: [
+            {"transfer_id": "a", "direction": "down"},
+            {"transfer_id": "b", "direction": "up"},
+            {"transfer_id": ""},
+        ],
+    )
 
     def cancel(transfer_id, send_fn):
         seen.append(transfer_id)
@@ -1665,9 +1972,7 @@ def test_apply_encryption_rewires_transport_and_relay_channels(rig):
     relay = Relay()
     runtime.relay = relay
     try:
-        manager = EncryptionManager(
-            pairing.get_identity().fingerprint, password="Str0ng-Passw0rd!"
-        )
+        manager = EncryptionManager(pairing.get_identity().fingerprint, password="Str0ng-Passw0rd!")
         runtime.apply_encryption(manager)
         assert transport.encryption is manager
         assert relay.refreshes == 1
@@ -1903,7 +2208,8 @@ def test_sync_toggle_persists_and_validates(rig):
         runtime.set_sync_enabled("false")
 
 
-def test_saved_peer_reconnect_preserves_notes_and_pin():
+def test_saved_peer_reconnect_preserves_notes_and_pin(tmp_path, monkeypatch):
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
     pairing, remote = identity("local"), identity("remote")
     cfg = Config(device_id="local", encryption_enabled=False)
     cfg.peers["remote"] = PeerInfo(
@@ -1939,7 +2245,9 @@ def test_saved_peer_reconnect_preserves_notes_and_pin():
         assert runtime.stop()
 
 
-def test_partial_start_rolls_back_and_sanitizes_error():
+def test_partial_start_rolls_back_and_sanitizes_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
+
     class BrokenDiscovery(Discovery):
         def start(self):
             raise RuntimeError("private-path-or-password")
@@ -1966,7 +2274,14 @@ def test_partial_start_rolls_back_and_sanitizes_error():
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
-def test_real_loopback_two_sided_pairing_and_clipboard(tmp_path, monkeypatch, encrypted):
+@pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6])
+def test_real_loopback_two_sided_pairing_and_clipboard(tmp_path, monkeypatch, encrypted, family):
+    if family == socket.AF_INET6:
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            pytest.skip("IPv6 loopback is unavailable")
     monkeypatch.setattr(TransportManager, "_secure_scratch_dir", staticmethod(lambda: tmp_path))
     runtimes = []
 
@@ -1977,6 +2292,7 @@ def test_real_loopback_two_sided_pairing_and_clipboard(tmp_path, monkeypatch, en
             time.sleep(0.01)
 
     def make(pid):
+        monkeypatch.setenv("CLIPSYNC_CONFIG_DIR", str(tmp_path / pid))
         pairing = identity(pid)
         clipboard = Clipboard()
         runtime = LanRuntime(
@@ -2004,8 +2320,9 @@ def test_real_loopback_two_sided_pairing_and_clipboard(tmp_path, monkeypatch, en
     try:
         a, _ = make("a")
         b, clipboard = make("b")
+        address = "127.0.0.1" if family == socket.AF_INET else "::1"
         a.discovery.found(
-            peer_id_hash("b"), "B", "127.0.0.1", b.transport._server_sock.getsockname()[1]
+            peer_id_hash("b"), "B", address, b.transport._server_sock.getsockname()[1]
         )
         assert a.start_pairing(peer_id_hash("b"))["accepted"]
         wait(lambda: "b" in a.transport.get_connected_peers())
@@ -2022,6 +2339,22 @@ def test_real_loopback_two_sided_pairing_and_clipboard(tmp_path, monkeypatch, en
         a._background(a._on_local_sync, clip("loopback clipboard"))
         wait(lambda: bool(clipboard.writes))
         assert clipboard.writes[-1].types == {ContentType.TEXT: b"loopback clipboard"}
+
+        a.config.max_clipboard_sync_mb = 16
+        b.config.max_clipboard_sync_mb = 16
+        a.apply_settings({"max_clipboard_sync_mb": 16})
+        b.apply_settings({"max_clipboard_sync_mb": 16})
+        hashed_b = peer_id_hash("b")
+        a.discovery.clipboard_limits[hashed_b] = 16 * MIB
+        a.discovery.found(hashed_b, "B", address, b.transport._server_sock.getsockname()[1])
+        wait(lambda: a._peer_clipboard_limit("b") == 16 * MIB)
+        large_text = b"x" * (12 * MIB)
+        large = SyncMessage(
+            ClipboardContent({ContentType.TEXT: large_text}), "large-loopback", "forged-source"
+        )
+        a._background(a._on_local_sync, large)
+        wait(lambda: len(clipboard.writes) >= 2)
+        assert clipboard.writes[-1].types[ContentType.TEXT] == large_text
     finally:
         for runtime in runtimes:
             assert runtime.stop()
@@ -2049,13 +2382,28 @@ def test_save_failure_is_sanitized_and_peer_state_retried(rig):
     assert not runtime._persist_dirty
 
 
-def test_hash_alias_merge_preserves_metadata_without_promoting_trust():
+def test_hash_alias_merge_preserves_metadata_without_promoting_trust(tmp_path, monkeypatch):
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
     pairing, remote = identity("local"), identity("remote")
     cfg = Config(device_id="local", encryption_enabled=False)
     certificate = remote.get_identity().certificate_pem
-    cfg.peers["remote"] = PeerInfo("remote", "Remote", certificate, False)
+    cfg.peers["remote"] = PeerInfo(
+        "remote", "Remote", certificate, False, last_ip="192.168.1.8", last_port=45678
+    )
     alias = peer_id_hash("remote")
-    cfg.peers[alias] = PeerInfo(alias, "Remote", certificate, True, notes="alias note")
+    cfg.peers[alias] = PeerInfo(
+        alias,
+        "Remote",
+        certificate,
+        True,
+        notes="alias note",
+        last_ip="192.168.1.1",
+        last_port=45678,
+        endpoints=[
+            {"address": "192.168.1.1", "port": 45678, "scope_id": None},
+            {"address": "2001:db8::1", "port": 45678, "scope_id": None},
+        ],
+    )
     pairing.add_peer(alias, "Remote", certificate, True)
     runtime = LanRuntime(
         cfg,
@@ -2075,7 +2423,53 @@ def test_hash_alias_merge_preserves_metadata_without_promoting_trust():
         assert alias not in cfg.peers
         assert cfg.peers["remote"].notes == "alias note"
         assert not pairing.is_peer_paired("remote")
+        assert [endpoint["address"] for endpoint in cfg.peers["remote"].endpoints] == [
+            "192.168.1.8",
+            "192.168.1.1",
+            "2001:db8::1",
+        ]
+        assert [endpoint.address for endpoint in runtime.transport.endpoints["remote"]] == [
+            "192.168.1.8",
+            "192.168.1.1",
+            "2001:db8::1",
+        ]
         assert len(runtime.devices()["items"]) == 1
+    finally:
+        assert runtime.stop()
+
+
+def test_hash_alias_merge_moves_durable_deliveries_to_the_real_peer(tmp_path, monkeypatch):
+    pairing, remote = identity("local"), identity("remote")
+    cfg = Config(device_id="local", encryption_enabled=False)
+    certificate = remote.get_identity().certificate_pem
+    alias = peer_id_hash("remote")
+    cfg.peers["remote"] = PeerInfo("remote", "Remote", certificate, True)
+    cfg.peers[alias] = PeerInfo(alias, "Remote", certificate, True)
+    pairing.add_peer("remote", "Remote", certificate, True)
+    pairing.add_peer(alias, "Remote", certificate, True)
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
+    pending = lan.RelayDeliveryQueue(tmp_path / "relay_pending.json")
+    pending.enqueue(alias, "queued-before-merge", b"frame")
+
+    runtime = LanRuntime(
+        cfg,
+        pairing,
+        None,
+        History(),
+        EventJournal(),
+        lambda: None,
+        monitor=Monitor(),
+        reader=Clipboard(),
+        writer=Clipboard(),
+        discovery=Discovery(),
+        transport=Transport(),
+    )
+    try:
+        runtime.start()
+        assert alias not in cfg.peers
+        assert runtime.delivery_queue.counts() == {"remote": 1}
+        assert runtime.delivery_queue.get_frame("remote", "queued-before-merge") == b"frame"
+        assert lan.RelayDeliveryQueue(tmp_path / "relay_pending.json").counts() == {"remote": 1}
     finally:
         assert runtime.stop()
 
@@ -2144,10 +2538,12 @@ def test_device_probe_uses_relay_channel_for_internet_peers(rig):
         published.append((message.msg_type, topic))
         if message.msg_type == "device_ping":
             payload = message._raw_payload
-            runtime._receive_relay(encode_frame(
-                {"msg_type": "device_pong", "ping_id": payload["ping_id"], "ts": payload["ts"]},
-                source_device="remote",
-            ))
+            runtime._receive_relay(
+                encode_frame(
+                    {"msg_type": "device_pong", "ping_id": payload["ping_id"], "ts": payload["ts"]},
+                    source_device="remote",
+                )
+            )
         return True
 
     runtime.relay = type("Relay", (), {"publish": staticmethod(publish)})()
@@ -2267,8 +2663,12 @@ def test_a_reply_naming_our_device_re_keys_the_waiting_entry(rig):
 
         runtime._receive_relay(
             encode_frame(
-                {"msg_type": "netpair_hello", "peer_id": runtime.config.device_id,
-                 "device_name": "Generator"},
+                {
+                    "msg_type": "netpair_hello",
+                    "peer_id": runtime.config.device_id,
+                    "device_name": "Generator",
+                    "max_clip": 24 * MIB,
+                },
                 source_device="a1a2a3a4a5a6",
             ),
             netpair_topic(secret),
@@ -2286,6 +2686,7 @@ def test_a_reply_naming_our_device_re_keys_the_waiting_entry(rig):
     # its own hello.
     assert [message.msg_type for _, message in published] == ["netpair_hello"]
     assert events_named(events, "netpair.peer.changed")[0]["name"] == "Generator"
+    assert runtime._peer_clipboard_limit("a1a2a3a4a5a6") == 24 * MIB
 
 
 def test_relay_probe_requires_reachability_and_a_running_relay(rig):
@@ -2389,9 +2790,7 @@ def test_the_send_click_carries_the_cached_installer_it_kept(rig, monkeypatch, t
     transport.addresses["remote"] = ("Remote", "10.0.0.2", 1)
     monkeypatch.setattr(lan, "_local_platform", lambda: ("windows", "amd64"))
     dialled = []
-    monkeypatch.setattr(
-        runtime, "_connect_and_wait", lambda pid, **kw: dialled.append(pid) or pid
-    )
+    monkeypatch.setattr(runtime, "_connect_and_wait", lambda pid, **kw: dialled.append(pid) or pid)
 
     monkeypatch.setattr(updater, "get_cached_asset", lambda: None)
     with pytest.raises(ApplicationError) as refused:
@@ -2431,9 +2830,7 @@ def test_an_unpaired_peer_cannot_request_a_cached_update(rig, monkeypatch, tmp_p
     assert transport.sent == []
 
 
-def test_an_unpaired_peer_on_this_platform_is_served_the_cached_asset(
-    rig, monkeypatch, tmp_path
-):
+def test_an_unpaired_peer_on_this_platform_is_served_the_cached_asset(rig, monkeypatch, tmp_path):
     """The 免配对 half: the answer to an offer needs no pairing to be served."""
     runtime, _, transport, *_ = rig
     transport.connected.add("remote")
@@ -2497,9 +2894,7 @@ def test_a_request_from_another_platform_is_not_answered(rig, monkeypatch, tmp_p
     monkeypatch.setattr(updater, "get_cached_asset", lambda: str(asset))
     monkeypatch.setattr(lan, "_local_platform", lambda: ("windows", "amd64"))
 
-    transport.message(
-        frame("update_request", version="1.0.7", os="darwin", arch="arm64"), "remote"
-    )
+    transport.message(frame("update_request", version="1.0.7", os="darwin", arch="arm64"), "remote")
 
     assert transport.sent == []
 
@@ -2537,10 +2932,10 @@ def test_an_offer_from_an_older_or_other_platform_peer_is_refused_in_words(rig, 
     monkeypatch.setattr(lan, "__version__", "1.0.8")
 
     for payload, reason in (
-        ({"version": "1.0.7", "os": "windows", "arch": "amd64"}, "not_newer"),   # older
-        ({"version": "1.0.8", "os": "windows", "arch": "amd64"}, "not_newer"),   # same
+        ({"version": "1.0.7", "os": "windows", "arch": "amd64"}, "not_newer"),  # older
+        ({"version": "1.0.8", "os": "windows", "arch": "amd64"}, "not_newer"),  # same
         ({"version": "1.0.9", "os": "darwin", "arch": "arm64"}, "other_platform"),
-        ({"version": "1.0.9"}, "other_platform"),                                # says nothing
+        ({"version": "1.0.9"}, "other_platform"),  # says nothing
     ):
         transport.sent.clear()
         transport.message(frame("update_offer", has_asset=True, **payload), "remote")
@@ -2639,8 +3034,12 @@ def test_the_tick_asks_a_newer_peer_on_this_platform_without_a_click(rig, monkey
     transport.connected.add("remote")
     alias = peer_id_hash("remote")
     seen = {
-        "name": "Remote", "address": "127.0.0.1", "port": 9999,
-        "version": "1.0.17", "os": "windows", "arch": "amd64",
+        "name": "Remote",
+        "address": "127.0.0.1",
+        "port": 9999,
+        "version": "1.0.17",
+        "os": "windows",
+        "arch": "amd64",
     }
     runtime._discovered[alias] = dict(seen)
 
@@ -2677,8 +3076,12 @@ def test_the_tick_leaves_a_peer_it_cannot_be_updated_from_alone(rig, monkeypatch
     monkeypatch.setattr(lan, "__version__", "1.0.16")
     transport.connected.add("remote")
     runtime._discovered[peer_id_hash("remote")] = {
-        "name": "Remote", "address": "127.0.0.1", "port": 9999,
-        "os": "windows", "arch": "amd64", **seen,
+        "name": "Remote",
+        "address": "127.0.0.1",
+        "port": 9999,
+        "os": "windows",
+        "arch": "amd64",
+        **seen,
     }
 
     runtime._tick()
@@ -2700,8 +3103,12 @@ def test_the_auto_update_setting_stops_the_tick_asking(rig, monkeypatch):
     runtime.config.auto_update_check = False
     transport.connected.add("remote")
     runtime._discovered[peer_id_hash("remote")] = {
-        "name": "Remote", "address": "127.0.0.1", "port": 9999,
-        "version": "1.0.17", "os": "windows", "arch": "amd64",
+        "name": "Remote",
+        "address": "127.0.0.1",
+        "port": 9999,
+        "version": "1.0.17",
+        "os": "windows",
+        "arch": "amd64",
     }
 
     runtime._tick()
@@ -2727,8 +3134,12 @@ def test_a_device_row_says_when_this_build_could_update_it(rig, monkeypatch):
     monkeypatch.setattr(lan, "__version__", "1.0.16")
     alias = peer_id_hash("remote")
     seen = {
-        "name": "Remote", "address": "127.0.0.1", "port": 9999,
-        "version": "1.0.15", "os": "windows", "arch": "amd64",
+        "name": "Remote",
+        "address": "127.0.0.1",
+        "port": 9999,
+        "version": "1.0.15",
+        "os": "windows",
+        "arch": "amd64",
         # Which application the peer names is not asked about any more, so it
         # cannot change any answer below.
         "app": updater.running_shell(),
@@ -2885,9 +3296,7 @@ def test_a_peer_sent_update_signature_reaches_the_sink(rig, tmp_path):
     deadline = time.monotonic() + 3
     while not staged and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert staged == [
-        (str(tmp_path / "ClipSync_9.9.9_x64-setup.exe"), digest, "minisign-text")
-    ]
+    assert staged == [(str(tmp_path / "ClipSync_9.9.9_x64-setup.exe"), digest, "minisign-text")]
 
 
 def test_an_ordinary_received_file_never_reaches_the_update_sink(rig, tmp_path):
@@ -2910,9 +3319,7 @@ def test_an_ordinary_received_file_never_reaches_the_update_sink(rig, tmp_path):
         "remote",
     )
     # An ordinary file waits for the user; an update blob is auto-accepted.
-    runtime.file_transfer.accept_transfer(
-        "f1", lambda data: transport.send_to_peer("remote", data)
-    )
+    runtime.file_transfer.accept_transfer("f1", lambda data: transport.send_to_peer("remote", data))
     transport.message(
         frame(
             "file_chunk",
@@ -3009,7 +3416,8 @@ def test_send_files_names_one_peer_and_refuses_an_unreachable_one(rig, monkeypat
     runtime, _, transport, *_ = rig
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send: (started.append((path, send)), "tid")[1],
     )
     transport.connected.add("remote")
@@ -3035,7 +3443,8 @@ def test_send_files_resolves_a_hashed_peer_id(rig, monkeypatch):
     runtime, _, transport, *_ = rig
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send: (started.append((path, send)), "tid")[1],
     )
     transport.connected.add("remote")
@@ -3050,7 +3459,8 @@ def test_send_files_without_a_target_still_reaches_every_peer(rig, monkeypatch):
     runtime, _, transport, *_ = rig
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send: (started.append((path, send)), "tid")[1],
     )
     assert runtime.send_files(["/tmp/a.bin"]) == "tid"
@@ -3077,7 +3487,8 @@ def test_a_folder_send_archives_it_and_the_archive_outlives_the_transfer(
     (folder / "nested" / "b.txt").write_text("b", encoding="utf-8")
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send, **kwargs: (started.append(path), "tid")[1],
     )
     assert runtime.send_files([str(folder)], "remote") == "tid"
@@ -3105,7 +3516,8 @@ def test_several_picks_go_as_one_archive_and_one_transfer(rig, monkeypatch, tmp_
     second.write_text("b", encoding="utf-8")
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send, **kwargs: (started.append((path, kwargs)), "tid")[1],
     )
     assert runtime.send_files([str(first), str(second)], "remote") == "tid"
@@ -3138,9 +3550,7 @@ def test_a_folder_send_says_what_it_is_packing_before_it_starts(rig, monkeypatch
     folder.mkdir()
     (folder / "a.txt").write_text("a", encoding="utf-8")
     (folder / "b.txt").write_text("bb", encoding="utf-8")
-    monkeypatch.setattr(
-        runtime.file_transfer, "send_file", lambda path, send, **kwargs: "tid"
-    )
+    monkeypatch.setattr(runtime.file_transfer, "send_file", lambda path, send, **kwargs: "tid")
     assert runtime.send_files([str(folder)], "remote") == "tid"
     events = packing_events(journal)
     # The count and the size, before a byte of archive exists: this is the line
@@ -3193,7 +3603,8 @@ def test_a_pick_that_is_gone_between_the_pick_and_the_send_is_refused(rig, monke
     kept.write_text("a", encoding="utf-8")
     started = []
     monkeypatch.setattr(
-        runtime.file_transfer, "send_file",
+        runtime.file_transfer,
+        "send_file",
         lambda path, send: (started.append(path), "tid")[1],
     )
     with pytest.raises(ApplicationError) as refused:
@@ -3229,9 +3640,7 @@ def test_connect_and_disconnect_publish_presence_events(rig):
     pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
     transport.connected.add("remote")
     runtime._refresh()
-    assert events_named(events, "device.connected") == [
-        {"device_id": "remote", "name": "Remote"}
-    ]
+    assert events_named(events, "device.connected") == [{"device_id": "remote", "name": "Remote"}]
     # A refresh with nothing changed must not repeat the notice.
     runtime._refresh()
     assert len(events_named(events, "device.connected")) == 1
@@ -3264,13 +3673,15 @@ def test_connecting_to_a_peer_that_is_nowhere_publishes_the_reason(rig):
     runtime.config.peers["remote"] = PeerInfo(device_id="remote", device_name="Renamed")
     assert runtime.connect_device("remote") == {"accepted": False}
     assert events_named(events, "device.connection_unreachable")[-1] == {
-        "device_id": "remote", "name": "Renamed"
+        "device_id": "remote",
+        "name": "Renamed",
     }
 
     # A peer nobody has a name for is still reported, just without one.
     assert runtime.connect_device("ghost") == {"accepted": False}
     assert events_named(events, "device.connection_unreachable")[-1] == {
-        "device_id": "ghost", "name": ""
+        "device_id": "ghost",
+        "name": "",
     }
 
     # A dial that starts is a plain success — nothing to explain.
@@ -3322,7 +3733,8 @@ def test_a_resolved_pairing_is_published_with_its_status(rig):
     # The peer confirms: the same event carries the paired status.
     runtime._receive(frame("pairing_confirm"), "remote")
     assert events_named(events, "pairing.resolved")[-1] == {
-        "device_id": "remote", "status": "paired"
+        "device_id": "remote",
+        "status": "paired",
     }
 
     # Rejecting from either side settles it as well, with no status.
@@ -3351,9 +3763,7 @@ def test_a_chat_invite_settles_the_pairing_prompt_it_suppressed(rig):
     )
 
     assert events_named(events, "pairing.request") == []
-    assert events_named(events, "pairing.resolved") == [
-        {"device_id": "remote", "status": ""}
-    ]
+    assert events_named(events, "pairing.resolved") == [{"device_id": "remote", "status": ""}]
 
 
 def test_pairing_notice_waits_for_the_chat_invite_window(rig):
@@ -3369,10 +3779,15 @@ def test_pairing_notice_waits_for_the_chat_invite_window(rig):
 def test_chat_peer_never_gets_a_pairing_notice(rig):
     runtime, pairing, transport, _, _, _, events, *_ = rig
     transport.connected.add("remote")
-    runtime._receive(frame(
-        "chat_invite", session_id="abcdef0123456789",
-        from_name="Remote", fingerprint_short="FORGED",
-    ), "remote")
+    runtime._receive(
+        frame(
+            "chat_invite",
+            session_id="abcdef0123456789",
+            from_name="Remote",
+            fingerprint_short="FORGED",
+        ),
+        "remote",
+    )
     pairing.generate_shared_pairing_code("remote")
     runtime._refresh()
     runtime._refresh()
@@ -3439,9 +3854,7 @@ def test_a_received_file_beeps_but_a_peer_update_blob_does_not(rig, tmp_path, mo
         ),
         "remote",
     )
-    runtime.file_transfer.accept_transfer(
-        "f1", lambda data: transport.send_to_peer("remote", data)
-    )
+    runtime.file_transfer.accept_transfer("f1", lambda data: transport.send_to_peer("remote", data))
     transport.message(
         frame(
             "file_chunk",
@@ -3589,9 +4002,7 @@ def _pullable(rig, tmp_path, content, name="h.db"):
 
 
 def _ask(runtime, transport, entry, via_relay=False):
-    runtime._receive(
-        frame("clip_file_request", entry=entry), "remote", via_relay=via_relay
-    )
+    runtime._receive(frame("clip_file_request", entry=entry), "remote", via_relay=via_relay)
 
 
 def _file_requests(transport):
@@ -4037,9 +4448,7 @@ def test_the_automatic_check_announces_an_update_without_downloading_it():
     from internal.system import update_service
 
     source = inspect.getsource(update_service.UpdateService._auto_check_worker)
-    assert "self.start_download()" not in source, (
-        "the automatic check downloads by itself again"
-    )
+    assert "self.start_download()" not in source, "the automatic check downloads by itself again"
     assert "self._notify_available(result)" in source, (
         "the automatic check must still announce what it found"
     )
@@ -4228,8 +4637,10 @@ def test_a_conversation_the_peer_started_is_named_the_way_this_machine_names_it(
 
     runtime._receive(
         frame(
-            "chat_invite", session_id="abcdef0123456789",
-            from_name=REPORTED_OWN_NAME, fingerprint_short="FP",
+            "chat_invite",
+            session_id="abcdef0123456789",
+            from_name=REPORTED_OWN_NAME,
+            fingerprint_short="FP",
         ),
         REPORTED_PEER,
     )
@@ -4255,8 +4666,10 @@ def test_a_peer_this_machine_has_no_name_for_keeps_the_one_it_gave(rig):
 
     runtime._receive(
         frame(
-            "chat_invite", session_id="abcdef0123456789",
-            from_name=REPORTED_OWN_NAME, fingerprint_short="FP",
+            "chat_invite",
+            session_id="abcdef0123456789",
+            from_name=REPORTED_OWN_NAME,
+            fingerprint_short="FP",
         ),
         REPORTED_PEER,
     )
@@ -4281,9 +4694,7 @@ def _code_paired(runtime, transport, pid="remote"):
     """*pid* paired by code, and not on the local link."""
     runtime.config.netpair_secrets = {pid: "s3cret"}
     runtime.config.internet_sync_enabled = True
-    runtime.config.peers[pid] = PeerInfo(
-        device_id=pid, device_name="Kais-MacBook", paired=False
-    )
+    runtime.config.peers[pid] = PeerInfo(device_id=pid, device_name="Kais-MacBook", paired=False)
     transport.connected.discard(pid)
 
 
@@ -4482,9 +4893,7 @@ def test_the_sender_hands_the_click_token_back_on_the_transfer_it_starts(rig, tm
     payload.write_text("hello", encoding="utf-8")
     runtime, transport, entry = _pullable(rig, tmp_path, _file_row(str(payload)))
 
-    runtime._receive(
-        frame("clip_file_request", entry=entry, request_id="tok-123"), "remote"
-    )
+    runtime._receive(frame("clip_file_request", entry=entry, request_id="tok-123"), "remote")
 
     assert [req["request_id"] for req in _file_requests(transport)] == ["tok-123"]
 
@@ -4552,7 +4961,15 @@ def test_a_re_announcement_of_the_same_version_is_not_a_list_change(rig):
     transport.resolved[hashed] = "remote"
 
     sighting = (
-        hashed, "Kais-MacBook", "127.0.0.1", 9999, "1.0.70", "darwin", "arm64", "tauri", True
+        hashed,
+        "Kais-MacBook",
+        "127.0.0.1",
+        9999,
+        "1.0.70",
+        "darwin",
+        "arm64",
+        "tauri",
+        True,
     )
     discovery.found(*sighting)
     runtime._refresh()
@@ -4575,8 +4992,14 @@ def test_a_re_announcement_of_the_same_version_is_not_a_list_change(rig):
 def _sighting(runtime, pid, version):
     """Put a peer's mDNS sighting on record the way the browser path does."""
     runtime._discovered[pid] = {
-        "name": "Remote", "named": True, "address": "127.0.0.1", "port": 9999,
-        "version": version, "os": "windows", "arch": "x86_64", "app": "tauri",
+        "name": "Remote",
+        "named": True,
+        "address": "127.0.0.1",
+        "port": 9999,
+        "version": version,
+        "os": "windows",
+        "arch": "x86_64",
+        "app": "tauri",
     }
     # The two halves `_on_peer_found` writes: the row, and when it was heard.
     runtime._sighted_at[pid] = time.monotonic()
@@ -4584,8 +5007,11 @@ def _sighting(runtime, pid, version):
 
 def _facts(version="1.0.70", os_name="darwin", arch="arm64"):
     return {
-        "version": version, "os": os_name, "arch": arch,
-        "app": "tauri", "name": "Remote",
+        "version": version,
+        "os": os_name,
+        "arch": arch,
+        "app": "tauri",
+        "name": "Remote",
     }
 
 
@@ -4594,9 +5020,7 @@ def _row(runtime, pid):
 
 
 def _answer(runtime, pid, facts, ping_id="p1"):
-    runtime._handle_device_probe(
-        "device_pong", {"ping_id": ping_id, "facts": facts}, pid, False
-    )
+    runtime._handle_device_probe("device_pong", {"ping_id": ping_id, "facts": facts}, pid, False)
 
 
 def test_a_pong_carries_what_the_device_is(rig):
@@ -4613,8 +5037,116 @@ def test_a_pong_carries_what_the_device_is(rig):
     # One definition for the two places this device says what it is: the record
     # and the answer can never be spelled differently.
     assert facts == runtime.discovery.advertised_facts()
-    assert set(facts) == {"version", "os", "arch", "app", "name"}
+    assert set(facts) == {"version", "os", "arch", "app", "name", "max_clip"}
+    assert facts["max_clip"] == 10 * 1024 * 1024
     assert facts["version"], "an empty version would be worse than none"
+
+
+def test_clipboard_limit_rejects_oversized_local_content_before_encoding(rig, monkeypatch):
+    runtime, _, transport, _, _, _, events, *_ = rig
+    runtime.config.max_clipboard_sync_mb = 1
+
+    def unexpected_encode(_message):
+        pytest.fail("an oversized clipboard must be rejected before encoding")
+
+    monkeypatch.setattr(lan, "encode_message_ex", unexpected_encode)
+    assert runtime._on_local_sync(clip("x" * (MIB + 1))) is False
+    assert events_named(events, "runtime.error")[-1]["code"] == "CLIPBOARD_TOO_LARGE"
+    assert transport.sent == []
+    assert runtime.delivery_queue.total_count() == 0
+
+
+def test_incoming_decode_limit_follows_the_local_setting(rig):
+    runtime = rig[0]
+    message = clip("x" * (12 * MIB), "large-incoming")
+    frame = encode_message(message)
+    assert runtime._decode_incoming_frame(frame) is None
+
+    runtime.config.max_clipboard_sync_mb = 16
+    decoded = runtime._decode_incoming_frame(frame)
+    assert decoded is not None
+    assert decoded.content.types[ContentType.TEXT] == b"x" * (12 * MIB)
+
+
+def test_mdns_clipboard_limit_is_mapped_to_the_real_peer_id(rig):
+    runtime, _, _, discovery, *_ = rig
+    hashed = peer_id_hash("remote")
+    discovery.clipboard_limits[hashed] = 24 * MIB
+
+    runtime._peer_found(hashed, "Remote", "192.168.1.8", 45678)
+
+    assert runtime._peer_clipboard_limit(hashed) == 24 * MIB
+    assert runtime._peer_clipboard_limit("remote") == 24 * MIB
+
+
+def test_pong_advertises_the_live_limit_and_old_answers_fall_back(rig):
+    runtime, pairing, transport, *_ = rig
+    runtime.config.max_clipboard_sync_mb = 24
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+
+    runtime._receive(frame("device_ping", ping_id="limits", ts=1.0), "remote")
+    pong = transport.sent[-1][1]
+    assert pong._raw_payload["facts"]["max_clip"] == 24 * MIB
+
+    runtime._note_answer("remote", {"max_clip": 12 * MIB}, "answer-new")
+    assert runtime._peer_clipboard_limit("remote") == 12 * MIB
+    runtime._note_answer("remote", {}, "answer-old")
+    assert runtime._peer_clipboard_limit("remote") == 10 * MIB
+
+
+def test_lowering_the_limit_hot_updates_reassembly_and_advertising(rig, monkeypatch):
+    runtime, _, _, discovery, *_ = rig
+    refreshes = []
+    monkeypatch.setattr(
+        discovery, "refresh_advertisement", lambda: refreshes.append(True), raising=False
+    )
+    monkeypatch.setattr(runtime.internet_pairing, "rehello_peers", lambda: refreshes.append(True))
+    runtime.config.max_clipboard_sync_mb = 64
+    runtime._clip_chunks.set_max_bytes(encoded_clipboard_limit(64 * MIB))
+    assert (
+        runtime._clip_chunks.add(
+            "cl" + "0" * 30,
+            0,
+            2,
+            b"x" * (2 * MIB),
+            "remote",
+        )
+        is None
+    )
+
+    runtime.config.max_clipboard_sync_mb = 1
+    runtime.relay = object()
+    try:
+        runtime.apply_settings({"max_clipboard_sync_mb": 1})
+    finally:
+        runtime.relay = None
+
+    assert runtime._clip_chunks.pending_count() == 0
+    assert refreshes == [True, True]
+
+
+@pytest.mark.parametrize("lowered_side", ["local", "peer"])
+def test_queued_frames_are_rechecked_against_both_limits_before_retry(rig, lowered_side):
+    runtime, pairing, transport, *_ = rig
+    connect(pairing, transport)
+    runtime.config.max_clipboard_sync_mb = 16
+    runtime._note_clipboard_limit("remote", 16 * MIB)
+    transport.send_result = False
+
+    assert runtime._on_local_sync(clip("x" * (12 * MIB), "queued-large")) is False
+    assert runtime.delivery_queue.has("remote", "queued-large")
+    before = dict(runtime.delivery_queue.items("remote")[0][1])["retries"]
+    sent_before = len(transport.sent)
+    if lowered_side == "local":
+        runtime.config.max_clipboard_sync_mb = 1
+    else:
+        runtime._note_clipboard_limit("remote", 10 * MIB)
+
+    runtime.delivery.retry_peer("remote", force=True)
+
+    assert len(transport.sent) == sent_before
+    assert dict(runtime.delivery_queue.items("remote")[0][1])["retries"] == before
 
 
 def test_an_answer_updates_the_row_without_waiting_for_a_broadcast(rig):
@@ -4766,14 +5298,16 @@ def test_a_relay_answer_sets_the_facts_for_an_internet_peer(rig):
         message = decode_message(frame_bytes)
         published.append(message.msg_type)
         if message.msg_type == "device_ping":
-            runtime._receive_relay(encode_frame(
-                {
-                    "msg_type": "device_pong",
-                    "ping_id": message._raw_payload["ping_id"],
-                    "facts": _facts("1.0.70"),
-                },
-                source_device="remote",
-            ))
+            runtime._receive_relay(
+                encode_frame(
+                    {
+                        "msg_type": "device_pong",
+                        "ping_id": message._raw_payload["ping_id"],
+                        "facts": _facts("1.0.70"),
+                    },
+                    source_device="remote",
+                )
+            )
         return True
 
     runtime.relay = type("Relay", (), {"publish": staticmethod(publish)})()
@@ -4975,6 +5509,41 @@ def test_a_large_clip_is_cut_into_lan_chunks_instead_of_refused(rig):
     kinds = [message.msg_type for _, message in transport.sent]
     assert kinds and set(kinds) == {"file_chunk"}
     assert len(transport.sent) > 1
+
+
+def test_lan_clipboard_chunk_gaps_are_requested_over_the_lan(rig):
+    from internal.transport.relay_chunks import mint_clip_transfer_id
+
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+    runtime.CLIP_CHUNK_STALL_GRACE = 0
+    transfer_id = mint_clip_transfer_id()
+    runtime._clip_chunks.add(transfer_id, 0, 2, b"first", "remote")
+
+    runtime._sweep_clip_chunks()
+
+    request = transport.sent[-1][1]
+    assert request.msg_type == "file_chunk_ack"
+    assert request._raw_payload["transfer_id"] == transfer_id
+    assert request._raw_payload["missing_chunks"] == [1]
+
+
+def test_lan_clipboard_chunk_resends_use_the_lan_route(rig):
+    from internal.transport.relay_chunks import mint_clip_transfer_id, split_frame
+
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+    transfer_id = mint_clip_transfer_id()
+    runtime._clip_sends.remember(transfer_id, "remote", split_frame(b"abcdef", 3, transfer_id))
+
+    runtime._resend_clip_chunks({"transfer_id": transfer_id, "missing_chunks": [1]}, "remote")
+
+    assert len(transport.sent) == 1
+    chunk = transport.sent[0][1]
+    assert chunk.msg_type == "file_chunk"
+    assert chunk._raw_payload["chunk_index"] == 1
 
 
 def test_a_download_refusal_reaches_an_internet_only_peer(rig):
@@ -5238,9 +5807,7 @@ def test_an_arriving_file_offer_is_not_fetched(paste_rig):
     from internal.clipboard import file_ref
 
     offer = file_ref.offer("h-1", _offer_files("a.txt"))
-    content = ClipboardContent(
-        types={ContentType.FILE_REMOTE: offer}, source_device="remote"
-    )
+    content = ClipboardContent(types={ContentType.FILE_REMOTE: offer}, source_device="remote")
     transport.message(
         decode_message(encode_message(SyncMessage(content, "m-1", "remote"))), "remote"
     )
@@ -5661,4 +6228,3 @@ def test_a_lowered_file_limit_applies_to_the_next_transfer(paste_rig):
     runtime.config.max_file_mb = 1
     runtime.apply_settings({"max_file_mb": 1})
     assert runtime.file_transfer.max_file_bytes() == 1024 * 1024
-

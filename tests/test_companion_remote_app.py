@@ -234,3 +234,37 @@ def test_stopping_the_companion_keeps_the_remote_tunnel_for_a_useful_answer():
     app.config.companion_remote_enabled = False
     assert app._stop_companion() is True
     assert tunnel.stopped is True
+
+
+def test_application_close_releases_the_tunnel_even_when_remote_is_enabled():
+    """Manual stops keep the 503 tunnel; process exit must not leave it connected."""
+    app = application()
+    app.updates = SimpleNamespace(stop=lambda: None)
+    app._repository = None
+    app.history = None
+    app.favorites = None
+    app._cancel_deferred = lambda: None
+    tunnel = _RecordingTunnel()
+    app.companion_tunnel = tunnel
+    app._tunnel_signature = "active-settings"
+    delivered = []
+    unsubscribe = app.events.subscribe(lambda name, data: delivered.append((name, data)))
+    unsubscribed = []
+
+    def stop_listening():
+        unsubscribed.append(True)
+        unsubscribe()
+
+    app._tunnel_unsubscribe = stop_listening
+    assert app.config.companion_remote_enabled is True
+
+    app._close()
+
+    assert tunnel.stopped is True
+    assert unsubscribed == [True]
+    assert app.companion_tunnel is None
+    assert app._tunnel_unsubscribe is None
+    assert app._tunnel_signature is None
+    assert app._health == "stopped"
+    app.events.publish("after.close", {})
+    assert delivered == []

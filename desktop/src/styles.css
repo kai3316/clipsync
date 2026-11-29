@@ -131,7 +131,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; }
 button, input, select, textarea { font: inherit; color: inherit; }
-button { cursor: pointer; background: transparent; border: 1px solid var(--line); border-radius: var(--radius); min-height: var(--control); padding: 8px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+button { cursor: pointer; background: transparent; border: 1px solid var(--line); border-radius: var(--radius); min-height: var(--control); padding: 8px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease; }
 button:hover:not(:disabled) { background: var(--surface); }
 /* A disabled control still has to be readable.  At 45% over the page its label
    fell to about 2:1 — below the 3:1 a large glyph needs and nowhere near the
@@ -145,8 +145,7 @@ button:disabled svg { opacity: .55; }
    more specific than the one above; disabled, they go grey like the rest rather
    than staying red or accent-filled while unclickable. */
 button.primary:disabled, button.danger:disabled, button.danger-outline:disabled { color: var(--muted); background: transparent; border-color: var(--line); }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 /* The browser's own margins belong to a document, and this is not one: every
    block in the window is placed by a grid's gap or by a rule, and an inherited
    1em above and below a heading is a number no rule in this file knows about.
@@ -547,7 +546,14 @@ input[type="checkbox"] { width: 16px; height: 16px; flex-shrink: 0; accent-color
 .empty p { max-width: 350px; line-height: 1.6; }
 /* The next step, when there is one.  A placeholder that only names the state
    leaves a first run to work out how the page fills. */
+.empty--loading { color: var(--muted); }
+.empty--loading > svg { color: var(--accent-text); }
+.empty--loading h2 { font-weight: 550; }
 .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
+@media (pointer: coarse) {
+  button, .text-button, .icon-button { min-width: 44px; min-height: 44px; }
+  input[type="checkbox"] { width: 20px; height: 20px; }
+}
 .pagination { padding: 18px var(--page-gutter); display: flex; justify-content: flex-end; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 /* Except inside a list that carries the gutter itself, where the strip is the
    last row of that list rather than another band of the page: the favorites
@@ -582,7 +588,7 @@ input[type="checkbox"] { width: 16px; height: 16px; flex-shrink: 0; accent-color
  * the reader's paste is happening later than their click, and the row it came
  * from may be a page away.  The bar is one line — what, how far, how fast, how
  * long — with the one action that ends it. */
-.paste-fetch { position: fixed; left: 0; right: 0; bottom: 40px; z-index: 120; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px var(--page-gutter); background: var(--raised); border-top: 1px solid var(--line); box-shadow: var(--shadow-soft); color: var(--muted); font-size: 12px; }
+.paste-fetch { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 120; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px var(--page-gutter); background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow); color: var(--muted); font-size: 12px; }
 .paste-fetch-name { min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; font-weight: 550; }
 .paste-fetch-progress { flex: 1 1 160px; min-width: 120px; height: 8px; accent-color: var(--accent); }
 .paste-fetch-percent { color: var(--accent-text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -1233,7 +1239,9 @@ button.danger-outline:hover:not(:disabled),
 .selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .selection-bar > span { font-variant-numeric: tabular-nums; }
 .selection-bar button { font-size: 12px; padding: 3px 10px; }
-.row-step { display: flex; flex-direction: column; gap: 2px; }
+.row-step { display: flex; flex-direction: column; gap: 2px; opacity: 0; }
+.favorite-row:hover .row-step, .row-step:focus-within { opacity: 1; }
+@media (hover: none), (pointer: coarse) { .row-step { opacity: 1; } }
 .favorite-summary { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .favorite-thumb {
   width: 54px;
@@ -1318,7 +1326,7 @@ button.danger-outline:hover:not(:disabled),
    a full-width row that can be scanned down the rail. */
 .settings-nav-group { display: grid; gap: 2px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--line); }
 .settings-nav-group:first-child { padding-top: 0; border-top: 0; }
-.settings-nav-label { margin: 0 0 5px 9px; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: var(--fg); }
+.settings-nav-label { margin: 0 0 5px 9px; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); }
 .settings-nav-label.dimmed { opacity: 0.5; }
 .settings-nav-group button { width: 100%; justify-content: flex-start; text-align: left; padding: 7px 9px; border: 1px solid transparent; border-radius: 8px; }
 .settings-nav-group button:hover:not(:disabled) { border-color: var(--line); background: var(--surface); }
@@ -1696,7 +1704,7 @@ button.danger-outline:hover:not(:disabled),
 /* A copy button inside a line of text: it belongs to the string beside it, so it
    is the size of that string's glyphs and takes no room of its own. */
 .icon-button--inline { display: inline-flex; vertical-align: -2px; margin-left: 4px; padding: 1px; width: auto; height: auto; color: var(--muted); }
-.icon-button--inline:hover { color: var(--fg, var(--accent-text)); }
+.icon-button--inline:hover { color: var(--accent-text); }
 .peer-id { word-break: break-all; }
 /* Rows whose status is a memory rather than a reading: dimmed, because the
    chips inside them still say 在线 and must not read as live. */
@@ -2219,8 +2227,8 @@ button.danger-outline:hover:not(:disabled),
    rule above is about an icon, and a row of words with no edge reads as text
    rather than as the question's two answers. */
 .notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-.notice-actions button { border: 1px solid var(--line); padding: 4px 12px; border-radius: var(--radius-md); background: var(--surface); }
-.notice-actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.notice-actions button { border: 1px solid var(--line); padding: 6px 12px; border-radius: var(--radius); background: var(--surface); }
+.notice-actions button.primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* A toast arrives on its own — nothing the user just clicked explains it — so
    it fades in rather than appearing mid-sentence. */
@@ -2628,7 +2636,7 @@ button.danger-outline:hover:not(:disabled),
 .editor-advanced > summary { cursor: pointer; font-size: 13px; color: var(--muted); list-style: none; }
 .editor-advanced > summary::before { content: "▸ "; }
 .editor-advanced[open] > summary::before { content: "▾ "; }
-.editor-advanced > summary:hover { color: var(--text); }
+.editor-advanced > summary:hover { color: var(--accent-text); }
 .editor-advanced > summary:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; border-radius: 4px; }
 /* A failed transfer's account of itself, behind 详情.  Across both columns of
    the row's grid: it is about the record, not about one cell in it, and five
@@ -2775,7 +2783,7 @@ button.danger-outline:hover:not(:disabled),
   border-radius: 16px;
   text-align: left;
 }
-.onboarding-brand { display: inline-flex; align-items: center; gap: 9px; color: var(--text); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+.onboarding-brand { display: inline-flex; align-items: center; gap: 9px; color: inherit; font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
 .onboarding-brand img { width: 28px; height: 28px; border-radius: 7px; }
 .onboarding-kicker { margin: 18px 0 4px; color: var(--accent-text); font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
 .modal.onboarding h2 { margin: 0 0 6px; font-size: clamp(24px, 4vw, 30px); letter-spacing: -.02em; }
@@ -2789,7 +2797,7 @@ button.danger-outline:hover:not(:disabled),
 .onboarding-language {
   position: relative; display: flex; align-items: center; justify-content: space-between; gap: 8px;
   min-height: 62px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 10px;
-  background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+  background: var(--surface); color: inherit; font: inherit; text-align: left; cursor: pointer;
 }
 .onboarding-language:hover, .onboarding-language:focus-visible { border-color: var(--accent); }
 .onboarding-language.selected { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent) inset; }
@@ -2801,7 +2809,7 @@ button.danger-outline:hover:not(:disabled),
 .onboarding-theme {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px;
   padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px;
-  background: transparent; color: var(--text); font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+  background: transparent; color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer;
 }
 .onboarding-theme:hover, .onboarding-theme:focus-visible { border-color: var(--accent); }
 .onboarding-theme.selected { border-color: var(--accent); background: var(--accent-soft); }
