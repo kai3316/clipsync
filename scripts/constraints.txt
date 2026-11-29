@@ -18,7 +18,14 @@
 #   python -m pip freeze | findstr /i "zeroconf ifaddr cryptography pillow qrcode certifi paho pytest ruff pyinstaller"
 zeroconf==0.154.0
 ifaddr==0.2.0
-cryptography==50.0.2
+# cryptography 50's macOS x86_64 wheel is linked against an OpenSSL that has
+# _SSL_get0_group_name.  The Python 3.12 runtime the macos-15-intel runner ships
+# does not, and the sidecar PyInstaller packages that libssl beside it -- the
+# bundled sidecar then dies at import time with "Symbol not found:
+# _SSL_get0_group_name", which the macOS bundle smoke test catches.  This is the
+# last version every CI leg can load; the arm64 and Linux/Windows legs are fine
+# either way.
+cryptography==46.0.5
 Pillow==13.0.0
 qrcode==8.2
 certifi==2026.11.20
