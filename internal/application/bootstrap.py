@@ -1795,6 +1795,12 @@ class SidecarApplication:
         """
         password = special.get("password")
         clearing = bool(special.get("clear_password"))
+        if (password or clearing) and self.identity is None:
+            # Locked (or not yet opened): the rows on disk are under the old
+            # password's key and there is no live repository to re-key.  Letting
+            # the change through would silently rewrite the config while the
+            # history stayed on the old key.
+            raise ApplicationError("APP_LOCKED", "Unlock ClipSync before changing the password")
         if password:
             self.config.encryption_enabled = True
             self.config.encryption_password = password
@@ -1838,10 +1844,32 @@ class SidecarApplication:
             encryption = EncryptionManager(fingerprint, password=cfg.encryption_password)
         else:
             encryption = None
+        # The history's rows are under the old key until they are moved.  Re-key
+        # them before the new password reaches the disk: a launch after a saved
+        # change derives the new key, and rows still under the old one would fail
+        # their GCM tag and read back as ciphertext for good.
+        previous = self.identity.encryption
+        repository = self._repository
+        if repository is not None:
+            try:
+                repository.rekey(encryption)
+            except Exception as exc:
+                raise ApplicationError(
+                    "SAVE_FAILED",
+                    "Could not re-encrypt the history under the new key",
+                    retryable=True,
+                ) from exc
         self.identity.encryption = encryption
         try:
             save(cfg, encryption)
         except Exception as exc:
+            # The rows already moved to the new key; put them back so the
+            # database and the config on disk still agree on one key.
+            if repository is not None:
+                try:
+                    repository.rekey(previous)
+                except Exception:
+                    logger.error("History re-key rollback failed", exc_info=True)
             raise ApplicationError(
                 "SAVE_FAILED", "Could not save the encryption setting", retryable=True
             ) from exc

@@ -15,7 +15,7 @@ on:
       tag:
         description: "Release tag to mirror"
         required: true
-        default: "v1.3.5"
+        default: "v1.3.6"
 
 permissions:
   contents: read
@@ -127,6 +127,17 @@ jobs:
             alias="${mapping%%|*}"
             pattern="${mapping#*|}"
             files=( $pattern )
+            if [ ! -f "${files[0]}" ]; then
+              # The desktop workflow tolerates a failed Linux ARM64 leg and the
+              # update manifest drops its keys when that happens; the mirror
+              # must tolerate the same absence instead of failing the run.
+              case "$alias" in
+                linux-arm64.*)
+                  echo "::warning::No artifact for $alias; the ARM64 leg did not build, skipping"
+                  continue
+                  ;;
+              esac
+            fi
             if [ "${#files[@]}" -ne 1 ] || [ ! -f "${files[0]}" ]; then
               echo "::error::Expected exactly one file for $alias, got: ${files[*]:-none}"
               exit 1

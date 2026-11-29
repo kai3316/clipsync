@@ -1816,3 +1816,61 @@ class ClipboardHistoryDB:
                     pt = enc.decrypt_storage(val)
                     if pt is not None:
                         entry[field] = pt
+
+    def rekey(self, new_mgr: "EncryptionManager | None") -> None:
+        """Re-encrypt every stored row under a new at-rest key, atomically.
+
+        A runtime password change rebuilds the transport encryption, but the
+        rows on disk stay under the key they were written with.  Without this
+        pass the next launch derives the new key, every row fails its GCM tag,
+        and the whole history reads back as base64 ciphertext — which a copy or
+        a sync would then hand to peers as if it were the copied text.
+
+        One transaction: either every row moves to the new key or none does,
+        so a failure half-way leaves the database exactly as it was and the
+        caller can refuse the password change.  Values the old key cannot read
+        (a row written under a yet different key) are kept verbatim rather than
+        wrapped in a second layer; the load-time repair owns that damage.
+
+        This reads ``types`` for every row — nearly the whole file — which is
+        the startup cost this class otherwise avoids.  A password change is the
+        one moment that cost is owed.
+        """
+        with self._lock:
+            old = self._enc_mgr
+            if old is new_mgr:
+                return
+            conn = self._get_conn()
+            fields = [f for f in self._ENCRYPTED_FIELDS if f != "types"]
+            columns = ", ".join(("entry_id", *fields, "types"))
+
+            def _move(value: str) -> str:
+                plain = old.decrypt_storage(value) if old else value
+                if plain is None:
+                    # Unreadable under the old key: keep the stored bytes as
+                    # they are instead of encrypting ciphertext again.
+                    return value
+                return new_mgr.encrypt_storage(plain) if new_mgr else plain
+
+            updates: list[tuple[int, dict[str, str]]] = []
+            for row in conn.execute(f"SELECT {columns} FROM history").fetchall():
+                entry_id = row[0]
+                changed: dict[str, str] = {}
+                for name, value in zip(fields, row[1 : 1 + len(fields)], strict=True):
+                    if isinstance(value, str) and value:
+                        changed[name] = _move(value)
+                payloads = self._parse_types_json(row[-1])
+                opened = {}
+                for name, payload in payloads.items():
+                    opened[name] = _move(payload) if isinstance(payload, str) else payload
+                changed["types"] = json.dumps(opened, ensure_ascii=False)
+                updates.append((entry_id, changed))
+            with conn:
+                for entry_id, changed in updates:
+                    set_clause = ", ".join(f"{col} = ?" for col in changed)
+                    conn.execute(
+                        f"UPDATE history SET {set_clause} WHERE entry_id = ?",
+                        (*changed.values(), entry_id),
+                    )
+            self._enc_mgr = new_mgr
+            logger.info("History re-keyed: %d row(s) moved to the new at-rest key", len(updates))

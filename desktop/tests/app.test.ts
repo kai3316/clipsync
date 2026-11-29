@@ -5632,11 +5632,11 @@ describe("global hotkeys", () => {
     ]));
     const { app, fire } = await mountWithHotkeys({ hotkeys_enabled: true });
     try {
-      // One-based in the binding, and read from the same unfiltered list the
+      // One-based in the binding, and read from the same collapsed list the
       // history page shows, so "the second one" is the same clip in both.
       fire("paste_2");
       await flushPromises();
-      expect(bridge.history).toHaveBeenLastCalledWith("", 0, 2, "all", "newest");
+      expect(bridge.history).toHaveBeenLastCalledWith("", 0, 100, "all", "newest");
       expect(bridge.copyHistory).toHaveBeenLastCalledWith("b", false);
 
       // `Ctrl+Shift+V`: the newest clip, words only — the markup is what a
@@ -5644,6 +5644,18 @@ describe("global hotkeys", () => {
       fire("paste_plain");
       await flushPromises();
       expect(bridge.copyHistory).toHaveBeenLastCalledWith("a", true);
+
+      // Adjacent copies of one clip are one row on the history page; the
+      // shortcut counts displayed rows, not raw records.
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([
+        historyRow({ id: "a", preview: "first" }),
+        historyRow({ id: "b", preview: "second" }),
+        historyRow({ id: "b2", preview: "second" }),
+        historyRow({ id: "c", preview: "third" }),
+      ]));
+      fire("paste_3");
+      await flushPromises();
+      expect(bridge.copyHistory).toHaveBeenLastCalledWith("c", false);
 
       // `show_window` is the host's own: a binding whose whole job is to reach
       // a hidden window cannot depend on this one being awake, so it never

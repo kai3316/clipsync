@@ -179,7 +179,7 @@ function cancelHover() {
   clearTimeout(hoverTimer);
   hoverItem.value = null;
 }
-function onRowEnter(item: HistoryItem, event: MouseEvent) {
+function armRowHover(item: HistoryItem, event: MouseEvent) {
   clearTimeout(rowClickTimer);
   cancelHover();
   if (!isImageItem(item) || !thumbFor(item)) return;
@@ -188,7 +188,21 @@ function onRowEnter(item: HistoryItem, event: MouseEvent) {
     hoverItem.value = item;
   }, HOVER_PREVIEW_DELAY_MS);
 }
-function onRowMove(event: MouseEvent) {
+function onRowEnter(item: HistoryItem, event: MouseEvent, index: number) {
+  if (!pointerActive) return;
+  selected.value = index;
+  armRowHover(item, event);
+}
+function onRowMove(item: HistoryItem, event: MouseEvent, index: number) {
+  const arrived = !pointerActive;
+  pointerActive = true;
+  if (selected.value !== index) selected.value = index;
+  // The first real movement is also the arrival on this row: mouseenter fired
+  // before it with the pointer still unarmed, so the hover starts here.
+  if (arrived) {
+    armRowHover(item, event);
+    return;
+  }
   if (!hoverItem.value) return;
   hoverPoint.value = { x: event.clientX, y: event.clientY };
 }
@@ -204,6 +218,11 @@ const pasteError = ref("");
 const busy = ref(false);
 /** Which row Enter would take, and which row the pointer last crossed. */
 const selected = ref(0);
+/** Whether the pointer has actually moved since the last keyboard cursor move.
+ *  Rows scroll under a stationary pointer (the cursor's own scrollIntoView does
+ *  it), and the mouseenter that fires then is not a hover: honouring it would
+ *  hand the keyboard cursor to whatever row slid under the resting mouse. */
+let pointerActive = false;
 /** The fetch this overlay is watching, or null when the list is what is drawn. */
 const job = ref<PasteJob | null>(null);
 /** The remote-file row waiting for the reader's answer to "this is large". */
@@ -448,6 +467,10 @@ const transferFailed = computed(() => job.value?.phase === "failed");
 async function searchNow() {
   clearTimeout(timer);
   timer = undefined;
+  // A pending single-click pick belongs to the list that was on screen when
+  // the click landed; a re-read replaces that list, so the pick goes with it.
+  clearTimeout(rowClickTimer);
+  rowClickTimer = undefined;
   const mine = ++generation;
   loading.value = true;
   loadingMore.value = false;
@@ -579,6 +602,7 @@ function focusSearch() {
 function move(delta: number) {
   const count = visibleRows.value.length;
   if (!count) return;
+  pointerActive = false;
   selected.value = (selected.value + delta + count) % count;
 }
 
@@ -593,12 +617,18 @@ function move(delta: number) {
  */
 function pickOnClick(index: number, event?: MouseEvent) {
   if (busy.value || job.value || confirmRow.value) return;
+  const clicked = visibleRows.value[index];
+  if (!clicked) return;
   selected.value = index;
   cancelHover();
   clearTimeout(rowClickTimer);
   const archive = !!event?.shiftKey;
   rowClickTimer = setTimeout(() => {
     rowClickTimer = undefined;
+    // The pause is long enough for a filter chip or a re-read to replace the
+    // list.  Paste only if the row clicked is still the row at that position;
+    // pasting whatever slid into the slot would paste a clip nobody chose.
+    if (visibleRows.value[index]?.id !== clicked.id) return;
     void pick(index, false, archive);
   }, 180);
 }
@@ -1111,7 +1141,7 @@ onUnmounted(() => {
         <li v-for="(row, index) in visibleRows" :id="`quick-paste-row-${index}`" :key="row.id"
           class="quick-paste-row" :class="{ 'quick-paste-row--selected': index === selected, 'quick-paste-row--folder': isRemoteFolderRow(row) }"
           role="option" :aria-selected="index === selected"
-          @mouseenter="selected = index; onRowEnter(row, $event)" @mousemove="onRowMove"
+          @mouseenter="onRowEnter(row, $event, index)" @mousemove="onRowMove(row, $event, index)"
           @mouseleave="onRowLeave" @click="pickOnClick(index, $event)">
           <span v-if="thumbFor(row)" class="quick-paste-glyph quick-paste-glyph--image">
             <img :src="thumbFor(row)" alt="" draggable="false" loading="lazy" />

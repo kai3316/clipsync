@@ -153,7 +153,12 @@ def identity_problem(cfg: Config) -> str | None:
         # In memory only: `prepare_identity` returns a candidate and never saves,
         # so a repair pass cannot write a fresh identity over the damaged one.
         prepare_identity(cfg, "")
-    except IdentityInvalidError:
+    except IdentityInvalidError as exc:
+        # The reason is the only thing that can tell a real key failure apart
+        # from a stale peer pin, and the file that would have answered it is
+        # about to be renamed.  Without this line a repair leaves no account of
+        # why it fired.
+        logger.warning("Identity validation failed: %s", exc)
         return REASON_IDENTITY
     return None
 

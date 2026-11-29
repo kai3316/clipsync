@@ -933,7 +933,7 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
 .pairing-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sync-toggle { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .modal p { overflow-wrap: anywhere; }
-.modal { color: inherit; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; width: min(420px, calc(100% - 36px)); padding: 28px; }
+.modal { color: inherit; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; width: min(420px, calc(100% - 36px)); padding: 28px; max-height: calc(100vh - 32px); overflow-y: auto; }
 /* Wider than the window's other dialogs, which hold one sentence and two
    buttons: this one holds a column of fingerprints, or a list, and the wrapping
    is the thing the width is spent on.
@@ -945,6 +945,11 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
 .modal::backdrop { background: #0006; }
 .modal h2 { padding-right: 35px; }
 .modal p { margin: 16px 0 24px; line-height: 1.7; }
+/* The two consequences of a data repair, as a list rather than one more
+   paragraph: they are separate things that happen, and a reader deciding
+   whether to press the button should be able to count them. */
+.data-repair-effects { margin: 0 0 20px; padding-left: 1.15em; display: grid; gap: 6px; line-height: 1.6; }
+.data-repair-effects li { list-style: disc; }
 .modal-close { position: absolute; right: 12px; top: 12px; border: 0; }
 /* A dialog's actions wrap for the same reason a toolbar's do, and this row is
    the last place a control can be pushed out of reach: the dialog is as wide as
@@ -2218,8 +2223,11 @@ button.danger-outline:hover:not(:disabled),
 /* The toast wears `.strip`'s band, and differs from it in the two things that are
    a toast's own: it stands on the raised layer, because it floats over a page,
    and it carries a shadow, because there is no rule behind it to hold it down. */
-.notice { align-items: flex-start; padding: 12px; background: var(--raised); box-shadow: var(--shadow-soft); }
-.notice > div { min-width: 0; }
+.notice { flex-wrap: nowrap; align-items: flex-start; padding: 12px; background: var(--raised); box-shadow: var(--shadow-soft); }
+/* The body takes the room the close button leaves, rather than the two of them
+   sharing one wrapped row: with a long message the button used to wrap under
+   the text, landing bottom-left where nobody looks for a close. */
+.notice > div { flex: 1 1 auto; min-width: 0; }
 .notice p { margin-top: 4px; overflow-wrap: anywhere; line-height: 1.5; }
 .notice button { border: 0; flex-shrink: 0; }
 /* A notice that asks something: the two answers sit under the sentence, on their

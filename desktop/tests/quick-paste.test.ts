@@ -320,7 +320,9 @@ describe("quick paste overlay", () => {
     try {
       await flushPromises();
       const rows = wrapper.findAll(".quick-paste-row");
+      // A real hover: the pointer moved onto the row (mouseenter + mousemove).
       await rows[0].trigger("mouseenter", { clientX: 120, clientY: 160 });
+      await rows[0].trigger("mousemove", { clientX: 120, clientY: 160 });
       vi.advanceTimersByTime(200);
       await flushPromises();
       const card = wrapper.get(".quick-paste-preview");
@@ -332,8 +334,21 @@ describe("quick paste overlay", () => {
 
       // A text row is not a picture; resting on it must not open the card.
       await rows[1].trigger("mouseenter", { clientX: 120, clientY: 200 });
+      await rows[1].trigger("mousemove", { clientX: 120, clientY: 200 });
       vi.advanceTimersByTime(200);
       await flushPromises();
+      expect(wrapper.find(".quick-paste-preview").exists()).toBe(false);
+
+      // A stationary pointer is not a hover: rows scroll under it when the
+      // keyboard cursor moves, and the mouseenter that fires then must not
+      // hand the cursor to the row that slid under the resting mouse.
+      await press("ArrowDown"); // cursor wraps back to row 0
+      expect(rows[0].classes()).toContain("quick-paste-row--selected");
+      await rows[1].trigger("mouseenter", { clientX: 120, clientY: 200 });
+      vi.advanceTimersByTime(200);
+      await flushPromises();
+      expect(rows[0].classes()).toContain("quick-paste-row--selected");
+      expect(rows[1].classes()).not.toContain("quick-paste-row--selected");
       expect(wrapper.find(".quick-paste-preview").exists()).toBe(false);
     } finally {
       wrapper.unmount();
@@ -491,6 +506,25 @@ describe("quick paste overlay", () => {
       await flushPromises();
       expect(bridge.quickPasteChoose).toHaveBeenCalledTimes(1);
       expect(bridge.quickPasteChoose).toHaveBeenLastCalledWith("b", false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops a pending click when the list changes under it", async () => {
+    const wrapper = await mountOverlay([hit({ id: "a" }), hit({ id: "b" })]);
+    try {
+      await wrapper.findAll(".quick-paste-row")[1].trigger("click");
+      // A filter chip re-reads the list inside the double-click pause.  The
+      // row that slid into the clicked slot is not the row the reader chose,
+      // and pasting it would paste a clip nobody asked for.
+      vi.mocked(bridge.quickPasteList)
+        .mockResolvedValue(listPage([hit({ id: "x" }), hit({ id: "y" })]));
+      await wrapper.findAll(".quick-paste-chip")[2].trigger("click");
+      await flushPromises();
+      vi.advanceTimersByTime(200);
+      await flushPromises();
+      expect(bridge.quickPasteChoose).not.toHaveBeenCalled();
     } finally {
       wrapper.unmount();
     }

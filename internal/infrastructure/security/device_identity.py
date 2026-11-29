@@ -65,7 +65,22 @@ def prepare_identity(config: Config, password: str = "") -> IdentitySession:
                     "Peer %s lost its certificate pin; re-pairing required", peer.device_id
                 )
                 peer.paired = False
-            pairing.add_peer(peer.device_id, peer.device_name, peer.public_key_pem, peer.paired)
+            # A peer's pin is that peer's data, not this device's identity.  A
+            # pin that no longer parses (left by an older build, or a half-written
+            # value) used to fall into the same `except` as a broken private key,
+            # which made the window offer to regenerate this device's identity --
+            # destroying the very key that every pairing depends on.  The peer is
+            # left unpinned instead, which costs one re-pair of that device.
+            try:
+                pairing.add_peer(peer.device_id, peer.device_name, peer.public_key_pem, peer.paired)
+            except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+                logger.warning(
+                    "Peer %s has an unreadable pinned certificate; leaving it unpinned (%s)",
+                    peer.device_id,
+                    exc,
+                )
+                peer.paired = False
+                pairing.add_peer(peer.device_id, peer.device_name, "", False)
     except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
         raise IdentityInvalidError("Device identity requires recovery") from exc
     cfg.private_key_pem = identity.private_key_pem

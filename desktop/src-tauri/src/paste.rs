@@ -127,10 +127,12 @@ mod platform {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY, VK_CONTROL, VK_V,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
 
     fn hwnd_of(foreground: &Foreground) -> Result<HWND, String> {
         let value: usize = foreground
@@ -154,6 +156,15 @@ mod platform {
     pub fn record() -> Option<Foreground> {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.0.is_null() {
+            return None;
+        }
+        // The overlay can be opened while ClipSync itself is frontmost (the
+        // global hotkey pressed again with the panel already focused).  Our own
+        // window is not a paste target — recording it would send the keystroke
+        // into our own search box.  The macOS half makes the same exclusion.
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == std::process::id() {
             return None;
         }
         Some(Foreground {
@@ -196,14 +207,24 @@ mod platform {
     }
 
     pub fn inject() -> Result<(), String> {
+        // The hotkey that triggered this paste may still be physically held:
+        // Ctrl+Shift+V leaves Shift down, and the target would see Ctrl+Shift+V
+        // instead of Ctrl+V.  Release the modifiers we do not send ourselves,
+        // the way the Linux half's `xdotool --clearmodifiers` does.
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(8);
+        for vk in [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN] {
+            if unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0 {
+                inputs.push(key(vk, true));
+            }
+        }
         // One SendInput call for the whole chord, released in reverse order, so
         // no partial state is left behind while the target handles the key.
-        let inputs = [
+        inputs.extend([
             key(VK_CONTROL, false),
             key(VK_V, false),
             key(VK_V, true),
             key(VK_CONTROL, true),
-        ];
+        ]);
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == inputs.len() as u32 {
             Ok(())

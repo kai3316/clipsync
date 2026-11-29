@@ -1865,16 +1865,23 @@ export const EN: Record<string, string> = {
     "All history, favorites, pairings and the device identity are deleted and the app restarts immediately. This cannot be undone.",
   "正在重置": "Resetting",
   "确认重置": "Reset everything",
-  "修复数据": "Repair data",
   "数据修复": "Data repaired",
-  "已将损坏的文件移到一旁：{files}": "Damaged files were moved aside: {files}",
   "修复数据目录？": "Repair the data folder?",
   "剪贴板历史、设备身份或配置已损坏，应用无法启动。修复会把这些文件改名移到一旁（不会删除），并在原位置新建配置。":
     "The clipboard history, device identity or configuration is damaged, so the app cannot start. Repair renames those files and moves them aside — nothing is deleted — and creates a fresh configuration in their place.",
-  "移开的文件可以手动改回原名恢复。":
-    "The moved files can be restored by renaming them back.",
-  "移开的文件留在同一个数据目录里，文件名后面加上 .broken 和时间戳。":
-    "The renamed files stay in the same data folder, with .broken and a timestamp appended to the name.",
+  "数据目录需要修复，无法读取设备身份或剪贴板历史。":
+    "The data directory needs repair: the device identity or the clipboard history cannot be read.",
+  "数据目录正被另一个 ClipSync 占用。":
+    "Another ClipSync instance is using the data directory.",
+  "修复数据…": "Repair data…",
+  "会重新生成设备身份：其他设备需要重新配对。":
+    "The device identity is regenerated, so every other device has to be paired again.",
+  "用旧身份加密的剪贴板历史将无法再解密。":
+    "Clipboard history encrypted with the old identity can no longer be decrypted.",
+  "移走的文件留在同一个数据目录里，文件名后缀是 .corrupt- 加时间戳。修复前建议先打开数据文件夹，把整个目录复制一份留档。":
+    "The moved files stay in the same data folder with a .corrupt-<timestamp> suffix. Before repairing, open the data folder and copy the whole directory as a backup.",
+  "已将 {count} 个损坏的文件移到一旁（保留在原数据目录，不会删除）。":
+    "Moved {count} damaged file(s) aside — they are kept in the data folder, not deleted.",
   "先打开数据文件夹留一份": "Open the data folder and take a copy first",
   "正在修复": "Repairing",
   "确认修复": "Repair now",

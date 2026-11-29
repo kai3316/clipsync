@@ -84,7 +84,10 @@ async function run() {
   failed.value = "";
   try {
     if (scope.value === "history") {
-      const page = await bridge.history(text, 0, ROWS, "", "");
+      // The host validates kind/sort against its own sets and answers an empty
+      // string with VALIDATION_ERROR, so the palette asks for the same defaults
+      // the history page opens with.
+      const page = await bridge.history(text, 0, ROWS, "all", "newest");
       if (mine !== generation) return;
       rows.value = page.items.map((item: HistoryItem) => ({
         id: item.id,

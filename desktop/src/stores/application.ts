@@ -1444,7 +1444,17 @@ export function createApplicationStore() {
           // string here was already resolved and the table could not re-word it
           // — the English interface showed 数据修复 for this one notice.
           title: "ui.data_recovery",
-          message: t("已将损坏的文件移到一旁：{files}", { files: files.join(", ") }),
+          message: t("已将 {count} 个损坏的文件移到一旁（保留在原数据目录，不会删除）。", { count: files.length }),
+          // The names were a wall of `.corrupt-<stamp>` text in a 360px toast:
+          // the count is the news, and the folder is where the names live.
+          actions: [
+            {
+              label: t("打开数据文件夹"),
+              run: async () => {
+                await bridge.openDataFolder("data");
+              },
+            },
+          ],
         });
         if (state.notices.length > 5) dismissNotice(state.notices[0].id);
         // Long enough to copy a file name out of, unlike a passing event.

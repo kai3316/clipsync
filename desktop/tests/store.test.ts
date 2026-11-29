@@ -276,7 +276,7 @@ describe("desktop application store", () => {
     store.dispose();
   });
 
-  it("names the files a repair moved aside so they can be restored by hand", async () => {
+  it("says how many files a repair moved aside and where to look at them", async () => {
     const store = createApplicationStore();
     vi.mocked(bridge.recoverDataDir).mockResolvedValueOnce({
       items: [
@@ -291,8 +291,10 @@ describe("desktop application store", () => {
         // table keyed by this name, and it cannot re-word a string that was
         // already translated by the time it got here.
         title: "ui.data_recovery",
-        message: "已将损坏的文件移到一旁：config.json.corrupt-20260912_101500, " +
-          "clipboard_history.db.corrupt-20260912_101500",
+        // The count, not the file names: four `.corrupt-<stamp>` strings made a
+        // wall of text in a 360px toast, and the folder is where they live.
+        message: "已将 2 个损坏的文件移到一旁（保留在原数据目录，不会删除）。",
+        actions: [expect.objectContaining({ label: "打开数据文件夹" })],
       }),
     ]);
     // The repair replaces the data directory, so the snapshot is re-read.

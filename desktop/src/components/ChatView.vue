@@ -148,45 +148,54 @@ async function scrollToEnd() {
   if (list) list.scrollTop = list.scrollHeight;
 }
 
+/** A phone poll is in flight.  The timer fires every 1.5s without waiting for
+ *  the previous read; a slow RPC would otherwise let two polls ask after the
+ *  same id and both append the same batch — duplicate bubbles, duplicate keys. */
+let phonePollBusy = false;
 async function loadPhoneChat(notifyNew = false) {
-  if (!remoteAvailable.value) return;
-  const firstLoad = !phoneChatInitialized;
-  // Only what is new, once the conversation has been read once.  The store
-  // answers `after_id` with the messages past it, and this read runs every
-  // second and a half for as long as the page is open — asking for the whole
-  // conversation each time meant an idle poll carried every message the phone
-  // and this machine had ever exchanged.
-  const result = await bridge.phoneChatList(firstLoad ? 0 : lastPhoneMessageId);
-  const fresh = result?.messages ?? [];
-  const incoming = fresh.filter((m) => m.sender === "phone");
-  lastPhoneMessageId = result?.last_id ?? lastPhoneMessageId;
-  phoneMessages.value = firstLoad
-    ? fresh
-    : fresh.length
-      ? [...phoneMessages.value, ...fresh].slice(-PHONE_MESSAGES_KEPT)
-      : phoneMessages.value;
-  phoneChatInitialized = true;
-  if (phoneSelected.value) {
-    await bridge.phoneChatRead();
-    // The store has marked them on its side; the badge counts *this* copy, and
-    // a poll that now asks only for what is new would never bring the flag
-    // back — so the page settles its own list rather than waiting for a read
-    // that is no longer coming.
-    phoneMessages.value = phoneMessages.value.map((message) =>
-      message.sender === "phone" ? { ...message, read: true } : message);
-    // A phone conversation that is being watched follows what comes in, the
-    // way a peer's does: this one is read by the same poll and was the one
-    // transcript that never moved, so a message arriving on a phone the reader
-    // is holding a conversation with landed under the fold.  When they are not
-    // at the end, it is counted instead — the same silence, and the same way
-    // out of it, as a peer's conversation.
-    if (!firstLoad) {
-      if (following) await scrollToEnd();
-      else unseen.value += incoming.length;
+  if (!remoteAvailable.value || phonePollBusy) return;
+  phonePollBusy = true;
+  try {
+    const firstLoad = !phoneChatInitialized;
+    // Only what is new, once the conversation has been read once.  The store
+    // answers `after_id` with the messages past it, and this read runs every
+    // second and a half for as long as the page is open — asking for the whole
+    // conversation each time meant an idle poll carried every message the phone
+    // and this machine had ever exchanged.
+    const result = await bridge.phoneChatList(firstLoad ? 0 : lastPhoneMessageId);
+    const fresh = result?.messages ?? [];
+    const incoming = fresh.filter((m) => m.sender === "phone");
+    lastPhoneMessageId = result?.last_id ?? lastPhoneMessageId;
+    phoneMessages.value = firstLoad
+      ? fresh
+      : fresh.length
+        ? [...phoneMessages.value, ...fresh].slice(-PHONE_MESSAGES_KEPT)
+        : phoneMessages.value;
+    phoneChatInitialized = true;
+    if (phoneSelected.value) {
+      await bridge.phoneChatRead();
+      // The store has marked them on its side; the badge counts *this* copy, and
+      // a poll that now asks only for what is new would never bring the flag
+      // back — so the page settles its own list rather than waiting for a read
+      // that is no longer coming.
+      phoneMessages.value = phoneMessages.value.map((message) =>
+        message.sender === "phone" ? { ...message, read: true } : message);
+      // A phone conversation that is being watched follows what comes in, the
+      // way a peer's does: this one is read by the same poll and was the one
+      // transcript that never moved, so a message arriving on a phone the reader
+      // is holding a conversation with landed under the fold.  When they are not
+      // at the end, it is counted instead — the same silence, and the same way
+      // out of it, as a peer's conversation.
+      if (!firstLoad) {
+        if (following) await scrollToEnd();
+        else unseen.value += incoming.length;
+      }
     }
-  }
-  if (notifyNew && !firstLoad && incoming.length && !phoneSelected.value) {
-    props.notify?.(t("手机：{text}", { text: incoming[incoming.length - 1].text }));
+    if (notifyNew && !firstLoad && incoming.length && !phoneSelected.value) {
+      props.notify?.(t("手机：{text}", { text: incoming[incoming.length - 1].text }));
+    }
+  } finally {
+    phonePollBusy = false;
   }
 }
 
@@ -513,16 +522,23 @@ function arrived(previous: ChatEntry[], next: ChatEntry[]) {
   return at < 0 ? 0 : next.length - at - 1;
 }
 
+/** The newest message read.  A slow poll answer must not land after a newer
+ *  one: `loadEarlier` grows the page and reads again, and the older, shorter
+ *  answer arriving last would put the short page back under a scroll position
+ *  measured against the long one. */
+let loadRun = 0;
 async function load(id: string): Promise<boolean> {
+  const mine = ++loadRun;
+  const limit = messageLimit.value;
   try {
-    const result = await bridge.chatMessages(id, messageLimit.value + 1);
-    if (selectedId.value !== id) return true;
+    const result = await bridge.chatMessages(id, limit + 1);
+    if (mine !== loadRun || selectedId.value !== id) return true;
     const all = result.messages || [];
     // The row that answers the question is not part of the page it proves.
-    const next = all.length > messageLimit.value ? all.slice(-messageLimit.value) : all;
+    const next = all.length > limit ? all.slice(-limit) : all;
     unseen.value += arrived(messages.value, next);
     messages.value = next;
-    hasEarlier.value = all.length > messageLimit.value;
+    hasEarlier.value = all.length > limit;
     return true;
   }
   catch (reason: any) { error.value = reason?.message || t("无法读取聊天消息"); return false; }

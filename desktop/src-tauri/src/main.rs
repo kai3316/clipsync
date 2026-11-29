@@ -2491,12 +2491,18 @@ async fn keep_downloaded_installer(
     else {
         return;
     };
-    let dir = std::env::temp_dir().join("clipsync-update-cache");
-    let _ = std::fs::remove_dir_all(&dir);
-    if std::fs::create_dir_all(&dir).is_err() {
+    // A fresh private directory per download, not one fixed name in the shared
+    // temp directory: on macOS/Linux another local user could pre-create that
+    // name (or a symlink to it) and receive — or swap — the installer bytes
+    // before the sidecar copies them.  `tempdir` creates with owner-only
+    // permissions and a name nobody can guess in advance.
+    let Ok(dir) = tempfile::Builder::new()
+        .prefix("clipsync-update-cache-")
+        .tempdir()
+    else {
         return;
-    }
-    let path = dir.join(name);
+    };
+    let path = dir.path().join(name);
     if tokio::fs::write(&path, bytes).await.is_ok() {
         let _ = bridge
             .call(
@@ -2513,7 +2519,7 @@ async fn keep_downloaded_installer(
     // that did not happen leaves an installer in a temp directory that nothing
     // will ever clean up.  Whether it was kept is the sidecar's to say, and it
     // does -- its own log carries the refusal, with the name it refused.
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = dir.close();
 }
 
 /// Download the pending update and replace this installation with it.
@@ -2711,24 +2717,67 @@ fn version_in_name(name: &str) -> Option<String> {
     None
 }
 
-/// The version an offline peer blob may install as, with its signed file name.
+/// The version an offline peer blob may install as.
 ///
-/// Some only when the transferred signature verifies against the embedded key.
-/// The version comes from the signed name when that name carries one (Windows
-/// and Linux installers do); macOS's payload is named ``ClipSync.app.tar.gz``
-/// and carries none, so the version the sidecar already established for the
-/// staged release is used there.  That is what made a Mac receiving a
-/// peer-sent 1.2.0 from a 1.1.3 install open Finder instead of installing:
-/// the signature verified, but requiring a version in the *filename* returned
-/// None and the caller read it as a refused signature.
-fn signed_update_version(
-    signed_name: &str,
-    claimed_version: &str,
-) -> Option<semver::Version> {
+/// Windows and Linux installers carry the version in the signed file name.
+/// macOS's payload is named ``ClipSync.app.tar.gz`` and carries none — and the
+/// sending peer's claim is not evidence: a paired peer could stage an old,
+/// legitimately signed release (every past signature is public) and claim any
+/// version for it, walking the reader silently back onto a build with known
+/// holes.  The version must come from inside the signed bytes instead, so the
+/// bundle's own Info.plist is read (see [`macos_payload_version`]).  A payload
+/// whose version cannot be established is a manual install, never an automatic
+/// downgrade.
+fn offline_update_version(signed_name: &str, bytes: &[u8]) -> Option<semver::Version> {
     if let Some(signed) = version_in_name(signed_name) {
         return semver::Version::parse(&signed).ok();
     }
-    semver::Version::parse(claimed_version.trim_start_matches('v')).ok()
+    #[cfg(unix)]
+    {
+        macos_payload_version(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        // Only macOS ships a version-less payload, and this build cannot
+        // install one; nothing here may vouch for a version.
+        let _ = bytes;
+        None
+    }
+}
+
+/// The version inside a macOS `.app.tar.gz`, from the bundle's Info.plist.
+///
+/// The plist is inside the signed bytes, so it is the one version statement
+/// the release signature actually covers.  Tauri writes XML plists; a binary
+/// plist (or any archive this cannot read) answers None and the install stays
+/// manual — the same refusal a bad signature gets.
+#[cfg(unix)]
+fn macos_payload_version(bytes: &[u8]) -> Option<semver::Version> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        if entry.size() > 1_000_000 {
+            continue;
+        }
+        let path = entry.path().ok()?.into_owned();
+        let parts: Vec<_> = path.components().collect();
+        if parts.len() != 3
+            || !parts[0].as_os_str().to_str()?.ends_with(".app")
+            || parts[1].as_os_str() != "Contents"
+            || parts[2].as_os_str() != "Info.plist"
+        {
+            continue;
+        }
+        let mut text = String::new();
+        entry.read_to_string(&mut text).ok()?;
+        let key = "<key>CFBundleShortVersionString</key>";
+        let rest = &text[text.find(key)? + key.len()..];
+        let open = rest.find("<string>")? + "<string>".len();
+        let close = open + rest[open..].find("</string>")?;
+        return semver::Version::parse(rest[open..close].trim()).ok();
+    }
+    None
 }
 
 fn offline_signed_update(
@@ -2736,11 +2785,10 @@ fn offline_signed_update(
     release_signature: &str,
     pubkey_b64: &str,
     current: &semver::Version,
-    claimed_version: &str,
 ) -> Option<(String, String)> {
     let file_name = verify_signed_payload(bytes, release_signature, pubkey_b64)?;
-    let claimed = signed_update_version(&file_name, claimed_version)?;
-    (&claimed > current).then(|| (file_name, claimed.to_string()))
+    let version = offline_update_version(&file_name, bytes)?;
+    (&version > current).then(|| (file_name, version.to_string()))
 }
 
 /// Whether a staged archive's transferred signature may authorise an offline install.
@@ -3028,7 +3076,7 @@ pub(crate) async fn install_staged_update(
             };
             let current = app.package_info().version.clone();
             let Some((signed_name, signed_version)) =
-                offline_signed_update(&bytes, &peer_signature, &pubkey, &current, &version)
+                offline_signed_update(&bytes, &peer_signature, &pubkey, &current)
             else {
                 note_install_decision(
                     bridge,
@@ -3868,11 +3916,27 @@ static CHAT_CHIME: &[u8] = include_bytes!("../assets/notify.wav");
 /// Where the chime is written for the platform players.
 ///
 /// `afplay`, `SoundPlayer` and `paplay` all take a path, and an installed app
-/// has no writable resource directory.  One fixed temp file is enough: the
-/// bytes are checked before reuse, so a rebuild with a different chime replaces
-/// it, and a normal launch does not rewrite it.
+/// has no writable resource directory.  One fixed file is enough: the bytes
+/// are checked before reuse, so a rebuild with a different chime replaces it,
+/// and a normal launch does not rewrite it.  On macOS/Linux it lives in the
+/// user's own cache directory, not the shared temp directory: a fixed name
+/// there could be pre-created or symlinked by another local user, and the
+/// write would follow the link onto a file of their choosing.  Windows'
+/// %TEMP% is already per-user.
 fn chat_chime_path() -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join("clipsync-notify.wav");
+    #[cfg(unix)]
+    let dir = {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache"))
+            })?;
+        base.join("clipsync")
+    };
+    #[cfg(not(unix))]
+    let dir = std::env::temp_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("clipsync-notify.wav");
     let current = std::fs::read(&path).ok();
     if current.as_deref() == Some(CHAT_CHIME) {
         return Some(path);
@@ -5249,27 +5313,65 @@ mod tests {
     }
 
     #[test]
-    fn a_macos_offline_update_takes_its_version_from_the_staged_release() {
-        // The macOS payload name has no dotted version, so the version the
-        // sidecar established for the staged release is the only one available.
+    fn an_offline_version_comes_from_the_signed_name_or_the_signed_bytes() {
         assert_eq!(
-            signed_update_version("ClipSync.app.tar.gz", "v1.2.0"),
+            offline_update_version("ClipSync_9.9.9_x64-setup.exe", b"anything"),
+            Some(semver::Version::parse("9.9.9").unwrap()),
+            "a version in the signed name wins"
+        );
+        // A name with no version and bytes that carry no readable bundle is no
+        // version statement at all: the sending peer's claim never stands in
+        // for one, or an old signed release could be installed as "new".
+        assert_eq!(
+            offline_update_version("ClipSync.app.tar.gz", b"not an archive"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_macos_offline_update_takes_its_version_from_the_signed_bundle() {
+        fn payload_with_version(version: &str) -> Vec<u8> {
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleShortVersionString</key><string>{version}</string>\
+                 </dict></plist>"
+            );
+            let mut tar = tar::Builder::new(Vec::new());
+            let bytes = plist.as_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "ClipSync.app/Contents/Info.plist", bytes)
+                .unwrap();
+            let raw = tar.into_inner().unwrap();
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gz, &raw).unwrap();
+            gz.finish().unwrap()
+        }
+        assert_eq!(
+            offline_update_version("ClipSync.app.tar.gz", &payload_with_version("1.2.0")),
             Some(semver::Version::parse("1.2.0").unwrap())
         );
+        // The bundle's own version is the answer even when it is older than
+        // the running build: the caller's newer-than check then refuses it,
+        // which is exactly the anti-downgrade guarantee.
         assert_eq!(
-            signed_update_version("ClipSync_9.9.9_x64-setup.exe", "v1.0.0"),
-            Some(semver::Version::parse("9.9.9").unwrap()),
-            "a version in the signed name wins over the claim"
+            offline_update_version("ClipSync.app.tar.gz", &payload_with_version("0.9.0")),
+            Some(semver::Version::parse("0.9.0").unwrap())
         );
-        assert_eq!(signed_update_version("ClipSync.app.tar.gz", ""), None);
-        assert_eq!(signed_update_version("ClipSync.app.tar.gz", "vnext"), None);
+        assert_eq!(
+            offline_update_version("ClipSync.app.tar.gz", &payload_with_version("not-a-version")),
+            None
+        );
     }
 
     #[test]
     fn an_offline_peer_update_must_be_signed_and_newer() {
         let current = semver::Version::parse("1.0.55").unwrap();
         assert_eq!(
-            offline_signed_update(TEST_BYTES, TEST_SIGNATURE, TEST_PUBKEY, &current, "v9.9.9"),
+            offline_signed_update(TEST_BYTES, TEST_SIGNATURE, TEST_PUBKEY, &current),
             Some((
                 "ClipSync_9.9.9_x64-setup.exe".to_string(),
                 "9.9.9".to_string()
@@ -5278,7 +5380,7 @@ mod tests {
 
         let ahead = semver::Version::parse("99.0.0").unwrap();
         assert_eq!(
-            offline_signed_update(TEST_BYTES, TEST_SIGNATURE, TEST_PUBKEY, &ahead, "v9.9.9"),
+            offline_signed_update(TEST_BYTES, TEST_SIGNATURE, TEST_PUBKEY, &ahead),
             None,
             "a signed release older than this build is not an upgrade"
         );
@@ -5286,11 +5388,11 @@ mod tests {
         let mut changed = TEST_BYTES.to_vec();
         changed[1] ^= 0x01;
         assert_eq!(
-            offline_signed_update(&changed, TEST_SIGNATURE, TEST_PUBKEY, &current, "v9.9.9"),
+            offline_signed_update(&changed, TEST_SIGNATURE, TEST_PUBKEY, &current),
             None
         );
         assert_eq!(
-            offline_signed_update(TEST_BYTES, "", TEST_PUBKEY, &current, "v9.9.9"),
+            offline_signed_update(TEST_BYTES, "", TEST_PUBKEY, &current),
             None,
             "no transferred signature is a manual install"
         );

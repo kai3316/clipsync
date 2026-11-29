@@ -918,6 +918,20 @@ impl Bridge {
             .stopping
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
+            // A stop is already running.  Wait for it to finish rather than
+            // returning at once: the quit paths exit the process right after
+            // this call, and on macOS/Linux — with no job object to kill the
+            // child afterwards — an early return left the sidecar alive,
+            // holding the data directory the next launch needs.  The bound
+            // covers the slow path below (2s request + 1s pipe + 12s wait +
+            // kill) with room to spare.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while !self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             return;
         }
         let _ = tokio::time::timeout(

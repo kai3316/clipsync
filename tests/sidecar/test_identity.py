@@ -163,6 +163,23 @@ def test_paired_peer_without_a_pin_is_repaired_to_unpaired():
     assert len(prepared.pairing.get_known_peers()) == 1
 
 
+def test_an_unreadable_peer_pin_does_not_make_the_device_identity_invalid():
+    """A bad pin belongs to that peer; this device's key is still usable.
+
+    It used to fall into the same `except` as a broken private key, so the
+    window offered to regenerate this device's identity — which destroys the key
+    every pairing depends on and moves the history aside with it.
+    """
+    cfg, _ = existing_identity(enabled=False)
+    cfg.peers["stale"] = PeerInfo("stale", "Stale peer", "not-a-certificate", paired=True)
+
+    prepared = prepare_identity(cfg)
+
+    assert not prepared.pairing.is_peer_paired("stale")
+    assert prepared.config.peers["stale"].paired is False
+    assert not prepared.pairing.get_peer_certificate("stale")
+
+
 def test_certificate_device_id_must_match():
     cfg, _ = existing_identity(enabled=False)
     cfg.device_id = "different"

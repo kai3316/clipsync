@@ -60,7 +60,7 @@ describe("quick search", () => {
       await type(wrapper, "会议");
       // The page's own interface, at the page's own paging shape: the palette
       // shows the first few of exactly what the history page would show.
-      expect(bridge.history).toHaveBeenCalledWith("会议", 0, 6, "", "");
+      expect(bridge.history).toHaveBeenCalledWith("会议", 0, 6, "all", "newest");
       expect(wrapper.get(".quick-search-count").text()).toBe("找到 12 条");
       expect(wrapper.findAll(".quick-search-rows li")).toHaveLength(1);
       expect(wrapper.get(".quick-search-text").text()).toBe("会议纪要：周三下午三点");

@@ -22,6 +22,7 @@ import {
   pasteFailureText, pastePrepareErrorText, type PasteFetchProgress, type PasteFetchRun,
 } from "./lib/paste-transfer";
 import { SEARCH_DEBOUNCE_MS } from "./lib/search-box";
+import { collapseAdjacentDuplicates } from "./lib/quick-paste-filters";
 import { announce, clearStatus, statusMessage } from "./lib/status";
 import { useDialog } from "./lib/use-dialog";
 import { deliveryIcon, deliveryLabel } from "./stores/delivery";
@@ -585,6 +586,18 @@ const recoverOpen = ref(false);
 // The sidecar reports DATA_INVALID when it refuses to start on its own data
 // directory; nothing else it can report is repaired the same way.
 const dataInvalid = computed(() => state.error?.code === "DATA_INVALID");
+/** The band's sentence, in the window's words.
+ *
+ *  The sidecar's own wording for a damaged data directory is English and reads
+ *  like a log line ("Configuration requires recovery").  The two codes a reader
+ *  can act on are said here instead; the raw message stays one click away under
+ *  `详情`, where a bug report can copy it. */
+const errorSummary = computed(() => {
+  const code = state.error?.code;
+  if (code === "DATA_INVALID") return t("数据目录需要修复，无法读取设备身份或剪贴板历史。");
+  if (code === "DATA_IN_USE") return t("数据目录正被另一个 ClipSync 占用。");
+  return state.error?.message || "";
+});
 const recoverDialog = useDialog(recoverOpen);
 async function confirmRecover() {
   if (state.pending) return;
@@ -4942,8 +4955,12 @@ async function runHotkey(action: string) {
   const copied = plain ? t("已复制最近一条（纯文本）") : t("已复制第 {n} 条", { n: index });
   const pasted = plain ? t("已粘贴最近一条（纯文本）") : t("已粘贴第 {n} 条", { n: index });
   try {
-    const page = await bridge.history("", 0, index, "all", "newest");
-    const item = page.items[index - 1];
+    // A wide page, collapsed the way the history page collapses it: adjacent
+    // copies of one clip are one row on screen, so "the third one" must mean
+    // the third *displayed* row, not the third raw record.  Nine bindings fit
+    // well inside one 100-row page even with duplicates folded away.
+    const page = await bridge.history("", 0, 100, "all", "newest");
+    const item = collapseAdjacentDuplicates(page.items)[index - 1];
     if (!item) {
       // A shortcut for a row the history does not have — Ctrl+9 over three
       // clips, or any of them over an empty one.  It answered with nothing at
@@ -5960,12 +5977,14 @@ async function translateText() {
              cannot act on: it is kept, folded, because it is exactly what a
              bug report needs and nothing else here says it. -->
         <div>
-          <strong>{{ state.error.message }}</strong>
+          <strong>{{ errorSummary }}</strong>
           <ErrorDetail :code="state.error.code" :message="state.error.message" />
         </div>
         <!-- A data directory the sidecar refuses to start on is the one error a
-             retry cannot fix: the repair has to run outside the sidecar. -->
-        <button v-if="dataInvalid" class="icon-button" :title="t('修复数据')" :aria-label="t('修复数据')" :disabled="state.pending" @click="recoverOpen = true"><Wrench :size="18" /></button>
+             retry cannot fix: the repair has to run outside the sidecar.  Named
+             with a word, because a bare wrench beside three other icons was a
+             puzzle rather than an action. -->
+        <button v-if="dataInvalid" type="button" class="error-band__why" :disabled="state.pending" @click="recoverOpen = true"><Wrench :size="16" />{{ t("修复数据…") }}</button>
         <!-- The band names the cause but not who is holding it; this opens the
              part that does.  A word rather than an icon, because the answer is
              a paragraph of steps and the icon would be a question mark. -->
@@ -7836,11 +7855,16 @@ async function translateText() {
     </dialog>
     <AppDialog ref="recoverDialog" heading-id="recover-title" :title='t("修复数据目录？")' @close="recoverOpen = false" @cancel="recoverOpen = false">
       <p>{{ t("剪贴板历史、设备身份或配置已损坏，应用无法启动。修复会把这些文件改名移到一旁（不会删除），并在原位置新建配置。") }}</p>
-      <p>{{ t("移开的文件可以手动改回原名恢复。") }}</p>
+      <ul class="data-repair-effects">
+        <li>{{ t("会重新生成设备身份：其他设备需要重新配对。") }}</li>
+        <li>{{ t("用旧身份加密的剪贴板历史将无法再解密。") }}</li>
+      </ul>
       <!-- Where they go, and a way to take a copy first.  The dialog described
            the repair to someone whose app will not start: the one thing left to
-           do before pressing it is to keep what is there now. -->
-      <p class="note">{{ t("移开的文件留在同一个数据目录里，文件名后面加上 .broken 和时间戳。") }}</p>
+           do before pressing it is to keep what is there now.  The suffix is the
+           real one (`<name>.corrupt-<stamp>`), and a copy of the whole directory
+           is worth more than a rename in the same place. -->
+      <p class="note">{{ t("移走的文件留在同一个数据目录里，文件名后缀是 .corrupt- 加时间戳。修复前建议先打开数据文件夹，把整个目录复制一份留档。") }}</p>
       <div class="setting-actions">
         <button type="button" :disabled="state.pending" @click="openDataFolder('data')"><FolderOpen :size="16" />{{ t("先打开数据文件夹留一份") }}</button>
       </div>
