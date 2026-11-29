@@ -15,7 +15,7 @@ on:
       tag:
         description: "Release tag to mirror"
         required: true
-        default: "v1.3.6"
+        default: "v1.3.7"
 
 permissions:
   contents: read
