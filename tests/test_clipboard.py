@@ -338,6 +338,7 @@ def _assert_cf_html_fragment(cf_html, expected_fragment):
     )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
 @pytest.mark.parametrize(
     "html",
     [
@@ -359,6 +360,7 @@ def test_windows_cf_html_wraps_entire_html_when_markers_are_invalid(html):
     assert cf_html.endswith(("<html><body>\r\n" + wrapped + "\r\n</body></html>").encode("utf-8"))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
 def test_windows_cf_html_preserves_valid_markers_and_byte_offsets():
     from internal.clipboard import clipboard_windows as win
 
@@ -369,6 +371,7 @@ def test_windows_cf_html_preserves_valid_markers_and_byte_offsets():
     assert cf_html.endswith(("<html><body>\r\n" + html + "\r\n</body></html>").encode("utf-8"))
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")
 def test_windows_cf_html_wraps_raw_unicode_content():
     from internal.clipboard import clipboard_windows as win
 
