@@ -13,6 +13,7 @@ import platform
 import re
 import tempfile
 import threading
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1362,6 +1363,24 @@ def load() -> Config:
         return Config()
 
 
+def _read_stored_config(config_path: Path) -> dict | None:
+    """The configuration already on disk, or None when there is nothing to read.
+
+    ``save()`` compares against it before it may overwrite an identity.  An
+    unreadable file is not a reason to refuse every future save: the process is
+    running on its live object, so the write goes ahead and the guard simply has
+    nothing to compare against.
+    """
+    try:
+        stored = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        logger.warning("Config save could not read the stored config; writing the live one")
+        return None
+    return stored if isinstance(stored, dict) else None
+
+
 def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
     with config_lock:
         cfg.config_version = 6
@@ -1375,28 +1394,49 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
             private_key_to_save = enc_mgr.encrypt_storage(cfg.private_key_pem)
             logger.debug("Config save: private_key_pem encrypted for at-rest storage")
 
-        # Last-resort guard: never let a save replace a stored device key with
-        # an empty one.  The key IS this device's identity -- blanking it makes
-        # every paired peer see a changed certificate and forces the user to
-        # re-pair everything, and nothing in the app legitimately clears it.
-        if not private_key_to_save:
-            try:
-                previous = json.loads(config_path.read_text(encoding="utf-8"))
-                kept = previous.get("private_key_pem") if isinstance(previous, dict) else None
-                if isinstance(kept, str) and kept:
-                    logger.warning(
-                        "Config save carried an empty private_key_pem; keeping "
-                        "the stored key instead of erasing this device's identity."
-                    )
-                    private_key_to_save = kept
-            except FileNotFoundError:
-                pass
-            except (OSError, json.JSONDecodeError):
+        # Never let a save erase this device's identity.  An identity is a
+        # device id plus a key/certificate pair; a write carrying only part of
+        # one -- or none -- over a stored complete identity is not a reset (a
+        # reset writes a fresh pair), and it has twice been the moment a device
+        # lost its identity: the next launch refused to start and offered to
+        # move the very files aside.  The id check tells the two apart: a config
+        # that is not this device's (a fresh `Config()`, carrying a random id
+        # and no identity) must not overwrite the one on disk.  The stack is
+        # logged because whatever writes such a config has to be found.
+        stored = _read_stored_config(config_path)
+        stored_key = stored.get("private_key_pem") if stored else ""
+        stored_cert = stored.get("certificate_pem") if stored else ""
+        stored_id = stored.get("device_id") if stored else ""
+        stored_complete = (
+            isinstance(stored_key, str)
+            and bool(stored_key)
+            and isinstance(stored_cert, str)
+            and bool(stored_cert)
+        )
+        certificate_to_save = cfg.certificate_pem
+        if stored_complete and (not private_key_to_save or not certificate_to_save):
+            if cfg.device_id != stored_id:
                 logger.warning(
-                    "Config save carried an empty private_key_pem and %s could "
-                    "not be read to recover the stored key.",
-                    config_path,
+                    "Config save refused: it carries no complete identity for "
+                    "device %r while %r holds one; keeping the stored "
+                    "configuration.\n%s",
+                    cfg.device_id,
+                    stored_id,
+                    "".join(traceback.format_stack(limit=6)),
                 )
+                return
+            if not private_key_to_save:
+                logger.warning(
+                    "Config save carried an empty private_key_pem; keeping "
+                    "the stored key instead of erasing this device's identity."
+                )
+                private_key_to_save = stored_key
+            if not certificate_to_save:
+                logger.warning(
+                    "Config save carried an empty certificate_pem; keeping "
+                    "the stored certificate instead of erasing this device's identity."
+                )
+                certificate_to_save = stored_cert
 
         data = {
             "config_version": cfg.config_version,
@@ -1409,7 +1449,7 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
             "auto_start": cfg.auto_start,
             "filter_enabled_categories": cfg.filter_enabled_categories,
             "private_key_pem": private_key_to_save,
-            "certificate_pem": cfg.certificate_pem,
+            "certificate_pem": certificate_to_save,
             "history_max_entries": cfg.history_max_entries,
             "history_max_age_days": cfg.history_max_age_days,
             "file_receive_dir": cfg.file_receive_dir,
