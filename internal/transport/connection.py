@@ -2002,11 +2002,12 @@ class TransportManager:
                 )
                 if not paired and not no_auto_pairing and exchange["proved"]:
                     try:
-                        shared_code = self._pairing_mgr.generate_shared_pairing_code(real_peer_id)
+                        self._pairing_mgr.generate_shared_pairing_code(real_peer_id)
+                        # No part of the code in the log: logs are exportable
+                        # and travel to the peer.
                         logger.info(
-                            "[%s] pairing code: %s**** — verify on both devices",
+                            "[%s] pairing code ready — verify on both devices",
                             peer_name,
-                            shared_code[:4],
                         )
                     except Exception as e:
                         logger.debug("Could not generate shared pairing code: %s", e)
@@ -3497,11 +3498,12 @@ class TransportManager:
                 )
                 if not paired and peer_id and not peer_no_auto_pairing and proved:
                     try:
-                        shared_code = self._pairing_mgr.generate_shared_pairing_code(peer_id)
+                        self._pairing_mgr.generate_shared_pairing_code(peer_id)
+                        # The code itself (even a prefix) stays out of the log:
+                        # logs are exportable and travel to the peer.
                         logger.info(
-                            "[%s] pairing code: %s**** — verify on both devices",
+                            "[%s] pairing code ready — verify on both devices",
                             peer_name or peer_id,
-                            shared_code[:4],
                         )
                     except Exception as e:
                         logger.debug("Could not generate shared pairing code: %s", e)

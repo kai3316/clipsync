@@ -92,6 +92,14 @@ def _compute_storage_key(device_fingerprint: str, password: str = "") -> bytes:
     fingerprint) is folded in, giving real at-rest encryption. Key derivation
     is intentionally unchanged here so existing data stays readable. Never
     log the password or include it in exceptions raised from this function.
+
+    The zip() below truncates the fingerprint to the password key's 32 bytes,
+    the same shape `_compute_frame_key` had to fix — but here it is harmless:
+    the fingerprint is public (it sits in plaintext beside the data and is
+    handed to every connecting peer), so dropping its tail removes no secrecy.
+    All the entropy in ikm comes from pw_key, which is XOR-ed in full. Hashing
+    the fingerprint first would change the key for every existing database
+    with no security gain, so the derivation stays as it is.
     """
     ikm = device_fingerprint.encode("ascii")
     salt = b"clipsync-at-rest-salt"

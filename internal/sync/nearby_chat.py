@@ -74,7 +74,11 @@ from internal.protocol.codec import (
 
 # Same-package reuse: received-file names MUST be sanitized exactly like
 # clipboard file transfers, so share the one implementation.
-from internal.sync.file_transfer import _IncomingDiskReservations, _sanitize_file_name
+from internal.sync.file_transfer import (
+    _IncomingDiskReservations,
+    _reserve_dest_name,
+    _sanitize_file_name,
+)
 from internal.transport.relay import MAX_RELAY_FRAME, frame_limit_for
 
 logger = logging.getLogger(__name__)
@@ -2398,13 +2402,12 @@ class ChatManager:
             entry.status = "failed"
             fires.append((session.session_id, transfer_id, False, "", "error_security"))
             return fires
-        if dest_path.exists():
-            stem, suffix = dest_path.stem, dest_path.suffix
-            counter = 1
-            while dest_path.exists():
-                dest_path = receive_dir / f"{stem} ({counter}){suffix}"
-                counter += 1
         try:
+            # The same O_EXCL reservation the clipboard file transfers use:
+            # both managers write this directory under their own locks, and an
+            # exists()-loop here raced the other's placeholder — its os.replace
+            # then overwrote this finished file on POSIX.
+            dest_path = _reserve_dest_name(dest_path)
             temp_path.replace(dest_path)
         except OSError:
             logger.error("chat: finalize rename failed for %s", transfer_id[:8], exc_info=True)

@@ -412,16 +412,17 @@ def test_filter_rtf_only_sensitive_clip_becomes_plain_text():
     assert b"[FILTERED]" in out.types[ContentType.TEXT]
 
 
-def test_strip_first_order_makes_tagged_card_detectable():
-    # Digits split across inline tags are invisible to the filter on raw
-    # markup but detectable after the plain-text strip — this locks in the
-    # strip-then-filter order of the outgoing sync path.
+def test_tagged_card_is_detectable_in_html_and_after_strip():
+    # Digits split across inline tags are invisible to a raw-markup regex, so
+    # detection reads the extracted visible text: the HTML payload is caught
+    # as it stands, and the plain-text strip catches it too.  Both halves of
+    # the outgoing sync path must see the same secret.
     from internal.clipboard.filter import ALL_CATEGORIES, ContentFilter
 
     html = b"<span>4111</span><span>1111</span><span>1111</span><span>1111</span>"
     f = ContentFilter(ALL_CATEGORIES)
     raw = _mk_content({ContentType.HTML: html})
-    assert f.is_sensitive(raw) is False
+    assert f.is_sensitive(raw) is True
     stripped = strip_rich_formats(raw)
     assert stripped.types[ContentType.TEXT] == b"4111 1111 1111 1111"
     assert f.is_sensitive(stripped) is True

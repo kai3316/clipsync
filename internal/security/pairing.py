@@ -608,8 +608,10 @@ class PairingManager:
                     self._set_status_locked(peer_id, PAIRING_STATUS_PENDING)
             # Attempts are cleared only on a successful confirm_pairing(), a
             # deliberate local pairing attempt, or a certificate-change restart.
+        # No part of the code in the log: logs travel to peers and support
+        # bundles, and half a code is a 10^4 search space instead of 10^8.
         logger.info(
-            "Shared pairing code for %s: %s**** (derived from cert fingerprints)", peer_id, code[:4]
+            "Shared pairing code generated for %s (derived from cert fingerprints)", peer_id
         )
         if self._on_new_pairing:
             try:

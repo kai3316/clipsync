@@ -1,5 +1,6 @@
 """Sensitive content filtering for clipboard data."""
 
+import html
 import logging
 import re
 from dataclasses import replace
@@ -134,6 +135,31 @@ def _rtf_to_text(data: bytes) -> str:
     text = text.replace("{", " ").replace("}", " ")
     text = text.replace("\x00", "\\").replace("\x01", "{").replace("\x02", "}")
     return re.sub(r"\s+", " ", text).strip()
+
+
+# ---------------------------------------------------------------------------
+# HTML → visible-text extraction (best effort, for detection only)
+# ---------------------------------------------------------------------------
+
+# <script>/<style> bodies are never displayed.
+_HTML_HIDDEN_RE = re.compile(r"(?is)<(script|style)[^>]*>.*?</\1\s*>")
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def _html_to_text(data: bytes, sep: str = " ") -> str:
+    """Reduce an HTML payload to its visible text (best effort).
+
+    Detection aid only, like ``_rtf_to_text``.  *sep* is what a removed tag
+    leaves behind: markup fragments a secret in both directions —
+    ``4<span>1</span>`` must fuse back into ``41`` (``sep=""``) while a
+    ``<br>`` between words must not fuse them (``sep=" "``) — so detection
+    runs against both readings.  Entities are unescaped twice so a nested
+    ``&amp;#52;`` also resolves to the digit it displays as.
+    """
+    raw = ContentFilter._bytes_to_str(data)
+    raw = _HTML_HIDDEN_RE.sub(" ", raw)
+    stripped = html.unescape(html.unescape(_HTML_TAG_RE.sub(sep, raw)))
+    return re.sub(r"\s+", " ", stripped).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +326,9 @@ class ContentFilter:
         """Return the pattern-matching text for one content type."""
         if ct == ContentType.RTF:
             return _rtf_to_text(data)
+        if ct == ContentType.HTML:
+            # Both readings: tags removed without a trace, and with a space.
+            return _html_to_text(data, "") + "\n" + _html_to_text(data, " ")
         return ContentFilter._bytes_to_str(data)
 
     def _payload_texts(self, content: ClipboardContent) -> list[str]:
@@ -331,12 +360,6 @@ class ContentFilter:
         if not parsed:
             return ""
         return " ".join(item["name"] for item in parsed["files"])
-
-    def _rtf_is_sensitive(self, data: bytes) -> bool:
-        """True if the RTF payload's visible text matches an active pattern."""
-        if not self._enabled:
-            return False
-        return self._matches_text(_rtf_to_text(data))
 
     # ------------------------------------------------------------------
     # Detection
@@ -397,12 +420,14 @@ class ContentFilter:
     def filter_content(self, content: ClipboardContent) -> ClipboardContent:
         """Return a sanitized copy of *content*.
 
-        Every match of every enabled pattern in TEXT and HTML content is
-        replaced with ``[FILTERED]``.  A matching RTF payload is dropped
-        instead of rewritten — the redaction ran over extracted visible
-        text, so splicing ``[FILTERED]`` back into RTF markup is not
-        meaningful.  An RTF-only clip that loses its payload keeps its
-        redacted plain text as a TEXT format so it still syncs.
+        Every match of every enabled pattern in TEXT and URL content is
+        replaced with ``[FILTERED]``.  A matching RTF or HTML payload is
+        dropped instead of rewritten — the detection ran over extracted
+        visible text, and splicing ``[FILTERED]`` back into markup is not
+        meaningful (tags and entities can fragment a secret so the raw markup
+        never matches while the rendered text does).  A markup-only clip that
+        loses its payload keeps its redacted plain text as a TEXT format so it
+        still syncs.
         """
         filtered_types: dict[ContentType, bytes] = {}
 
@@ -410,11 +435,16 @@ class ContentFilter:
             data = content.types.get(ct)
             if data is None:
                 continue
-            if ct == ContentType.RTF:
-                if not self._rtf_is_sensitive(data):
-                    filtered_types[ct] = data  # clean RTF passes through
+            if ct in (ContentType.RTF, ContentType.HTML):
+                if not self._matches_text(self._inspectable_text(ct, data)):
+                    filtered_types[ct] = data  # clean markup passes through
                 continue
-            filtered_types[ct] = self._redact(self._inspectable_text(ct, data)).encode("utf-8")
+            text = self._inspectable_text(ct, data)
+            redacted = self._redact(text)
+            # Untouched bytes pass through verbatim: a non-UTF-8 payload that
+            # matched nothing must not be transcoded into mojibake on the way
+            # out (the latin-1 fallback decode is for detection only).
+            filtered_types[ct] = data if redacted == text else redacted.encode("utf-8")
 
         # Hoisted: it parses the offer once per call and does not depend on the
         # format being looked at, but it sat inside the loop below and was
@@ -439,6 +469,16 @@ class ContentFilter:
             and ContentType.HTML not in filtered_types
         ):
             plain = self._redact(_rtf_to_text(content.types[ContentType.RTF]))
+            if plain:
+                filtered_types[ContentType.TEXT] = plain.encode("utf-8")
+
+        if (
+            ContentType.HTML in content.types
+            and ContentType.HTML not in filtered_types
+            and ContentType.TEXT not in filtered_types
+            and ContentType.RTF not in filtered_types
+        ):
+            plain = self._redact(_html_to_text(content.types[ContentType.HTML]))
             if plain:
                 filtered_types[ContentType.TEXT] = plain.encode("utf-8")
 
