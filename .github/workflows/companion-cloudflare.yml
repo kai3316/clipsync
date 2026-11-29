@@ -1,0 +1,51 @@
+name: Deploy phone companion to Cloudflare Pages
+
+# The phone page in `internal/web/static/mobile.html` is served by the sidecar
+# for LAN access, and published as a static site for the remote (cross-network)
+# companion at https://clipsync-companion.pages.dev/.  The static build strips
+# the server-injected token and installs the remote transport; see
+# `scripts/build-companion-pwa.mjs`.
+#
+# It used to be deployed by hand, which is how the published page drifted a
+# release behind the app.  This job keeps the two in step: a change to the phone
+# page (or the build script) publishes it with the same Cloudflare secrets the
+# docs deployment uses.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "internal/web/static/**"
+      - "scripts/build-companion-pwa.mjs"
+      - ".github/workflows/companion-cloudflare.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-companion-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build the companion site
+        run: node scripts/build-companion-pwa.mjs --out dist/companion
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@4 pages deploy dist/companion \
+            --project-name clipsync-companion \
+            --branch main
