@@ -6981,8 +6981,13 @@ async function translateText() {
                     <button type="button" :disabled="!updateState.path" @click="openUpdateFolder">{{ t("打开所在文件夹") }}</button>
                   </div>
                 </div>
-                <p v-if="updateInstallable" class="note setting-note">{{ t("下载并安装最新版本，完成后应用会自动重启。") }}</p>
-                <p v-else class="note setting-note">{{ t("自动下载最新版本，下载完成后提示你手动替换旧版本。") }}</p>
+                <!-- Installing is not what that card offers while a candidate is
+                     unverified: leaving the install-note line under it read as a
+                     second, contradicting instruction. -->
+                <template v-if="!updateRejected">
+                  <p v-if="updateInstallable" class="note setting-note">{{ t("下载并安装最新版本，完成后应用会自动重启。") }}</p>
+                  <p v-else class="note setting-note">{{ t("自动下载最新版本，下载完成后提示你手动替换旧版本。") }}</p>
+                </template>
               </section>
               <section v-show="showSettingsCard('diagnostics')" id="settings-diagnostics" class="settings-section">
                 <h2>{{ t("诊断与维护") }}</h2>

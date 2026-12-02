@@ -298,6 +298,14 @@ header p { margin-top: 7px; font-size: 12px; }
    — the favorites page — puts its toolbar in the flow below the strip, where the
    sticky offset would land it on top of the strip.  One row, two placements. */
 .toolbar--inset { position: static; padding: 0; }
+/* The favorites toolbar: the search box and the actions are two things, and the
+   actions are one cluster.  Unwrapped, the search grew to its 420px cap and the
+   last icon (import) dropped to a line of its own the moment the sync button
+   joined the row.  With the cluster kept together, a narrow window wraps the
+   whole group under the search instead of splitting it. */
+.favorites-toolbar > .search { flex: 1 1 240px; width: auto; min-width: 140px; }
+.favorites-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.favorites-toolbar-actions > button { flex-shrink: 0; }
 /* A `<select>` in a toolbar takes the row's control height and what the row has
    left rather than its own preferred width, because the row it sits in is the row
    that wraps.  Both pages that have one wrote this rule out for themselves, with
@@ -1031,6 +1039,15 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
 /* White in both themes on purpose: a QR code has to be dark-on-light to scan. */
 .qr-image { display: block; margin: 16px auto 12px; background: #fff; border: 1px solid var(--line); border-radius: 4px; }
 .about-version { font-size: 15px; font-weight: 600; }
+/* The About card and dialog share this body: a line of version, two sentences,
+   one row of links, the folded chord sheet, the licence.  The margins are set
+   here because the card's own `p` rules are the settings card's, and the links
+   are a card action row (left edge) rather than an indented control row. */
+.about-panel > p { margin: 0 0 10px; }
+.about-panel > .about-version { margin: 16px 0 8px; }
+.about-panel > .setting-actions { margin: 16px 0 18px; }
+.about-panel > .about-license { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+.about-panel > .shortcut-list { margin: 0 0 4px; }
 /* The shortcut sheet, folded: a reader who wants it opens it, and everyone else
    is not shown a table in a box that says what this program is. */
 .shortcut-list { margin: 14px 0 0; font-size: 13px; }
@@ -1043,6 +1060,14 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
   border-radius: 4px; background: var(--code); font-family: var(--font-mono); font-size: 12px;
 }
 .modal-wide { width: min(560px, calc(100% - 36px)); }
+/* The favorites sync picker: a column of device rows.  It started as a bare
+   `<ul>` with `setting-block`, which indented it by the settings label column and
+   left the browser's bullets outside the buttons. */
+.sync-target-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
+.sync-target { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; }
+.sync-target__name { min-width: 0; overflow-wrap: anywhere; }
+.sync-target__state { flex-shrink: 0; font-size: 12px; color: var(--muted); }
+.sync-target__state--online { color: var(--accent-text); }
 /* A field in a dialog: its name on one line and its control under it, both the
    dialog's full width.  The cards put a name beside its control because a card is
    over 700px wide; a dialog is 420, and a 168px name column beside a box leaves

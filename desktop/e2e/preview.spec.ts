@@ -953,3 +953,67 @@ test("a dialog's buttons are not flush against the field above them", async ({ p
   expect(sent!.above).toBe("label");
   expect(sent!.gap, `the buttons sit ${sent!.gap}px under the field`).toBeGreaterThanOrEqual(16);
 });
+
+
+/** The favorites page's toolbar grew a sync button, and the only place the
+ *  regression showed was its row: the search box grew to its 420px cap and the
+ *  import icon fell to a line of its own, which is what a reader sees first. */
+test("the favorites toolbar keeps its actions on one row", async ({ page }) => {
+  const failures = await open(page, 1120);
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  const bar = page.locator(".favorites-toolbar");
+  await expect(bar).toBeVisible();
+  // One row: every control starts at the same top (the search field is one pixel
+  // taller, hence the tolerance rather than exact equality).
+  const metrics = await bar.evaluate((el) => {
+    const items = [...el.querySelectorAll("button, .search")] as HTMLElement[];
+    const tops = items.map((item) => item.getBoundingClientRect().top);
+    return {
+      spread: Math.round(Math.max(...tops) - Math.min(...tops)),
+      height: Math.round(el.getBoundingClientRect().height),
+    };
+  });
+  expect(metrics.spread, "the toolbar controls are not on one row").toBeLessThan(8);
+  expect(metrics.height, "the toolbar wrapped").toBeLessThan(60);
+
+  // The picker is a column of rows, not a bulleted list indented by the settings
+  // label column (both were visible in the first cut).
+  await page.getByRole("button", { name: T("同步到设备", "Sync to device"), exact: true }).click();
+  const list = page.locator(".sync-target-list");
+  await expect(list).toBeVisible();
+  expect(await list.evaluate((el) => getComputedStyle(el).listStyleType)).toBe("none");
+  expect(await page.locator(".sync-target-list li button").count()).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
+  expect(failures).toEqual([]);
+});
+
+/** The About body moved from a dialog into a settings card; the first cut used
+ *  the indented control-row class for its links, so they started 190px in from
+ *  the card's own edge. */
+test("the about card aligns its links with the card's edge", async ({ page }) => {
+  const failures = await open(page, 1120);
+  await page.getByRole("button", { name: T("设置", "Settings"), exact: true }).click();
+  await page.getByRole("button", { name: T("关于", "About"), exact: true }).first().click();
+  const card = page.locator("#settings-about");
+  await expect(card).toBeVisible();
+  const measured = await card.evaluate((el) => {
+    const heading = el.querySelector("h2") as HTMLElement;
+    const actions = el.querySelector(".setting-actions") as HTMLElement;
+    return {
+      heading: Math.round(heading.getBoundingClientRect().left),
+      actions: Math.round(actions.getBoundingClientRect().left),
+      overflow: el.scrollWidth - el.clientWidth,
+    };
+  });
+  expect(
+    Math.abs(measured.actions - measured.heading),
+    "the link row is indented away from the card's edge",
+  ).toBeLessThanOrEqual(2);
+  expect(measured.overflow).toBe(0);
+
+  // The same card at the narrow window: wrapping is fine, sideways scrolling is not.
+  await page.setViewportSize({ width: 460, height: 844 });
+  await page.waitForTimeout(250);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBe(0);
+  expect(failures).toEqual([]);
+});

@@ -531,23 +531,29 @@ function report(saved: boolean) {
       </div>
 
       <div v-if="tab === 'browse'" class="page-col" role="tabpanel" id="favorites-panel-browse" aria-labelledby="favorites-tab-browse">
-        <div class="toolbar toolbar--inset">
+        <div class="toolbar toolbar--inset favorites-toolbar">
           <label class="search"><Search :size="17" /><input ref="searchInput" :aria-label="t('搜索收藏')" :placeholder="t('搜索收藏')"
             :value="searchText" maxlength="512" :disabled="!props.enabled"
             @input="typeSearch(($event.target as HTMLInputElement).value)"
             @keydown.esc.prevent="clearSearch"
           /><button v-if="searchText" type="button" class="search-clear" :aria-label="t('清除搜索')" :title="t('清除搜索')" @click.prevent="clearSearch"><X :size="14" /></button></label>
-          <button class="icon-button" :aria-label="t('刷新收藏')" :title="t('刷新收藏')" :disabled="busy || state.loading" @click="refreshNow"><RefreshCw :size="18" :class="{ spinning: state.loading }" /></button>
-          <!-- Only shown when there is somewhere to sync to: a button that can
-               only open a picker with nothing in it is a control that reports
-               the absence of a pairing, which the devices page already does. -->
-          <button v-if="syncTargets.length" :aria-label="t('同步到设备')" :title="t('同步到设备')" :disabled="busy || syncBusy" @click="openSyncPicker"><SendHorizontal :size="18" />{{ t("同步到设备") }}</button>
-          <button v-if="!state.selecting" class="icon-button" :aria-label="t('批量选择收藏')" :title="t('批量选择收藏')" :disabled="busy || !state.items.length" @click="props.store.selectMode(true)"><ListChecks :size="18" /></button>
-          <button :aria-label="t('新建收藏')" :disabled="busy" @click="editHere(store.create)"><Plus :size="18" />{{ t("新建") }}</button>
-          <button class="icon-button" :aria-label="t('导出全部收藏')" :title="t('选择导出格式')" :disabled="busy || !state.libraryTotal" @click="exportMenu"><Download :size="18" /></button>
-          <!-- Import has no disabled-on-empty-list logic: an empty library is
-               exactly when a reader reaches for it. -->
-          <button class="icon-button" :aria-label="t('导入收藏')" :title="t('从 ClipSync 导出的 JSON 文件导入收藏')" :disabled="busy" @click="importNow"><Upload :size="18" /></button>
+          <!-- The buttons are one cluster: wrapping the row must never drop a
+               single icon onto a line of its own, which is what happened once the
+               sync button joined the row (search grew to its 420px cap and the
+               import button fell to a second line). -->
+          <div class="favorites-toolbar-actions">
+            <button class="icon-button" :aria-label="t('刷新收藏')" :title="t('刷新收藏')" :disabled="busy || state.loading" @click="refreshNow"><RefreshCw :size="18" :class="{ spinning: state.loading }" /></button>
+            <!-- Only shown when there is somewhere to sync to: a button that can
+                 only open a picker with nothing in it is a control that reports
+                 the absence of a pairing, which the devices page already does. -->
+            <button v-if="syncTargets.length" :aria-label="t('同步到设备')" :title="t('同步到设备')" :disabled="busy || syncBusy" @click="openSyncPicker"><SendHorizontal :size="18" />{{ t("同步到设备") }}</button>
+            <button v-if="!state.selecting" class="icon-button" :aria-label="t('批量选择收藏')" :title="t('批量选择收藏')" :disabled="busy || !state.items.length" @click="props.store.selectMode(true)"><ListChecks :size="18" /></button>
+            <button :aria-label="t('新建收藏')" :disabled="busy" @click="editHere(store.create)"><Plus :size="18" />{{ t("新建") }}</button>
+            <button class="icon-button" :aria-label="t('导出全部收藏')" :title="t('选择导出格式')" :disabled="busy || !state.libraryTotal" @click="exportMenu"><Download :size="18" /></button>
+            <!-- Import has no disabled-on-empty-list logic: an empty library is
+                 exactly when a reader reaches for it. -->
+            <button class="icon-button" :aria-label="t('导入收藏')" :title="t('从 ClipSync 导出的 JSON 文件导入收藏')" :disabled="busy" @click="importNow"><Upload :size="18" /></button>
+          </div>
         </div>
         <!-- The export lands in Downloads (or the data folder when there is
              none), and the path is the only thing that says where.  Reading it
@@ -732,11 +738,11 @@ function report(saved: boolean) {
     <AppDialog ref="syncDialog" heading-id="favorites-sync-title" :title="t('同步到设备')" @close="syncOpen = false" @cancel="syncOpen = false">
       <template v-if="syncOpen">
         <p class="note">{{ t("把收藏发送到另一台已配对的设备；对方需要在线。") }}</p>
-        <ul class="setting-block sync-target-list" :aria-label="t('已配对的设备')">
+        <ul class="sync-target-list" :aria-label="t('已配对的设备')">
           <li v-for="device in syncTargets" :key="device.id">
-            <button type="button" :disabled="syncBusy || !syncOnline(device)" @click="syncTo(device)">
-              <span>{{ deviceLabel(device) }}</span>
-              <span class="note">{{ syncOnline(device) ? t("在线") : t("离线") }}</span>
+            <button type="button" class="sync-target" :disabled="syncBusy || !syncOnline(device)" @click="syncTo(device)">
+              <span class="sync-target__name">{{ deviceLabel(device) }}</span>
+              <span class="sync-target__state" :class="{ 'sync-target__state--online': syncOnline(device) }">{{ syncOnline(device) ? t("在线") : t("离线") }}</span>
             </button>
           </li>
         </ul>

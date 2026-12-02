@@ -43,7 +43,7 @@ const emit = defineEmits<{ openLink: [target: AboutLinkTarget] }>();
     <p class="muted">{{ t("跨平台剪贴板共享，支持 Windows、macOS 和 Linux。") }}</p>
     <p class="muted">{{ t("在设备之间实时共享剪贴板内容与文件。") }}</p>
     <p v-if="props.message" role="status" class="note">{{ props.message }}</p>
-    <div class="setting-actions">
+    <div class="setting-actions setting-actions--card">
       <button type="button" :disabled="props.busy" @click="emit('openLink', 'homepage')"><Link :size="17" />{{ t("项目主页") }}</button>
       <button type="button" :disabled="props.busy" @click="emit('openLink', 'releases')"><Globe :size="17" />{{ t("最新版本") }}</button>
       <button type="button" :disabled="props.busy" @click="emit('openLink', 'sponsor')"><Heart :size="17" />{{ t("赞助") }}</button>
