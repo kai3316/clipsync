@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { Star, Search, Plus, RefreshCw, Copy, Check, Pencil, Trash2, Save, X, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Download, Upload, GripVertical, FolderPlus, MoreHorizontal, ListChecks } from "@lucide/vue";
+import { Star, Search, Plus, RefreshCw, Copy, Check, Pencil, Trash2, Save, X, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Download, Upload, GripVertical, FolderPlus, MoreHorizontal, ListChecks, SendHorizontal } from "@lucide/vue";
 import { t } from "../i18n";
-import type { FavoriteSummary } from "../api/types";
+import { bridge } from "../api/bridge";
+import type { Device, FavoriteSummary } from "../api/types";
 import type { createFavoritesStore } from "../stores/favorites";
 import { openContextMenu } from "../lib/context-menu";
+import { deviceLabel } from "../lib/device-row";
+import { useDialog } from "../lib/use-dialog";
 import ErrorDetail from "./ErrorDetail.vue";
 import EmptyState from "./EmptyState.vue";
+import AppDialog from "./AppDialog.vue";
 import { tabKeydown } from "../lib/tabs";
 import { SEARCH_DEBOUNCE_MS } from "../lib/search-box";
 import { previewText, shortTime } from "../i18n/format";
@@ -17,6 +21,10 @@ const props = defineProps<{
   /** Say that a click did something, for the clicks this pane cannot show.
    * The window owns the notice stack and hands one down. */
   notify?: (message: string) => void;
+  /** The machine's device rows, for the library's own sync-to-a-peer action.
+   *  The window already holds the list; a page that read its own copy would be
+   *  a second answer to which devices exist. */
+  devices?: Device[];
 }>();
 const state = props.store.state;
 /** Favourites written before pictures were stored kept the history placeholder
@@ -38,6 +46,63 @@ function favoriteTitle(item: FavoriteSummary) {
   return item.title || t("未命名");
 }
 const busy = computed(() => !props.enabled || state.pending);
+
+/* ── Sending the library to a paired device ──────────────────────────── */
+
+/** Whether a device's link is up.
+ *
+ * The same reading the device list makes: a pairing is what allows a sync, and
+ * an offline peer is the one case the picker explains rather than hides. */
+function syncOnline(device: Device) {
+  return device.connection_state === "online";
+}
+/** The peers this page can push to: a completed pairing, connected first.
+ *
+ * Ordered rather than filtered by connection, because the reader may well open
+ * the picker while the phone is still coming up — the note says so and the row
+ * is still named, which is a better answer than a list that looks empty. */
+const syncTargets = computed(() => (props.devices || [])
+  .filter((device) => device.paired && !device.archived)
+  .slice()
+  .sort((left, right) => Number(syncOnline(right)) - Number(syncOnline(left))
+    || deviceLabel(left).localeCompare(deviceLabel(right), undefined, { numeric: true, sensitivity: "base" })));
+const onlineSyncTargets = computed(() => syncTargets.value.filter(syncOnline));
+const syncOpen = ref(false);
+const syncBusy = ref(false);
+const syncMessage = ref("");
+const syncDialog = useDialog(syncOpen, () => { syncMessage.value = ""; });
+function openSyncPicker() {
+  syncMessage.value = "";
+  syncOpen.value = true;
+}
+/** Push the library to one device and report what moved.
+ *
+ * The counts, not "done": a sync that sent nothing because the peer had it all
+ * already is a different outcome from one that applied nothing.  The list is
+ * re-read only when something was applied — a pure send changes nothing here —
+ * and the dialog closes on success because the toast in the window already
+ * says the counts and the rows under it are still the reader's. */
+async function syncTo(device: Device) {
+  if (syncBusy.value || !syncOnline(device)) return;
+  syncBusy.value = true;
+  syncMessage.value = "";
+  try {
+    const result = await bridge.syncFavorites(device.id);
+    const message = t("已同步到 {name}：发送 {sent} 条，应用 {applied} 条，跳过 {skipped} 条", {
+      name: deviceLabel(device), sent: result.sent, applied: result.applied, skipped: result.skipped,
+    });
+    syncMessage.value = message;
+    say(message);
+    syncOpen.value = false;
+    if (result.applied > 0) await props.store.refresh();
+  } catch (error) {
+    const detail = String((error as { message?: unknown } | null)?.message || "");
+    syncMessage.value = detail ? t("同步失败：{message}", { message: detail }) : t("同步失败");
+    say(syncMessage.value);
+  } finally {
+    syncBusy.value = false;
+  }
+}
 
 /* ── The page's two jobs ─────────────────────────────────────────────── */
 
@@ -473,6 +538,10 @@ function report(saved: boolean) {
             @keydown.esc.prevent="clearSearch"
           /><button v-if="searchText" type="button" class="search-clear" :aria-label="t('清除搜索')" :title="t('清除搜索')" @click.prevent="clearSearch"><X :size="14" /></button></label>
           <button class="icon-button" :aria-label="t('刷新收藏')" :title="t('刷新收藏')" :disabled="busy || state.loading" @click="refreshNow"><RefreshCw :size="18" :class="{ spinning: state.loading }" /></button>
+          <!-- Only shown when there is somewhere to sync to: a button that can
+               only open a picker with nothing in it is a control that reports
+               the absence of a pairing, which the devices page already does. -->
+          <button v-if="syncTargets.length" :aria-label="t('同步到设备')" :title="t('同步到设备')" :disabled="busy || syncBusy" @click="openSyncPicker"><SendHorizontal :size="18" />{{ t("同步到设备") }}</button>
           <button v-if="!state.selecting" class="icon-button" :aria-label="t('批量选择收藏')" :title="t('批量选择收藏')" :disabled="busy || !state.items.length" @click="props.store.selectMode(true)"><ListChecks :size="18" /></button>
           <button :aria-label="t('新建收藏')" :disabled="busy" @click="editHere(store.create)"><Plus :size="18" />{{ t("新建") }}</button>
           <button class="icon-button" :aria-label="t('导出全部收藏')" :title="t('选择导出格式')" :disabled="busy || !state.libraryTotal" @click="exportMenu"><Download :size="18" /></button>
@@ -656,6 +725,28 @@ function report(saved: boolean) {
         </div>
       </div>
     </template>
+    <!-- Where the library goes.  A paired device is named here rather than
+         assumed, and an offline one is kept on the list with its state so the
+         page can say why it cannot be picked instead of showing an empty
+         picker. -->
+    <AppDialog ref="syncDialog" heading-id="favorites-sync-title" :title="t('同步到设备')" @close="syncOpen = false" @cancel="syncOpen = false">
+      <template v-if="syncOpen">
+        <p class="note">{{ t("把收藏发送到另一台已配对的设备；对方需要在线。") }}</p>
+        <ul class="setting-block sync-target-list" :aria-label="t('已配对的设备')">
+          <li v-for="device in syncTargets" :key="device.id">
+            <button type="button" :disabled="syncBusy || !syncOnline(device)" @click="syncTo(device)">
+              <span>{{ deviceLabel(device) }}</span>
+              <span class="note">{{ syncOnline(device) ? t("在线") : t("离线") }}</span>
+            </button>
+          </li>
+        </ul>
+        <p v-if="!onlineSyncTargets.length" class="note" role="status">{{ t("设备需要在线才能同步，请先连接或等待它上线。") }}</p>
+        <p v-if="syncMessage" role="status" class="note">{{ syncMessage }}</p>
+      </template>
+      <template #actions>
+        <button autofocus @click="syncOpen = false">{{ t("关闭") }}</button>
+      </template>
+    </AppDialog>
     <dialog ref="deleteDialog" class="modal" aria-labelledby="favorite-delete-title" @close="deleting = null" @cancel="deleting = null">
       <h2 id="favorite-delete-title">{{ t("删除收藏？") }}</h2><p>{{ t("{title} 将被永久删除。", { title: deleting?.title || t('未命名') }) }}</p>
       <p v-if="state.error" class="modal-error small" role="alert" :title="state.error.code">{{ state.error.message }}</p>

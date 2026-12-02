@@ -16,6 +16,11 @@ METHODS = frozenset({
     "favorites.copy", "favorites.batch_add", "favorites.batch_delete",
     "favorites.export", "favorites.import", "favorites.group_create",
     "favorites.group_rename", "favorites.group_delete",
+    # The one-click union sync with a paired, connected LAN device.  Not a
+    # mutation of this machine's library by itself, so it is not in the batch
+    # of commands that publish ``favorites.changed`` below: the runtime
+    # publishes it when the merge actually added rows.
+    "favorites.sync",
 })
 
 
@@ -36,6 +41,14 @@ def dispatch_favorites(app, method, params, validate):
         "content": (str, lambda v: len(v) <= 65536),
         "group": (str, lambda v: len(v) <= 128),
     }
+    if method == "favorites.sync":
+        # A click, not a setting: the target must be one paired device the
+        # runtime can reach over the LAN, and the runtime answers which of the
+        # three refusals applies.  Locked/runtime-down gating is the existing
+        # ``require_runtime`` rule shared with the other LAN commands, so this
+        # adds no second authority check.
+        validate(params, {"peer_id": (str, lambda v: 0 < len(v) <= 128)}, ("peer_id",))
+        return app.require_runtime().sync_favorites(params["peer_id"])
     if method == "favorites.list":
         validate(params, {
             "query": (str, lambda v: len(v) <= 512),

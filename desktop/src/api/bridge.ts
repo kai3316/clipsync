@@ -118,6 +118,13 @@ export const bridge = {
    *  here: `added` is what landed, `skipped` what the library already held. */
   importFavorites: (path: string) =>
     command<{ added: number; skipped: number; total: number }>("import_favorites", { path }),
+  /** Send this machine's library to one device and apply the library it sends
+   *  back, as one exchange: `sent` and `applied` are what moved in each
+   *  direction, `skipped` what the other side already held.  The peer id is the
+   *  device the reader picked; the sidecar owns both ends of the exchange. */
+  syncFavorites: (peerId: string) =>
+    command<{ ok: boolean; sent: number; applied: number; skipped: number }>(
+      "sync_favorites", { peerId }),
   status: () => command<AppStatus>("get_app_status"),
   history: (query: string, offset: number, limit: number, kind: string, sort: string) =>
     command<HistoryPage>("list_history", { query, offset, limit, kind, sort }),
@@ -494,6 +501,12 @@ export const bridge = {
   updateOpenFolder: () => command<UpdateOpenFolderResult>("update_open_folder"),
   updateInstall: () => command<UpdateInstallResult>("update_install"),
   updateInstallReady: () => command<UpdateInstallResult>("update_install_ready"),
+  // The install the "install anyway" choice asks for: a candidate the sidecar
+  // kept instead of deleting, whose authenticity it could not settle.  This is
+  // the only route to it, and the host re-checks the bytes it was handed before
+  // running anything -- the sidecar never installs a rejected candidate itself.
+  updateInstallUnverified: () =>
+    command<{ ok: boolean; installed: boolean; reason?: string }>("update_install_unverified"),
   openDataFolder: (which: "data" | "backups") =>
     command<{ ok: boolean; folder: string }>("open_data_folder", { which }),
   openAboutLink: (target: "homepage" | "releases" | "sponsor") =>

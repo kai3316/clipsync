@@ -653,7 +653,11 @@ export interface MacosPermissions {
 // `fraction` is 0–1 and `downloaded`/`total` are bytes (0 when unknown).
 // `installing` is the one phase the sidecar never emits: replacing the running
 // installation is the host's job, and it publishes that phase itself.
-export type UpdatePhase = "idle" | "downloading" | "ready" | "installing" | "failed";
+// `rejected` is a candidate the sidecar kept instead of deleting: its bytes
+// matched a digest this machine could check, but it could not be tied to the
+// release, so nothing installs it on its own.  The card offers it to the reader
+// as a decision, and `update_install_unverified` is the only way it is run.
+export type UpdatePhase = "idle" | "downloading" | "ready" | "rejected" | "installing" | "failed";
 
 export interface UpdateState {
   phase: UpdatePhase;
@@ -669,6 +673,21 @@ export interface UpdateState {
    *  sidecar older than the field — both of which read as "nothing to say",
    *  which is what the card does with it. */
   verified?: string;
+  /** The rejected candidate's digest, as the sidecar measured it before it
+   *  kept the file.  Present only in the `rejected` phase; the host re-hashes
+   *  the file and refuses to install it if this no longer matches. */
+  sha256?: string;
+  /** Why the sidecar refused to trust the candidate (`hash_mismatch`,
+   *  `signature_mismatch`, `no_release_info`, …).  A reader-facing explanation
+   *  stays in `error`; this is the stable code behind the offer. */
+  rejection?: string;
+  /** Where the rejected candidate came from: `p2p` for one a device sent. */
+  source?: string;
+  /** The device that sent the rejected candidate, when one did. */
+  peer_id?: string;
+  /** The release signature the arrival carried, if any.  The host does not
+   *  verify it on the unverified path — nothing here may claim it is valid. */
+  signature?: string;
 }
 
 export interface UpdateStatusResult {

@@ -5,7 +5,7 @@ import { contextMenuState, runContextMenuItem } from "../src/lib/context-menu";
 import { bridge } from "../src/api/bridge";
 import { createFavoritesStore } from "../src/stores/favorites";
 import FavoritesView from "../src/components/FavoritesView.vue";
-import type { Favorite, FavoritesPage } from "../src/api/types";
+import type { Favorite, FavoritesPage, Device } from "../src/api/types";
 
 vi.mock("../src/api/bridge", () => ({ bridge: {
   favorites: vi.fn(), favorite: vi.fn(), addFavorite: vi.fn(), updateFavorite: vi.fn(),
@@ -14,7 +14,10 @@ vi.mock("../src/api/bridge", () => ({ bridge: {
   importFavorites: vi.fn(), chooseFile: vi.fn(),
   reorderFavorites: vi.fn(), createFavoriteGroup: vi.fn(),
   renameFavoriteGroup: vi.fn(), deleteFavoriteGroup: vi.fn(),
+  syncFavorites: vi.fn(),
 } }));
+/** The mock behind the sync call. */
+const syncFavorites = () => vi.mocked(bridge.syncFavorites);
 const favorite: Favorite = { id: "a", title: "Alpha", content: "FULL body beyond preview",
   group: "Work", position: 2, created: 1, updated: 1 };
 /** What `addFavorite` answers: the new row, or — when the body is already in
@@ -44,6 +47,7 @@ beforeEach(() => {
   vi.mocked(bridge.createFavoriteGroup).mockResolvedValue({ groups: ["Work"] });
   vi.mocked(bridge.renameFavoriteGroup).mockResolvedValue({ renamed: 0, groups: ["Work"] });
   vi.mocked(bridge.deleteFavoriteGroup).mockResolvedValue({ moved: 0, removed: 0, removed_ids: [], groups: [] });
+  syncFavorites().mockResolvedValue({ ok: true, sent: 0, applied: 0, skipped: 0 });
   HTMLDialogElement.prototype.showModal = vi.fn();
   HTMLDialogElement.prototype.close = vi.fn();
 });
@@ -740,6 +744,144 @@ describe("favorites selection", () => {
       await flushPromises();
       expect(bridge.deleteFavorites).toHaveBeenCalledExactlyOnceWith(["a", "b", "c"]);
       expect(store.state.selecting).toBe(false);
+    } finally {
+      view.unmount();
+      store.dispose();
+    }
+  });
+});
+
+describe("favorites sync to a device", () => {
+  // A pairing is what the button is for, an offline one is named with its
+  // state, and a device that was never paired or was archived is not offered.
+  const devices = [
+    { id: "laptop", name: "Laptop", paired: true, connection_state: "offline" },
+    { id: "phone", name: "Phone", paired: true, connection_state: "online" },
+    { id: "stranger", name: "Stranger", paired: false, connection_state: "online" },
+    { id: "archived", name: "Archived", paired: true, archived: true, connection_state: "online" },
+  ] as unknown as Device[];
+
+  async function mounted(overrides: {
+    devices?: Device[];
+    notify?: (message: string) => void;
+  } = {}) {
+    const store = createFavoritesStore(() => true);
+    await store.refresh();
+    const view = mount(FavoritesView, {
+      props: { store, enabled: true, devices, notify: vi.fn(), ...overrides },
+    });
+    return { store, view };
+  }
+
+  it("shows the sync entry only when a device is paired", async () => {
+    // A button that opens an empty picker would report the absence of a pairing
+    // on the library page, which the devices page already does.
+    const store = createFavoritesStore(() => true);
+    await store.refresh();
+    const unpaired = mount(FavoritesView, {
+      props: { store, enabled: true, notify: vi.fn(),
+        devices: [{ id: "d", name: "D", paired: false, connection_state: "online" }] as unknown as Device[] },
+    });
+    try {
+      await flushPromises();
+      expect(unpaired.find('[aria-label="同步到设备"]').exists()).toBe(false);
+    } finally {
+      unpaired.unmount();
+    }
+    const paired = mount(FavoritesView, {
+      props: { store, enabled: true, notify: vi.fn(), devices },
+    });
+    try {
+      await flushPromises();
+      expect(paired.find('[aria-label="同步到设备"]').exists()).toBe(true);
+    } finally {
+      paired.unmount();
+      store.dispose();
+    }
+  });
+
+  it("lists the paired devices with the connected one first", async () => {
+    const { store, view } = await mounted();
+    try {
+      await view.get('[aria-label="同步到设备"]').trigger("click");
+      await flushPromises();
+      const rows = view.findAll(".sync-target-list li button");
+      expect(rows).toHaveLength(2);
+      // Connected first: the row a reader is most likely to want is at the top.
+      expect(rows[0].text()).toContain("Phone");
+      expect(rows[0].text()).toContain("在线");
+      expect(rows[1].text()).toContain("Laptop");
+      expect(rows[1].text()).toContain("离线");
+      // An offline device is shown and refused, rather than hidden with no word
+      // about why it cannot be picked.
+      expect((rows[1].element as HTMLButtonElement).disabled).toBe(true);
+      const listed = view.get(".sync-target-list").text();
+      expect(listed).not.toContain("Stranger");
+      expect(listed).not.toContain("Archived");
+    } finally {
+      view.unmount();
+      store.dispose();
+    }
+  });
+
+  it("says a device has to be online when none of them is", async () => {
+    const offline = [
+      { id: "phone", name: "Phone", paired: true, connection_state: "offline" },
+    ] as unknown as Device[];
+    const { store, view } = await mounted({ devices: offline });
+    try {
+      await view.get('[aria-label="同步到设备"]').trigger("click");
+      await flushPromises();
+      expect(view.text()).toContain("设备需要在线才能同步");
+      expect((view.get(".sync-target-list li button").element as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      view.unmount();
+      store.dispose();
+    }
+  });
+
+  it("syncs to the chosen device and reports what moved", async () => {
+    const notify = vi.fn();
+    syncFavorites().mockResolvedValueOnce({ ok: true, sent: 3, applied: 2, skipped: 1 });
+    const { store, view } = await mounted({ notify });
+    try {
+      const reads = vi.mocked(bridge.favorites).mock.calls.length;
+      await view.get('[aria-label="同步到设备"]').trigger("click");
+      await flushPromises();
+      await view.findAll(".sync-target-list li button")[0].trigger("click");
+      await flushPromises();
+      expect(syncFavorites()).toHaveBeenCalledExactlyOnceWith("phone");
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("已同步到 Phone"));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("发送 3 条"));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("应用 2 条"));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("跳过 1 条"));
+      // Applied rows landed here too, so the list is read again; a pure send
+      // would have left it alone.
+      expect(vi.mocked(bridge.favorites).mock.calls.length).toBe(reads + 1);
+    } finally {
+      view.unmount();
+      store.dispose();
+    }
+  });
+
+  it("reports the host's message when the sync is refused", async () => {
+    const notify = vi.fn();
+    syncFavorites().mockRejectedValueOnce({
+      code: "NOT_CONNECTED", message: "设备不在线", retryable: true,
+    });
+    const { store, view } = await mounted({ notify });
+    try {
+      const reads = vi.mocked(bridge.favorites).mock.calls.length;
+      await view.get('[aria-label="同步到设备"]').trigger("click");
+      await flushPromises();
+      await view.findAll(".sync-target-list li button")[0].trigger("click");
+      await flushPromises();
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("设备不在线"));
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("同步失败"));
+      // The picker stays open over the line that says why, rather than closing
+      // on a failure as if it had worked.
+      expect(view.text()).toContain("同步失败：设备不在线");
+      expect(vi.mocked(bridge.favorites).mock.calls.length).toBe(reads);
     } finally {
       view.unmount();
       store.dispose();

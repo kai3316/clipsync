@@ -204,6 +204,11 @@ vi.mock("../src/api/bridge", () => ({
     // the archive is staged and this build cannot swap itself for that kind of
     // file, so a case about the manual wording says so itself.
     updateInstallReady: vi.fn().mockResolvedValue({ ok: true, installed: false, reason: "up_to_date" }),
+    // The deliberate install of a retained, unverified candidate.  Success by
+    // default; the case that cares says what the host answered.
+    updateInstallUnverified: vi.fn().mockResolvedValue({ ok: true, installed: true }),
+    // The favorites page's own sync-to-a-peer action.
+    syncFavorites: vi.fn().mockResolvedValue({ ok: true, sent: 0, applied: 0, skipped: 0 }),
     openDataFolder: vi.fn().mockResolvedValue({ ok: true, folder: "C:/data" }),
     openAboutLink: vi.fn().mockResolvedValue({ ok: true, url: "https://github.com/kai3316/clipsync" }),
     onMenuAction: vi.fn().mockResolvedValue(() => {}),
@@ -222,6 +227,11 @@ vi.mock("../src/api/bridge", () => ({
     companionQr: vi.fn().mockResolvedValue({
       ok: true, url: "http://10.0.0.2:8080/mobile.html?token=t",
       qr: "data:image/png;base64,AAAA",
+    }),
+    // The remote-access card's enlarged code.  Resolved by default so a case
+    // that turns remote access on does not have to say what the relay drew.
+    companionRemoteQr: vi.fn().mockResolvedValue({
+      ok: true, url: "http://10.0.0.2:8080/mobile.html?remote=1", qr: "data:image/png;base64,BBBB",
     }),
     discoveryStatus: vi.fn().mockResolvedValue({ enabled: true, visible: true }),
     setDiscoveryEnabled: vi.fn().mockResolvedValue({ enabled: false, visible: true }),
@@ -1441,6 +1451,103 @@ describe("history rendering", () => {
         "wss://two.example:8084/mqtt",
       ]);
     } finally { app.unmount(); }
+  });
+
+  /** A companion status in the state a case is about.
+   *
+   * The remote card reads `running` for its own gate and `remote.enabled` for
+   * the switch, so both are always present — the default mock has no `remote`
+   * field at all because no case reached this card before it existed. */
+  function companionPayload(options: { running: boolean; remoteEnabled: boolean }) {
+    const remote = {
+      enabled: options.remoteEnabled, companion_running: options.running, token_set: true,
+      mode: "readonly" as const, brokers: [], default_brokers: [], page_url: "",
+      connected: false, broker: "", phone_online: false, phone_id: "", last_seen: 0,
+      rx: 0, tx: 0, error: "",
+    };
+    return {
+      enabled: options.running, port: 8080, running: options.running,
+      state: options.running ? "running" : "off",
+      access_url: options.running ? "http://10.0.0.2:8080/?token=t" : null,
+      url: options.running ? "http://10.0.0.2:8080/" : null,
+      remote,
+    };
+  }
+  const companionCapabilities = {
+    version: "test", health: "ready", device_name: "Local", session_id: "s",
+    seq: 0, sync_state: "not_started", capabilities: ["companion.status"],
+  };
+
+  it("gates remote access and its QR code on the phone service running", async () => {
+    // The bug this covers: a stopped phone service, a remote-access switch that
+    // could still be turned on, and a QR code drawn for a tunnel with nothing
+    // behind it — the phone scanned a page that could not answer.
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.status).mockResolvedValue(companionCapabilities as any);
+    const stopped = companionPayload({ running: false, remoteEnabled: false });
+    vi.mocked(bridge.companionStatus).mockReset().mockResolvedValue(stopped as any);
+    vi.mocked(bridge.companionRemoteConfigure).mockReset();
+    const app = mountOn("history");
+    try {
+      await flushPromises();
+      await app.get('[aria-label="跨网手机伴侣"]').trigger("click");
+      await flushPromises();
+      const remoteSwitch = () => app.get('[aria-label="远程访问"]');
+      const remoteQr = () => app.findAll(".companion-card--remote .companion-qr__image");
+      // Later cases in this file reach the relay code too, and this mock is not
+      // reset between cases; the claim here is about this case's stopped state.
+      vi.mocked(bridge.companionRemoteQr).mockClear();
+      // Stopped and off: the switch cannot turn it on, and the card says what
+      // has to come up first.  No code is drawn and none is asked for.
+      expect((remoteSwitch().element as HTMLInputElement).disabled).toBe(true);
+      expect(remoteQr()).toHaveLength(0);
+      expect(app.text()).toContain("手机服务已停止，先在上方启动服务。");
+      expect(bridge.companionRemoteQr).not.toHaveBeenCalled();
+
+      // Stopped but currently on: the switch still lets the reader turn it off
+      // — a gate that refuses the way out traps the state it was meant to stop.
+      const enabledWhileStopped = companionPayload({ running: false, remoteEnabled: true });
+      vi.mocked(bridge.companionStatus).mockReset().mockResolvedValue(enabledWhileStopped as any);
+      vi.mocked(bridge.companionRemoteConfigure).mockReset().mockResolvedValue({
+        ...enabledWhileStopped.remote, enabled: false,
+      });
+      vi.mocked(bridge.companionRemoteQr).mockClear();
+      await app.get('[aria-label="刷新服务状态"]').trigger("click");
+      await flushPromises();
+      expect((remoteSwitch().element as HTMLInputElement).disabled).toBe(false);
+      expect(remoteQr()).toHaveLength(0);
+      expect(bridge.companionRemoteQr).not.toHaveBeenCalled();
+      await remoteSwitch().setValue(false);
+      await flushPromises();
+      expect(bridge.companionRemoteConfigure).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: false }));
+
+      // Running: the switch can be turned on again, and the card is back to the
+      // behaviour it had before the gate existed.
+      const running = companionPayload({ running: true, remoteEnabled: false });
+      vi.mocked(bridge.companionStatus).mockReset().mockResolvedValue(running as any);
+      vi.mocked(bridge.companionRemoteConfigure).mockReset().mockResolvedValue({
+        ...running.remote, enabled: true,
+      });
+      await app.get('[aria-label="刷新服务状态"]').trigger("click");
+      await flushPromises();
+      expect((remoteSwitch().element as HTMLInputElement).disabled).toBe(false);
+      await remoteSwitch().setValue(true);
+      await flushPromises();
+      expect(bridge.companionRemoteConfigure).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true }));
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.status).mockResolvedValue({
+        version: "test", health: "ready", device_name: "Local", session_id: "s",
+        seq: 0, sync_state: "not_started",
+      } as any);
+      vi.mocked(bridge.companionStatus).mockReset().mockResolvedValue({
+        enabled: false, port: 8765, running: false, state: "off", access_url: null,
+      } as any);
+      vi.mocked(bridge.companionRemoteConfigure).mockReset();
+    }
   });
 
   it("retries incomplete settings loading when opening settings again", async () => {
@@ -3422,6 +3529,89 @@ describe("history rendering", () => {
       vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
         device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
       vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+    }
+  });
+
+  it("offers a deliberate unverified install for a retained rejected candidate", async () => {
+    // The download worked and the check did not: the sidecar keeps the file and
+    // says where it came from.  Automatic install stays off, but a reader who
+    // knows the file is their own device's can take it — after the card has
+    // said what the risk is and they have said they read it.
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+      device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started",
+      capabilities: ["update.status"] } as any);
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.updateInstallUnverified).mockClear()
+      .mockResolvedValue({ ok: true, installed: true });
+    vi.mocked(bridge.updateOpenFolder).mockClear();
+    // The rejected candidate names the device that sent it; the card reads the
+    // live device list for the name, so the list is populated as a paired peer.
+    vi.mocked(bridge.devices).mockResolvedValue({ items: [
+      { id: "phone", name: "Phone", paired: true, connection_state: "online" } as any,
+    ] });
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      emit({ type: "event", session_id: "s", name: "update.state", data: { state: {
+        phase: "rejected", fraction: 1, downloaded: 100, total: 100, error: "",
+        version: "v2.0.0", path: "C:/Users/me/Downloads/clipsync-update/a.exe",
+        rejection: "signature_mismatch", source: "p2p", peer_id: "phone",
+        signature: "sig", sha256: "sha",
+      } } });
+      await flushPromises();
+      expect(app.text()).toContain("更新文件未能验证");
+      expect(app.text()).toContain("更新文件已收到，但未能通过验证");
+      expect(app.text()).toContain("C:/Users/me/Downloads/clipsync-update/a.exe");
+      // The sidecar's `p2p` is a device, and the card says its name rather than
+      // the code — the peer id alone would be a row nobody can match.
+      expect(app.text()).toContain("来源设备：Phone");
+      expect(app.text()).not.toContain("来源设备：p2p");
+      // The folder is reachable through the update card's own command, not a
+      // second one invented for this state.
+      await app.findAll("button").find(entry => entry.text().includes("打开所在文件夹"))!
+        .trigger("click");
+      await flushPromises();
+      expect(bridge.updateOpenFolder).toHaveBeenCalledOnce();
+
+      // No install without the acknowledgement.
+      await app.findAll("button").find(entry => entry.text().includes("仍要安装（未验证）"))!
+        .trigger("click");
+      await flushPromises();
+      expect(bridge.updateInstallUnverified).not.toHaveBeenCalled();
+      const dialog = app.get('[aria-labelledby="update-unverified-title"]');
+      const confirm = () => dialog.findAll("button")
+        .find(entry => entry.text().trim() === "仍要安装")!;
+      expect((confirm().element as HTMLButtonElement).disabled).toBe(true);
+      await dialog.get('[aria-label="我已了解风险，仍要安装"]').setValue(true);
+      expect((confirm().element as HTMLButtonElement).disabled).toBe(false);
+      await confirm().trigger("click");
+      await flushPromises();
+      expect(bridge.updateInstallUnverified).toHaveBeenCalledOnce();
+      expect(app.text()).toContain("已开始安装未验证的更新。");
+
+      // A later verified archive is the ordinary card again: no unverified
+      // offer, because there is nothing unverified about it.
+      emit({ type: "event", session_id: "s", name: "update.state", data: { state: {
+        phase: "ready", fraction: 1, downloaded: 100, total: 100, error: "",
+        version: "v2.0.0", path: "C:/Users/me/Downloads/clipsync-update/a.exe",
+      } } });
+      await flushPromises();
+      expect(app.text()).not.toContain("更新文件未能验证");
+      expect(app.findAll("button").some(entry => entry.text().includes("仍要安装（未验证）"))).toBe(false);
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+        device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
+      vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
     }
   });
 
@@ -6573,7 +6763,7 @@ describe("the settings rail", () => {
       await flushPromises();
       expect(chips(app).map(chip => chip.text())).toEqual([
         "常规", "快捷键", "剪贴板历史", "粘贴与录制", "文件", "同步", "局域网发现", "网络与高级", "翻译",
-        "安全", "数据备份", "软件更新", "诊断与维护",
+        "安全", "数据备份", "软件更新", "诊断与维护", "关于",
       ]);
       // One click from the strip to the last card, which used to be a group
       // tab and then a chip.
@@ -6590,6 +6780,47 @@ describe("the settings rail", () => {
       const groups = app.findAll('.settings-nav [role="group"]');
       expect(groups.map(group => group.attributes("aria-label"))).toEqual(["通用", "连接", "数据", "系统"]);
       expect(groups[0].get(".settings-nav-label").attributes("aria-hidden")).toBe("true");
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("draws the About card from the settings rail, with the version and the three links", async () => {
+    // The About body used to be a native-menu-only dialog: no visible control
+    // opened it, so the version and the chord sheet were reachable only by
+    // knowing they existed.  The card is the way in; the menu still opens the
+    // same component.
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      const about = chips(app).find(chip => chip.text() === "关于")!;
+      await about.trigger("click");
+      expect(shown(app)).toEqual(["settings-about"]);
+      const card = app.get("#settings-about");
+      // The version is the running build's, and the licence is a line of text
+      // rather than a fourth link.
+      expect(card.text()).toContain("ClipSync test");
+      expect(card.text()).toContain("PolyForm Noncommercial 1.0.0");
+      expect(card.findAll("button").some(entry => entry.text().includes("许可"))).toBe(false);
+      const click = async (label: string) => {
+        const entry = card.findAll("button").find(node => node.text().includes(label))!;
+        await entry.trigger("click");
+        await flushPromises();
+      };
+      vi.mocked(bridge.openAboutLink).mockClear();
+      await click("项目主页");
+      expect(bridge.openAboutLink).toHaveBeenLastCalledWith("homepage");
+      await click("最新版本");
+      expect(bridge.openAboutLink).toHaveBeenLastCalledWith("releases");
+      await click("赞助");
+      expect(bridge.openAboutLink).toHaveBeenLastCalledWith("sponsor");
+      // The shortcut list came with the body, so the card is the whole of what
+      // the dialog used to be.
+      expect(card.find("details.shortcut-list").exists()).toBe(true);
     } finally {
       app.unmount();
     }

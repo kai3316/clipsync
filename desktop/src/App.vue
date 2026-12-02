@@ -34,6 +34,7 @@ import OverviewView from "./components/OverviewView.vue";
 import NoticeStack from "./components/NoticeStack.vue";
 import QuickSearch from "./components/QuickSearch.vue";
 import AiView from "./components/AiView.vue";
+import AboutPanel from "./components/AboutPanel.vue";
 import AppDialog from "./components/AppDialog.vue";
 // The row's two names, shared with the quick search: one rule for what a
 // clip with no text of its own is called.
@@ -208,6 +209,11 @@ const settingsGroups = computed<Array<{ label: string; items: Array<{ id: string
   { label: t("系统"), items: [
     { id: "update", label: t("软件更新") },
     { id: "diagnostics", label: t("诊断与维护") },
+    // 关于 is the card the diagnostics row's button used to open a dialog for:
+    // a reader looking for the version or a chord goes to settings, and the
+    // dialog it replaces was reachable only from the native menu.  It sits
+    // last because it is the one card nothing on the page depends on.
+    { id: "about", label: t("关于") },
   ] },
 ]);
 /** The settings card the rail is pointing at, and the only one on screen.
@@ -843,8 +849,23 @@ function restoreRemoteBrokers(): void {
 /** The switch above the remote QR is the same write as the old buttons: it
  *  saves the current page/permissions/brokers when turning on, and only closes
  *  the relay when turning off. */
+/** Whether the remote-access switch may be turned on.
+ *
+ * On is gated by the local phone service: a relay tunnel with nothing behind it
+ * is a phone shown a QR code for a page that cannot answer.  Off is not gated —
+ * a switch that refuses to let a reader turn off something currently on is a
+ * control that traps the state it was meant to leave. */
+const companionRemoteToggleDisabled = computed(() =>
+  companionRemoteBusy.value || (!companion.value?.running && !companion.value?.remote?.enabled));
 function toggleCompanionRemote(event: Event) {
-  void configureCompanionRemote((event.target as HTMLInputElement).checked);
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  if (enabled && !companion.value?.running) {
+    // The attribute already says disabled; this is the keyboard/synthetic path.
+    input.checked = false;
+    return;
+  }
+  void configureCompanionRemote(enabled);
 }
 async function configureCompanionRemote(enabled?: boolean, pageUrl?: string, rotateToken = false) {
   if (companionRemoteBusy.value) return;
@@ -882,10 +903,13 @@ async function configureCompanionRemote(enabled?: boolean, pageUrl?: string, rot
 /** Read the relay QR without opening its dialog; the companion card draws it
  * inline and the dialog is the enlarged copy.
  *
- * This one works even while the LAN service is stopped: the relay page still
- * opens, it just reports that the computer's companion is not running. */
+ * This one used to work while the LAN service was stopped, on the reasoning
+ * that the relay page still opens and reports the companion as offline.  But a
+ * QR drawn beside a 远程访问 switch that can be turned on is a phone pointing
+ * at a service that cannot answer it: the card gates the switch on the service
+ * now, and hides the code with it. */
 async function loadCompanionRemoteQrPreview() {
-  if (!companion.value?.remote?.enabled || companionRemoteQrBusy.value) return;
+  if (!companion.value?.running || !companion.value?.remote?.enabled || companionRemoteQrBusy.value) return;
   companionRemoteQrBusy.value = true;
   companionRemoteQrMessage.value = "";
   try {
@@ -906,6 +930,7 @@ async function loadCompanionRemoteQrPreview() {
   finally { companionRemoteQrBusy.value = false; }
 }
 async function openCompanionRemoteQr() {
+  if (!companion.value?.running) return;
   companionRemoteQrOpen.value = true;
   void loadCompanionRemoteQrPreview();
 }
@@ -924,8 +949,14 @@ watch(
     if (tab.value !== "companion" || !companion.value) return;
     if (companion.value.running) void loadCompanionQrPreview();
     else { qrImage.value = ""; qrMessage.value = ""; }
-    if (companion.value.remote?.enabled) void loadCompanionRemoteQrPreview();
-    else { companionRemoteQrImage.value = ""; companionRemoteQrMessage.value = ""; }
+    // Both halves are gated now: a service that is stopping takes its codes off
+    // the card with it, so nothing on screen still claims a phone can reach it.
+    if (companion.value.running && companion.value.remote?.enabled) void loadCompanionRemoteQrPreview();
+    else {
+      companionRemoteQrImage.value = "";
+      companionRemoteQrMessage.value = "";
+      companionRemoteQrUrl.value = "";
+    }
   },
   { immediate: true },
 );
@@ -2289,6 +2320,80 @@ const updateInstallable = computed(() => store.state.updateCheck?.installable !=
 // manifest's answer before anything was tried, because the two arrive from
 // different places and either one is reason enough to say the rest is manual.
 const updateReadyManual = ref(false);
+/** Whether the card has an unverified candidate to offer.
+ *
+ * The sidecar keeps the rejected archive and publishes the stable verdict code
+ * (`rejection`) beside the digest it measured, so a reader who knows the file is
+ * their own device's can still install it by hand.  The fields live on
+ * `UpdateState` as optionals: an older sidecar sends none, which reads as
+ * "nothing retained", and the card simply has no offer for it.
+ *
+ * Two shapes, because the sidecar can arrive at the same state by two routes:
+ * the named `rejected` phase, and a payload that retained a path plus the
+ * reason it was refused.  A verified `ready` archive has a path and no
+ * rejection, which is why the second test needs the verdict as well — and it
+ * must not read a previous rejection's verdict as this one's: the store merges
+ * each state event over the last, so a transition to `ready` leaves the old
+ * `rejection` key behind.
+ */
+const updateRejected = computed(() => {
+  const update = updateState.value;
+  if (update.phase === "rejected") return true;
+  if (update.phase === "ready" || update.phase === "installing") return false;
+  return !!update.path && !!update.rejection;
+});
+/** The device the retained file came from, in the words the card can print.
+ *
+ * `source` is the sidecar's vocabulary (`github` for the release endpoint,
+ * `p2p` for a device), and `peer_id` is the device when there is one.  A name
+ * from the live device list is better than the id; the id is better than
+ * nothing, and "another device on the same network" is the only honest answer
+ * for a peer this window no longer has a row for.
+ */
+const updateRejectedSource = computed(() => {
+  const update = updateState.value;
+  if (update.peer_id) {
+    const peer = state.devices.find((device) => device.id === update.peer_id);
+    return peer ? deviceLabel(peer) : update.peer_id;
+  }
+  if (update.source === "p2p") return t("同一网络的其他设备");
+  return update.source || "";
+});
+// The one deliberate-install dialog.  The acknowledgement is part of the
+// action, not a second confirm: the card already said what the risk is, and
+// the click that installs is gated on reading it.
+const updateUnverifiedOpen = ref(false);
+const updateUnverifiedAck = ref(false);
+const updateUnverifiedBusy = ref(false);
+const updateUnverifiedDialog = useDialog(updateUnverifiedOpen, () => { updateUnverifiedAck.value = false; });
+function openUnverifiedInstall() {
+  updateUnverifiedAck.value = false;
+  updateUnverifiedOpen.value = true;
+}
+/** Run the candidate the sidecar kept.
+ *
+ * The host is the one that decides: it re-reads the state, requires the phase
+ * to still be `rejected`, re-hashes the file against `sha256`, checks the
+ * installer shape and that the version is newer, and only then installs it the
+ * way a verified archive is installed.  A failure is rethrown as a
+ * `BridgeError` and the retained file stays for another try; a successful
+ * install replaces this process, so anything after the await is a refusal.
+ */
+async function installUnverifiedUpdate() {
+  if (!updateUnverifiedAck.value || updateUnverifiedBusy.value) return;
+  updateUnverifiedBusy.value = true;
+  try {
+    const result = await bridge.updateInstallUnverified();
+    updateUnverifiedOpen.value = false;
+    if (result.ok && result.installed) announce(t("已开始安装未验证的更新。"));
+    else announce(t("未验证的更新没有安装。") + (result.reason ? `：${result.reason}` : ""));
+  } catch (error) {
+    const message = String((error as { message?: unknown } | null)?.message || "");
+    announce(t("安装未验证的更新失败") + (message ? `：${message}` : ""));
+  } finally {
+    updateUnverifiedBusy.value = false;
+  }
+}
 // Said on the window's own status line rather than left to the card, because
 // the card is not where the reader is looking: the update that installs without
 // any click here is the one a peer sent, and a window that disappears into an
@@ -6051,7 +6156,7 @@ async function translateText() {
           @batch-delete="batchDeleteIds = $event" @paste-to-app="pasteToCurrentApp" />
 
         <FavoritesView v-else-if="tab === 'favorites'" ref="favoritesView"
-          :store="store.favorites"
+          :store="store.favorites" :devices="state.devices"
           :enabled="favoritesAvailable" :notify="notifyFavorites" />
 
         <TransfersView
@@ -6861,6 +6966,21 @@ async function translateText() {
                   <p class="note">{{ t("校验失败时不会安装未通过校验的文件；可以在发布页手动下载最新版，或先在另一台设备上完成更新。") }}</p>
                   <ErrorDetail v-if="updateState.error" code="UPDATE_ERROR" :message="String(updateState.error)" />
                 </div>
+                <!-- The candidate the sidecar received and refused to verify.
+                     The download half worked; what failed is the check that
+                     makes an automatic install safe, so this is the one path
+                     where the reader decides — deliberately, after reading what
+                     the risk is — instead of the window deciding for them. -->
+                <div v-if="updateRejected" class="update-failed update-rejected setting-block setting-block--card" role="alert">
+                  <p>{{ t("更新文件未能验证") }}<span v-if="updateState.version" class="note"> · {{ updateState.version }}</span></p>
+                  <p class="note">{{ t("更新文件已收到，但未能通过验证。只有在确认它来自你自己的设备、来自同一局域网且平台相同时，才应手动安装。") }}</p>
+                  <p v-if="updateRejectedSource" class="note">{{ t("来源设备：{source}", { source: updateRejectedSource }) }}</p>
+                  <p class="update-ready-path selectable">{{ updateState.path }}</p>
+                  <div class="setting-actions setting-actions--card">
+                    <button type="button" class="danger-outline" :disabled="!updateState.path" @click="openUnverifiedInstall">{{ t("仍要安装（未验证）") }}</button>
+                    <button type="button" :disabled="!updateState.path" @click="openUpdateFolder">{{ t("打开所在文件夹") }}</button>
+                  </div>
+                </div>
                 <p v-if="updateInstallable" class="note setting-note">{{ t("下载并安装最新版本，完成后应用会自动重启。") }}</p>
                 <p v-else class="note setting-note">{{ t("自动下载最新版本，下载完成后提示你手动替换旧版本。") }}</p>
               </section>
@@ -6870,7 +6990,6 @@ async function translateText() {
                   <button type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy"
                     :title="diagnosticsUnavailable || undefined" @click="openDiagnostics"><Stethoscope :size="17" />{{ t("运行诊断") }}</button>
                   <button type="button" @click="openLogs"><FileUp :size="17" />{{ t("查看日志") }}</button>
-                  <button type="button" @click="openAbout"><Info :size="17" />{{ t("关于") }}</button>
                   <button type="button" @click="restartOpen = true"><RotateCcw :size="17" />{{ t("重启应用") }}</button>
                 </div>
                 <p v-if="diagnosticsUnavailable" class="note setting-note">{{ diagnosticsUnavailable }}</p>
@@ -6892,6 +7011,15 @@ async function translateText() {
                   </div>
                   <p class="note setting-note">{{ t("收来的日志存在「下载/ClipSync-logs」，文件名带设备名和收取时间。") }}</p>
                 </fieldset>
+              </section>
+              <!-- The About body lives in one component because the native
+                   menu's 关于 dialog draws it too.  The card is the way most
+                   readers will reach it now: the version, the links and the
+                   chord sheet were behind a dialog no visible control opened. -->
+              <section v-show="showSettingsCard('about')" id="settings-about" class="settings-section">
+                <h2>{{ t("关于") }}</h2>
+                <AboutPanel :version="state.status ? state.status.version : ''" :shortcuts="shortcutRows"
+                  :message="aboutMessage" :busy="aboutBusy" @open-link="openAboutLink" />
               </section>
               <div class="settings-save">
                 <button type="button" :disabled="settingsBusy || !settingsLoaded || !settingsDirty" :title="t('放弃未保存的更改，恢复为已保存的设置')" @click="revertSettings">{{ t("撤销") }}</button>
@@ -6964,7 +7092,7 @@ async function translateText() {
                     <p class="note">{{ t("跨网络经中继访问；端到端加密，会经第三方 MQTT。") }}</p>
                     <p v-if="companion.remote.enabled" class="companion-status" :class="{ 'companion-status--on': companion.remote.connected }">{{ companion.remote.connected ? t('中继已连接：{broker}', { broker: companion.remote.broker }) : t('中继未连接（会自动重试）') }}<template v-if="companion.remote.phone_online"> · {{ t("手机在线") }}</template><template v-if="companion.remote.last_seen"> · {{ t("最近访问：{time}", { time: remoteLastSeenLabel() }) }}</template></p>
                     <ErrorDetail v-if="companion.remote.error" :code="String(companion.remote.error)" />
-                    <p v-if="companion.remote.enabled && companion.remote.companion_running === false" class="setting-block setting-block--card">{{ t("手机服务已停止，先在上方启动服务。") }}</p>
+                    <p v-if="!companion.running || companion.remote.companion_running === false" class="setting-block setting-block--card">{{ t("手机服务已停止，先在上方启动服务。") }}</p>
                     <label class="setting">
                       <span class="setting-name">{{ t("远程权限") }}</span>
                       <span class="setting-control">
@@ -7000,17 +7128,17 @@ async function translateText() {
                       <div class="companion-qr__head">
                         <span class="companion-qr__label">{{ companion.remote.enabled ? t("远程访问已开启") : t("远程访问已关闭") }}</span>
                         <label class="switch" :class="{ 'switch--on': companion.remote.enabled, 'switch--busy': companionRemoteBusy }">
-                          <input type="checkbox" class="switch-input" :checked="companion.remote.enabled" :disabled="companionRemoteBusy"
+                          <input type="checkbox" class="switch-input" :checked="companion.remote.enabled" :disabled="companionRemoteToggleDisabled"
                             :aria-label="t('远程访问')" @change="toggleCompanionRemote" />
                           <span class="switch-track"><span class="switch-thumb"></span></span>
                         </label>
                       </div>
-                      <template v-if="companion.remote.enabled">
+                      <template v-if="companion.remote.enabled && companion.running">
                         <img v-if="companionRemoteQrImage" :src="companionRemoteQrImage" :alt="t('远程访问二维码')" class="companion-qr__image" width="160" height="160" />
                         <p v-else class="note companion-qr__hint" role="status">{{ companionRemoteQrBusy ? t("正在生成二维码…") : (companionRemoteQrMessage || t("二维码不可用")) }}</p>
                         <button type="button" class="text-button companion-qr__zoom" :disabled="companionRemoteQrBusy" @click="openCompanionRemoteQr">{{ t("放大二维码") }}</button>
                       </template>
-                      <p v-else class="note companion-qr__hint">{{ t("开启远程访问后显示二维码") }}</p>
+                      <p v-else-if="!companion.remote.enabled" class="note companion-qr__hint">{{ t("开启远程访问后显示二维码") }}</p>
                     </aside>
                   </section>
                 </div>
@@ -7757,23 +7885,29 @@ async function translateText() {
         <button autofocus @click="companionRemoteQrOpen = false">{{ t("关闭") }}</button>
       </template>
     </AppDialog>
-    <AppDialog ref="aboutDialog" heading-id="about-title" :title='t("关于 ClipSync")' @close="aboutOpen = false" @cancel="aboutOpen = false">
-      <p class="about-version">ClipSync {{ state.status ? state.status.version : "…" }}</p>
-      <p class="muted">{{ t("跨平台剪贴板共享，支持 Windows、macOS 和 Linux。") }}</p>
-      <p class="muted">{{ t("在设备之间实时共享剪贴板内容与文件。") }}</p>
-      <p v-if="aboutMessage" role="status" class="note">{{ aboutMessage }}</p>
-      <details class="shortcut-list">
-        <summary>{{ t("快捷键") }}</summary>
-        <dl>
-          <template v-for="row in shortcutRows" :key="row.label">
-            <dt><kbd>{{ row.keys }}</kbd></dt>
-            <dd>{{ row.label }}</dd>
-          </template>
-        </dl>
-      </details>
+    <!-- The one deliberate install.  The acknowledgement is what unlocks the
+         button, so the click that runs the file is a click that has said the
+         file is the reader's own. -->
+    <AppDialog ref="updateUnverifiedDialog" heading-id="update-unverified-title" :title='t("安装未验证的更新？")' @close="updateUnverifiedOpen = false" @cancel="updateUnverifiedOpen = false">
+      <p class="muted">{{ t("更新文件已收到，但未能通过验证。只有在确认它来自你自己的设备、来自同一局域网且平台相同时，才应手动安装。") }}</p>
+      <p v-if="updateState.version" class="note">{{ t("版本") }}：{{ updateState.version }}</p>
+      <p class="update-ready-path selectable">{{ updateState.path }}</p>
+      <label class="modal-check">
+        <input v-model="updateUnverifiedAck" type="checkbox" :aria-label="t('我已了解风险，仍要安装')" />
+        <span>{{ t("我已了解风险，仍要安装") }}</span>
+      </label>
       <template #actions>
-        <button type="button" :disabled="aboutBusy" @click="openAboutLink('homepage')"><Link :size="17" />{{ t("项目主页") }}</button>
-        <button type="button" :disabled="aboutBusy" @click="openAboutLink('releases')"><Globe :size="17" />{{ t("最新版本") }}</button>
+        <button autofocus @click="updateUnverifiedOpen = false">{{ t("取消") }}</button>
+        <button class="danger" :disabled="!updateUnverifiedAck || updateUnverifiedBusy" @click="installUnverifiedUpdate">{{ updateUnverifiedBusy ? t("正在安装…") : t("仍要安装") }}</button>
+      </template>
+    </AppDialog>
+    <!-- The native menu's 关于, drawing the same body as the settings card.
+         The links are in the body now rather than the dialog's footer, so both
+         surfaces offer the same three; this dialog adds only the way out. -->
+    <AppDialog ref="aboutDialog" heading-id="about-title" :title='t("关于 ClipSync")' @close="aboutOpen = false" @cancel="aboutOpen = false">
+      <AboutPanel :version="state.status ? state.status.version : ''" :shortcuts="shortcutRows"
+        :message="aboutMessage" :busy="aboutBusy" @open-link="openAboutLink" />
+      <template #actions>
         <button autofocus @click="aboutOpen = false">{{ t("关闭") }}</button>
       </template>
     </AppDialog>

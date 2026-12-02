@@ -2230,4 +2230,30 @@ export const EN: Record<string, string> = {
   "同步内容类型": "Synced content types",
   "关闭的类型只保留在本机历史，不再发送给其他设备；接收对方内容不受影响。":
     "A type switched off stays in this machine's history and is no longer sent to other devices; receiving from them is not affected.",
+
+  // ── About, the retained rejected update, and syncing the library ─────
+  "许可证：PolyForm Noncommercial 1.0.0": "License: PolyForm Noncommercial 1.0.0",
+  "更新文件未能验证": "The update file could not be verified",
+  "更新文件已收到，但未能通过验证。只有在确认它来自你自己的设备、来自同一局域网且平台相同时，才应手动安装。":
+    "The update file was received but could not be verified. Only install it by hand if you know it came from your own device, on the same local network and the same platform.",
+  "来源设备：{source}": "Source device: {source}",
+  "同一网络的其他设备": "another device on the same network",
+  "仍要安装（未验证）": "Install anyway (unverified)",
+  "安装未验证的更新？": "Install the unverified update?",
+  "我已了解风险，仍要安装": "I understand the risk and still want to install it",
+  "仍要安装": "Install anyway",
+  "正在安装…": "Installing…",
+  "已开始安装未验证的更新。": "Started installing the unverified update.",
+  "未验证的更新没有安装。": "The unverified update was not installed.",
+  "安装未验证的更新失败": "Installing the unverified update failed",
+  "同步到设备": "Sync to a device",
+  "已同步到 {name}：发送 {sent} 条，应用 {applied} 条，跳过 {skipped} 条":
+    "Synced to {name}: {sent} sent, {applied} applied, {skipped} skipped",
+  "同步失败：{message}": "Sync failed: {message}",
+  "同步失败": "Sync failed",
+  "把收藏发送到另一台已配对的设备；对方需要在线。":
+    "Send the favorites to another paired device; the device has to be online.",
+  "已配对的设备": "Paired devices",
+  "设备需要在线才能同步，请先连接或等待它上线。":
+    "The device has to be online to sync. Connect it, or wait for it to come up.",
 };

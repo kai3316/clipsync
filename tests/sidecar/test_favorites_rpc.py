@@ -259,6 +259,11 @@ def test_favorite_access_requires_unlock(tmp_path, monkeypatch):
             Dispatcher(app).call("favorites.list", {})
         assert error.value.code == "APP_LOCKED"
         assert not (tmp_path / "favorites.db").exists()
+        # The union sync is one of the favourites family, so it is behind the
+        # same lock rather than being a second way into the library.
+        with pytest.raises(ApplicationError) as error:
+            Dispatcher(app).call("favorites.sync", {"peer_id": "remote"})
+        assert error.value.code == "APP_LOCKED"
         app.unlock("favorite-password")
         assert Dispatcher(app).call("favorites.list", {})["total"] == 0
     finally:
@@ -382,3 +387,45 @@ def test_renaming_a_group_moves_its_favourites_and_the_registry(favorite_app):
     assert dispatcher.call("favorites.group_rename", {"name": "Empty", "rename_to": "Later"}) == {
         "renamed": 0, "groups": ["Later", "New"],
     }
+
+
+# ------------------------------------------------------- union sync RPC
+
+
+def test_favorites_sync_rpc_rejects_a_bad_target_before_the_runtime(favorite_app):
+    app, _ = favorite_app
+    dispatcher = Dispatcher(app)
+    for params in ({}, {"peer_id": ""}, {"peer_id": "x" * 129}, {"peer_id": 7, "extra": 1}):
+        with pytest.raises(ApplicationError) as error:
+            dispatcher.call("favorites.sync", params)
+        assert error.value.code == "VALIDATION_ERROR"
+    # The dispatch is validated before anything asks for the engine, so a bad
+    # request is a bad request whether or not the runtime is up.
+    assert "runtime" not in repr(app.runtime)
+
+
+def test_favorites_sync_rpc_needs_the_lan_runtime(favorite_app):
+    app, _ = favorite_app
+    # This fixture starts the application without a runtime factory, which is
+    # the same state a headless session is in: the engine is not there, and the
+    # sync must say so rather than fail somewhere deeper.
+    with pytest.raises(ApplicationError) as error:
+        Dispatcher(app).call("favorites.sync", {"peer_id": "remote"})
+    assert error.value.code == "LAN_NOT_READY"
+
+
+def test_favorites_sync_rpc_delegates_to_the_runtime_and_publishes_nothing(favorite_app):
+    app, _ = favorite_app
+    answer = {"ok": True, "sent": 3, "applied": 2, "skipped": 1}
+    app.runtime = SimpleNamespace(
+        stop=lambda: True, sync_favorites=Mock(return_value=answer)
+    )
+    events_before = len(app.events.since(0)[0])
+
+    assert Dispatcher(app).call("favorites.sync", {"peer_id": "remote"}) == answer
+
+    app.runtime.sync_favorites.assert_called_once_with("remote")
+    # The runtime itself announces a changed library when its merge added
+    # rows; the command's own answer must not make every surface re-read it.
+    assert len(app.events.since(events_before)[0]) == 0
+    app.runtime = None

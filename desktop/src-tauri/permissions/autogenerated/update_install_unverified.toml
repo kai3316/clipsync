@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-install-unverified"
+description = "Enables the update_install_unverified command without any pre-configured scope."
+commands.allow = ["update_install_unverified"]
+
+[[permission]]
+identifier = "deny-update-install-unverified"
+description = "Denies the update_install_unverified command without any pre-configured scope."
+commands.deny = ["update_install_unverified"]

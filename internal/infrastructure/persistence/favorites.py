@@ -207,6 +207,52 @@ class FavoritesRepository:
             )
             return entry
 
+    def add_many(self, rows, *, register=()):
+        """Append pre-checked rows and register group names in one transaction.
+
+        The union sync's page merge needs exactly this: a page is one thing the
+        user's click produced, so either all of its new favourites land or none
+        of them do, and the group names that arrived with it are recorded in
+        the same commit.  ``position`` continues from the current maximum, which
+        is what "insert at the end" means for a library ordered by position.
+
+        The rows are expected to have been validated by the caller (the sync
+        merge uses the same bounds as an import); this only mints the local id
+        and the append position.  ``created``/``updated`` come from the frame
+        when present so a familiar order is kept between devices, and fall back
+        to now for a row that carried none.
+        """
+        self.initialize()
+        inserted = []
+        with self.transaction() as conn:
+            position = conn.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM favorites"
+            ).fetchone()[0]
+            for row in rows:
+                now = time.time()
+                created = row.get("created")
+                if created is None:
+                    created = now
+                entry = dict(
+                    id=uuid.uuid4().hex[:12],
+                    title=str(row.get("title", "")).strip(),
+                    content=str(row.get("content", "")),
+                    image=str(row.get("image", "") or ""),
+                    group=str(row.get("group", "")).strip(),
+                    position=position,
+                    created=created,
+                    updated=row.get("updated"),
+                )
+                position += 1
+                conn.execute(
+                    f"INSERT INTO favorites ({FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    tuple(entry.values()),
+                )
+                inserted.append(entry)
+            for name in register:
+                self._register_group(conn, name)
+        return inserted
+
     def update(self, favorite_id, changes, validate=None, validate_existing=None):
         self.initialize()
         with self.transaction() as conn:

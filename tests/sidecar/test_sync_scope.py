@@ -146,21 +146,21 @@ class TestTheFilterIsWhereTheFrameActuallyLeaves:
 
     def test_the_lan_send_path_consults_the_switch(self):
         paused = SendingRuntime(["peer-1"], lan_peers=["peer-1"])
-        assert paused._send_local_sync(b"clipboard-frame") == []
+        assert paused._send_local_sync(b"clipboard-frame") == ([], [])
         assert paused.sent == []
 
         allowed = SendingRuntime(lan_peers=["peer-1"])
-        assert allowed._send_local_sync(b"clipboard-frame") == []
+        assert allowed._send_local_sync(b"clipboard-frame") == ([], [])
         assert [row[0] for row in allowed.sent] == ["peer-1"]
         assert all(row[4] == b"clipboard-frame" for row in allowed.sent)
 
     def test_the_relay_send_path_consults_the_switch(self):
         paused = SendingRuntime(["peer-1"], netpair_peers=["peer-1"])
-        assert paused._publish_relay(b"clipboard-frame") == []
+        assert paused._publish_relay(b"clipboard-frame") == ([], [])
         assert paused.sent == []
 
         allowed = SendingRuntime(netpair_peers=["peer-1"])
-        assert allowed._publish_relay(b"clipboard-frame") == []
+        assert allowed._publish_relay(b"clipboard-frame") == ([], [])
         assert [row[0] for row in allowed.sent] == ["peer-1"]
         assert all(row[4] == b"clipboard-frame" for row in allowed.sent)
 
@@ -173,9 +173,9 @@ class TestTheFilterIsWhereTheFrameActuallyLeaves:
             "enrolled": {"enrolled_peers": ["peer-1"]},
         }
         runtime = SendingRuntime(["peer-1"], **peers[route])
-        assert runtime._publish_relay(b"clipboard-frame") == []
+        assert runtime._publish_relay(b"clipboard-frame") == ([], [])
         assert runtime.sent == []
 
         runtime.config.sync_paused_peers = []
-        assert runtime._publish_relay(b"clipboard-frame") == []
+        assert runtime._publish_relay(b"clipboard-frame") == ([], [])
         assert [row[0] for row in runtime.sent] == ["peer-1"]

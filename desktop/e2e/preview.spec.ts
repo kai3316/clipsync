@@ -253,6 +253,47 @@ test("a conversation with a backlog keeps its composer in the window", async ({ 
   expect(desk.scroll).toBeGreaterThan(desk.client);
   expect(desk.fromBottom).toBeLessThanOrEqual(2);
   await expect(page.locator(".chat-message").last()).toBeInViewport();
+  // The way up to the unread line is a pill drawn over the head of the
+  // transcript, and taking it removes it.  It used to be a grid child with a row
+  // but no column: the conversation grid names rows and no columns, so the pill
+  // was auto-placed into an implicit column of its own beside the transcript,
+  // and the click that took it away collapsed that column — the transcript and
+  // composer widened under the reader as the pill went.  One explicit column is
+  // the fix, so the measurement is one column and two widths that do not move.
+  const jump = page.locator(".chat-unread-jump");
+  await expect(jump).toBeVisible();
+  const measurePane = () => page.evaluate(() => {
+    const pane = document.querySelector(".chat-conversation") as HTMLElement;
+    const list = document.querySelector(".chat-messages") as HTMLElement;
+    const composer = document.querySelector(".chat-composer") as HTMLElement;
+    // The resolved value is the used track sizes, implicit columns included, so
+    // this counts the columns the reader could see before the fix as well.
+    const columns = getComputedStyle(pane).gridTemplateColumns
+      .trim().split(/\s+/).filter((track) => track && track !== "none").length;
+    return {
+      columns,
+      pane: Math.round(pane.getBoundingClientRect().width),
+      list: Math.round(list.getBoundingClientRect().width),
+      composer: Math.round(composer.getBoundingClientRect().width),
+    };
+  });
+  const beforeJump = await measurePane();
+  expect(beforeJump.columns).toBe(1);
+  expect(Math.abs(beforeJump.list - beforeJump.pane)).toBeLessThanOrEqual(1);
+  expect(Math.abs(beforeJump.composer - beforeJump.pane)).toBeLessThanOrEqual(1);
+  await jump.click();
+  await expect(jump).toHaveCount(0);
+  const afterJump = await measurePane();
+  expect(afterJump.pane).toBe(beforeJump.pane);
+  expect(Math.abs(afterJump.list - beforeJump.list)).toBeLessThanOrEqual(1);
+  expect(Math.abs(afterJump.composer - beforeJump.composer)).toBeLessThanOrEqual(1);
+  // The jump itself still lands where it offered to: the unread rule is in view,
+  // and it is the transcript that moved to it rather than the page around it.
+  await expect(page.locator(".chat-unread-line")).toBeInViewport();
+  expect(await page.locator(".chat-messages").evaluate((list) => {
+    const content = list.closest(".content") as HTMLElement | null;
+    return Math.round(content?.scrollTop ?? 0);
+  })).toBe(0);
   // The other half of that: the list follows the conversation only while it is
   // at its end.  The page polls every 1.5s and replaces the array on every tick
   // whether or not anything arrived, so a reader who has scrolled back to the

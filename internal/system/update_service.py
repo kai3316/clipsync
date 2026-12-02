@@ -3,8 +3,17 @@
 ``internal.system.updater`` owns the network primitives (release lookup,
 verified download, digest check, peer cache).  This module owns the *lifecycle*
 around them: the phase state machine both surfaces render (idle / downloading /
-ready / failed), the worker that drives a download to a verified archive, the
-periodic silent check, and the reveal action.
+ready / rejected / failed), the worker that drives a download to a verified
+archive, the periodic silent check, and the reveal action.
+
+The fifth phase is the LAN-only one.  A peer-sent installer whose bytes matched a
+digest this machine could check, but which could not be tied to the release --
+the lookup did not answer, or its signature could not be established -- is not
+deleted: it is moved into the staging folder and published as ``rejected``, so a
+host can offer "install anyway" as a decision the reader has to make.  It is
+never ``ready``, and nothing here installs it.  Candidates that are provably
+wrong (bytes that do not match even the sender's digest) or a downgrade are
+still thrown away.
 
 Nothing here is auto-applied *by this module*: it verifies an archive and stages
 it.  Which of those the host then applies is the host's decision, and both of
@@ -17,6 +26,7 @@ left the card showing a ready archive, and a download the user started by hand.
 """
 
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -34,7 +44,7 @@ from internal.version import __version__
 
 logger = logging.getLogger(__name__)
 
-PHASES = ("idle", "downloading", "ready", "failed")
+PHASES = ("idle", "downloading", "ready", "rejected", "failed")
 # Mirrors the legacy /api/update/check route: the lookup can block for ~25s
 # when GitHub is unreachable, so bound it and report "no update" instead of
 # pinning the caller.
@@ -50,6 +60,19 @@ AUTO_CHECK_INTERVAL = 6 * 3600
 AUTO_CHECK_TICK = 3.0
 # Progress events are throttled; the in-memory state still tracks every chunk.
 PROGRESS_MIN_INTERVAL = 0.25
+# How many rejected candidates this machine keeps for a manual install.  A
+# candidate is here only because its bytes matched a digest this machine could
+# check -- what did not hold was the online or the signing half of verification.
+# The newest few are kept: each one is an installer a person may still choose to
+# run, and an unbounded pile of them is a folder with no way to tell one from
+# another.  The newest is the one `update.state` names.
+RETAINED_LIMIT = 3
+# The ledger naming the files in the staging folder that are those candidates.
+# Kept beside the archives it describes, so a later process can prune them and a
+# repeated arrival can be recognised instead of duplicated.  It is not an
+# installer name, so neither `updater.cache_asset`'s sweep nor the hosts' asset
+# matchers will mistake it for one.  A missing ledger means "nothing retained".
+RETENTION_LEDGER = ".retained-updates.json"
 
 
 def ready_archive_dir(home: str | None = None) -> Path:
@@ -173,14 +196,40 @@ class UpdateStaging:
         finally:
             self.release()
 
+    def stage_rejected(self, blob: str, signature: str = "") -> StagedUpdate:
+        """Move an arrival whose authenticity could not be settled where a person can install it.
+
+        The same move and the same signature as :meth:`stage`, minus the cache copy: this machine
+        could not tie these bytes to the release, so they are not an installer to hand on to
+        another peer.  They still go into the staging folder, under the name they arrived with,
+        because that is where the reveal action and the manual install already look -- the caller
+        publishes ``rejected``, a phase no host installs on its own.
+
+        Raises like :meth:`stage`; a return means the archive and signature are in place.
+        """
+        if not self.claim():
+            raise RuntimeError("update staging already in progress")
+        try:
+            dest = stage_ready_archive(blob, self._home)
+            return StagedUpdate(
+                path=dest, signature=self._keep_signature(dest, signature, cache=False)
+            )
+        finally:
+            self.release()
+
     @staticmethod
-    def _keep_signature(dest: str, signature: str) -> str:
+    def _keep_signature(dest: str, signature: str, cache: bool = True) -> str:
         """Write *signature* beside the staged *dest*; answer what to publish.
 
         The text is published even when the write failed: it is what the sender
         declared, and a state that dropped it would hide a signature the host
         can still check.  A failure here is not a failed staging -- the archive
         is on disk -- so it is logged rather than raised.
+
+        *cache* also keeps the signature beside the cached asset, for an archive this machine may
+        serve to a peer.  It is off for a rejected candidate: its bytes are deliberately not
+        cached, and a signature written for an older cached build of the same name would vouch
+        for bytes it never signed.
         """
         text = str(signature or "").strip()
         signature_path = f"{dest}.sig"
@@ -188,7 +237,8 @@ class UpdateStaging:
             if text:
                 with open(signature_path, "w", encoding="utf-8", newline="") as handle:
                     handle.write(text)
-                updater.cache_signature(os.path.basename(dest), text)
+                if cache:
+                    updater.cache_signature(os.path.basename(dest), text)
             else:
                 with contextlib.suppress(OSError):
                     os.remove(signature_path)
@@ -222,6 +272,97 @@ def _verdict_is_rejection(verdict: str) -> bool:
 def _rejection_key(verdict: str) -> str:
     """The sentence a verdict earns, or the one that admits it has none."""
     return _REJECTION_KEYS.get(verdict, _REJECTION_UNKNOWN_KEY)
+
+
+# Verdicts that prove the bytes are wrong or the build is one this machine must
+# not install.  These always delete the arrival, whatever a digest says: a
+# downgrade is refused as policy rather than as a suspicion about the bytes.
+_DISCARDED_VERDICTS = frozenset({"hash_mismatch", "not_newer"})
+
+# Verdicts that are *not* proof the bytes are wrong: the online half of
+# verification could not run or could not name the release, or the release
+# signature could not be established, while the bytes themselves matched a
+# digest this machine can check.  A candidate like that is kept on disk for a
+# manual install the reader has to choose -- see `_failure_keeps_the_blob`.
+_RETAINABLE_VERDICTS = frozenset(
+    {
+        # `updater.verify_update_blob`'s own: the release lookup answered
+        # nothing (or nothing with a digest), so only the sender's digest was
+        # available to check against.
+        "no_release_info",
+        # The release lookup failing, named as the updater names it, for a
+        # verifier that passes those codes through instead of folding them in.
+        "unreachable",
+        "rate_limited",
+        "refused",
+        # Authenticity could not be settled although the digest did.
+        "signature_mismatch",
+        "signature_unverified",
+        "authenticity_failed",
+    }
+)
+
+# State fields only a retained candidate owns.  Removed by every phase change
+# (see `_set_state`) so the digest, peer and rejection of an arrival cannot
+# outlive the file they describe -- and so the initial idle snapshot, which these
+# are never added to, keeps the shape clients have always read.
+_NO_REJECTION_FIELDS = ("rejection", "sha256", "peer_id")
+
+
+def _failure_keeps_the_blob(verdict: str, integrity_holds: bool) -> bool:
+    """Whether a failed verification leaves a candidate the reader may still install by hand.
+
+    Integrity is a precondition, and it is measured from the bytes rather than read off the
+    verdict: the verdict names why verification stopped, and a verifier that crashed reports a
+    word after a check it never finished.  A verdict that *proves* the file wrong is never kept,
+    and neither is one this module has not classified -- the failures that throw a file away are
+    the ones it can explain.  A missing digest is not integrity: it is the absence of the check.
+    """
+    if not integrity_holds or verdict in _DISCARDED_VERDICTS:
+        return False
+    return verdict in _RETAINABLE_VERDICTS
+
+
+def _digest_evidence(path: str, release_info: dict | None, peer_digest: str) -> tuple[str, str]:
+    """The bytes' own digest and the digest they are checked against; either may be "".
+
+    The same choice :func:`updater.verify_update_blob` makes, reproduced because the decision to
+    keep the file has to stand on the bytes rather than on the verifier's word: a published
+    release digest is authoritative (including another asset's digest when the release names
+    this file), and the sending device's digest is only consulted when the release named none.
+    A blob that mismatches the published digest is therefore not rescued by a peer that agrees
+    with itself, and a blob that mismatches the sender's digest is not kept.
+
+    Hashing is the caller's risk to take: it reads the whole file, so callers run it only for a
+    verdict that could keep the candidate.
+    """
+    try:
+        actual = updater.sha256_file(path)
+    except OSError:
+        return "", ""
+    expected = ""
+    if release_info:
+        published = release_info.get("digests") or {}
+        expected = str(published.get(os.path.basename(path)) or "")
+        if not expected:
+            expected = str(release_info.get("sha256") or "")
+    if not expected:
+        expected = str(peer_digest or "")
+    return actual, expected.strip().lower()
+
+
+def _inside_staging(path: str, home: str | None) -> bool:
+    """Whether *path* names a file directly inside the update staging folder.
+
+    The retained-candidate ledger is a file on disk that a person can edit, and it names paths a
+    prune deletes.  Only a path inside the folder this module owns may be deleted from it.
+    """
+    if not path:
+        return False
+    try:
+        return Path(path).resolve().parent == ready_archive_dir(home).resolve()
+    except (OSError, ValueError):
+        return False
 
 
 class UpdateService:
@@ -285,6 +426,10 @@ class UpdateService:
         # crash -- see stop().
         self._worker: threading.Thread | None = None
         self._wake = threading.Event()
+        # The candidates kept in the staging folder for a manual install, loaded from the
+        # retention ledger on first use.  A list because pruning has to know all of them; the
+        # state only ever names the newest.  None means "not read yet".
+        self._retained: list[dict] | None = None
 
     # ── state ────────────────────────────────────────────────────────────
     def status(self) -> dict:
@@ -293,6 +438,12 @@ class UpdateService:
 
     def _set_state(self, **updates) -> None:
         with self._lock:
+            # The rejected candidate's own fields first: they describe the one file currently
+            # offered as unverified, and a phase that is not `rejected` must not inherit a digest,
+            # peer or rejection code for a file it does not name.  Removed rather than blanked,
+            # because they are only part of the state while that phase is what is happening.
+            for field in _NO_REJECTION_FIELDS:
+                self._state.pop(field, None)
             self._state.update(updates)
             snapshot = dict(self._state)
         self._publish_state(snapshot)
@@ -508,7 +659,28 @@ class UpdateService:
                     "Peer-sent update rejected: no published digest and no digest from "
                     "the sending device to check it against"
                 )
-            self._discard(path, verdict, source)
+            # What has to be known before a failed candidate can be kept: the bytes' own
+            # digest, and whether it matches the digest they were checked against.  Hashing
+            # reads the whole file, so it only happens for a verdict that could keep it --
+            # a `not_newer` refusal is a stale peer offering the same build again, and its
+            # bytes never need to be read a second time.
+            retained_sha, integrity_holds = "", False
+            if verdict in _RETAINABLE_VERDICTS:
+                actual, expected = _digest_evidence(path, release_info, peer_digest)
+                integrity_holds = bool(actual and expected and actual == expected)
+                retained_sha = actual
+            if _failure_keeps_the_blob(verdict, integrity_holds):
+                self._keep_unverified(
+                    path,
+                    retained_sha,
+                    verdict,
+                    source,
+                    peer_id,
+                    signature,
+                    release_info,
+                )
+            else:
+                self._discard(path, verdict, source)
             self._report_verdict(peer_id, transfer_id, verdict, path)
             return
         if release_info:
@@ -536,6 +708,10 @@ class UpdateService:
         # end of the method so "ok" means the file is on disk and staged, which is what the
         # sender needs to know to stop offering it.
         self._report_verdict(peer_id, transfer_id, verdict, path)
+        # A verified arrival names its archive by the release's own file name, so it can land on
+        # top of a retained candidate of the same build.  The ledger must stop describing those
+        # bytes, or a later prune would delete the archive this ready state points at.
+        self._forget_retained(staged.path)
         self._set_state(
             phase="ready",
             version=self._pending_version or "",
@@ -566,13 +742,254 @@ class UpdateService:
         except Exception:
             logger.debug("Could not report an update verdict", exc_info=True)
 
+    # ── the unverified fallback: keep, publish, never install ────────────
+    def _keep_unverified(
+        self,
+        path: str,
+        sha256: str,
+        verdict: str,
+        source: str,
+        peer_id: str,
+        signature: str,
+        release_info: dict | None,
+    ) -> None:
+        """Move a candidate whose integrity held but whose verification did not, and publish it.
+
+        A blob reaches here only because its bytes matched a digest this machine could check;
+        what failed was the online or the signing half of verification.  Deleting it throws away
+        the only copy of an installer the reader may still decide to run, so it is moved into the
+        staging folder beside the verified archives and published as ``rejected``: the hosts
+        install only ``ready`` on their own, so this file cannot be run without a deliberate
+        manual install.  Everything a host needs to make that offer rides in the state -- the
+        digest of the bytes, the peer that sent them, the claimed version, the signature it
+        carried, and the rejection code -- and ``verified`` stays empty because nothing about
+        the bytes was verified.
+
+        A filesystem failure here falls back to the deletion this path replaced: a candidate
+        that cannot be kept is not a candidate.
+        """
+        claimed_version = ""
+        if release_info:
+            claimed_version = str(release_info.get("version") or "")
+        if not claimed_version:
+            # No release to name the build, so the installer's filename carries it -- the same
+            # fallback the ready card uses for a blob only the sender vouched for.
+            claimed_version = updater.version_in_asset_name(os.path.basename(path))
+        try:
+            kept = self._retain(path, sha256, verdict, source, peer_id, signature, claimed_version)
+        except Exception:
+            logger.exception("Could not keep an unverified update archive")
+            self._discard(path, verdict, source)
+            return
+        logger.warning(
+            "Kept an unverified update from %s at %s for a manual install: %s "
+            "(sha256 %s matches; never staged as ready, never installed automatically)",
+            str(peer_id or "")[:12] or source,
+            kept,
+            verdict,
+            sha256[:12],
+        )
+        self._set_state(
+            phase="rejected",
+            fraction=1,
+            error="",
+            version=claimed_version,
+            path=kept,
+            source=source,
+            # Not "release" and not "peer_verified": neither word is true of these bytes.
+            verified="",
+            signature=str(signature or "").strip(),
+            rejection=verdict,
+            sha256=sha256,
+            peer_id=str(peer_id or ""),
+        )
+
+    def _retain(
+        self,
+        path: str,
+        sha256: str,
+        verdict: str,
+        source: str,
+        peer_id: str,
+        signature: str,
+        version: str,
+    ) -> str:
+        """Move *path* into the staging folder (or find the copy already there) and ledger it."""
+        with self._lock:
+            records = self._retained_candidates()
+            now = time.time()
+            existing = next(
+                (
+                    record
+                    for record in records
+                    if record.get("sha256") == sha256
+                    and os.path.isfile(str(record.get("path") or ""))
+                ),
+                None,
+            )
+            if existing is not None:
+                # The same bytes are already kept for a manual install.  A second copy is
+                # nothing a person can use twice, so the arrival goes and the kept record is
+                # refreshed to speak for the newest arrival instead.
+                for stale in (path, f"{path}.sig"):
+                    with contextlib.suppress(OSError):
+                        os.remove(stale)
+                existing["retained_at"] = now
+                existing["rejection"] = verdict
+                kept = str(existing.get("path") or "")
+            else:
+                dest_name = os.path.basename(path)
+                # The move replaces whatever the staging folder held under this name, so a
+                # record that pointed there would now describe different bytes.
+                records = [
+                    record
+                    for record in records
+                    if os.path.basename(str(record.get("path") or "")) != dest_name
+                ]
+                staged = self._stager.stage_rejected(path, signature)
+                kept = staged.path
+                records.append(
+                    {
+                        "path": kept,
+                        "sha256": sha256,
+                        "rejection": verdict,
+                        "source": source,
+                        "peer_id": str(peer_id or ""),
+                        "version": version,
+                        "retained_at": now,
+                    }
+                )
+            self._retained = self._prune_retained(records)
+            self._save_retained(self._retained)
+        return kept
+
+    def _forget_retained(self, path: str) -> None:
+        """Drop the ledger record for a file a verified arrival has just replaced.
+
+        The staging folder holds one file per name, so the verified archive of a build and a
+        retained candidate of the same build are the same path.  The ledger must stop describing
+        it the moment the bytes change, or the next prune would delete an archive a ``ready``
+        state points at.
+        """
+        with self._lock:
+            records = self._retained_candidates()
+            kept = [record for record in records if str(record.get("path") or "") != path]
+            if len(kept) == len(records):
+                return
+            self._retained = kept
+            self._save_retained(kept)
+
+    def _retained_ledger_path(self) -> str:
+        """The ledger file, beside the archives it describes."""
+        return str(ready_archive_dir(self._home) / RETENTION_LEDGER)
+
+    def _retained_candidates(self) -> list[dict]:
+        """The kept-but-unverified candidates, read from the ledger once.
+
+        Read-only: a missing folder or ledger is the normal state of a machine that has never
+        kept a rejected arrival, and is not an error.  Records that cannot name a file and a
+        digest are dropped, because there is nothing they could offer a reader.  Pruning is a
+        separate step (:meth:`_sweep_retained`), so reading never deletes anything.
+        """
+        with self._lock:
+            if self._retained is not None:
+                return self._retained
+            records: list[dict] = []
+            try:
+                with open(self._retained_ledger_path(), encoding="utf-8") as handle:
+                    saved = json.load(handle)
+            except FileNotFoundError:
+                saved = {}
+            except Exception:
+                logger.debug("Could not read the retained-update ledger", exc_info=True)
+                saved = {}
+            for record in (saved.get("retained") if isinstance(saved, dict) else None) or []:
+                if not isinstance(record, dict):
+                    continue
+                retained_path = str(record.get("path") or "")
+                digest = str(record.get("sha256") or "")
+                if not retained_path or not digest:
+                    continue
+                records.append(
+                    {
+                        "path": retained_path,
+                        "sha256": digest,
+                        "rejection": str(record.get("rejection") or ""),
+                        "source": str(record.get("source") or ""),
+                        "peer_id": str(record.get("peer_id") or ""),
+                        "version": str(record.get("version") or ""),
+                        "retained_at": float(record.get("retained_at") or 0.0),
+                    }
+                )
+            self._retained = records
+            return records
+
+    def _sweep_retained(self) -> None:
+        """Prune the ledger on startup, so a later run cannot inherit an unbounded pile."""
+        with self._lock:
+            records = self._prune_retained(self._retained_candidates())
+            self._retained = records
+            self._save_retained(records)
+
+    def _prune_retained(self, records: list[dict]) -> list[dict]:
+        """Keep the newest :data:`RETAINED_LIMIT` candidates, deleting the files of the rest.
+
+        The oldest beyond the bound are removed with their signatures, because a kept candidate
+        is an installer a person could run and leaving every one of them forever is how the
+        staging folder grows one file per failed verification.  A record whose file has already
+        gone is dropped rather than deleted twice.
+        """
+        records.sort(key=lambda record: float(record.get("retained_at") or 0.0))
+        bound = max(int(RETAINED_LIMIT), 0)
+        excess = records[:-bound] if bound else list(records)
+        for record in excess:
+            self._delete_retained(record)
+        kept = records[-bound:] if bound else []
+        return [record for record in kept if os.path.isfile(str(record.get("path") or ""))]
+
+    def _delete_retained(self, record: dict) -> None:
+        """Delete one retained candidate and its signature, from inside the staging folder only."""
+        retained_path = str(record.get("path") or "")
+        if not _inside_staging(retained_path, self._home):
+            # The ledger is a file a person can edit, and it names paths a prune deletes.
+            logger.warning(
+                "Not pruning a retained update outside the staging folder: %r", retained_path
+            )
+            return
+        for candidate in (retained_path, f"{retained_path}.sig"):
+            try:
+                os.remove(candidate)
+            except OSError:
+                logger.debug("Could not prune a retained update file", exc_info=True)
+
+    def _save_retained(self, records: list[dict]) -> None:
+        """Write the ledger atomically; never fatal, because it is bookkeeping.
+
+        An empty ledger that never existed is not written: a machine that has never kept a
+        rejected arrival should not gain a file in its Downloads folder just because the update
+        service started.
+        """
+        path = self._retained_ledger_path()
+        if not records and not os.path.exists(path):
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            temp = f"{path}.tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump({"retained": records}, handle)
+            os.replace(temp, path)
+        except OSError:
+            logger.debug("Could not save the retained-update ledger", exc_info=True)
+
     def _discard(self, path: str, verdict: str, source: str = "github") -> None:
         """Throw away a rejected blob and report why.
 
-        The file goes, every time.  A blob this machine refused to install is
-        not something to leave lying in a Downloads folder under the name of a
-        release: it is a file a person could double-click, and the answer to
-        "why not" is the one thing about it worth keeping.
+        Called for the failures that prove the file wrong -- bytes that do not hash to what they
+        were checked against, and a downgrade -- and for a candidate that could not be moved out
+        of the way.  The file goes, every time: a blob this machine refused to install is not
+        something to leave lying under the name of a release, because it is a file a person
+        could double-click.  A candidate whose *origin* could not be settled is not one of these;
+        see :meth:`_keep_unverified`.
         """
         for candidate in (path, f"{path}.sig"):
             try:
@@ -588,10 +1005,15 @@ class UpdateService:
 
     # ── reveal ───────────────────────────────────────────────────────────
     def open_folder(self) -> dict:
-        """Reveal the ready archive's folder; the path never comes from a client."""
+        """Reveal the staged archive's folder; the path never comes from a client.
+
+        A ``ready`` archive and a kept ``rejected`` candidate live in the same staging folder, so
+        both answer this: the manual escape a rejected arrival exists for has to be reachable, and
+        a card that cannot open the folder it names is the failure this feature leaves behind.
+        """
         with self._lock:
             state = dict(self._state)
-        if state.get("phase") != "ready":
+        if state.get("phase") not in ("ready", "rejected"):
             return {"ok": False, "error": "no ready update"}
         path = state.get("path", "")
         if not path or not os.path.isfile(path):
@@ -610,6 +1032,10 @@ class UpdateService:
         """Start (or restart) the periodic check loop; safe to call twice."""
         self._shutting_down = False
         self._wake.clear()
+        # Bounded disk before anything else: candidates kept by an earlier process are pruned on
+        # the way up, so a run that never rejects another one still ends with at most
+        # RETAINED_LIMIT of them.  A missing ledger makes this a no-op and creates nothing.
+        self._sweep_retained()
         if self._timer is not None and self._timer.is_alive():
             return
         self._timer = threading.Thread(

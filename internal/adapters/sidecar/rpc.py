@@ -73,6 +73,10 @@ BLOCKING_HANDLERS: dict[str, str] = {
     "logs.collect": "dials an idle peer before asking it for its log",
     "transfers.send": "builds the archive a multi-file or folder pick is sent as",
     "transfers.action": "a retry re-archives its selection",
+    # The click's answer is what came back: the peer acks the snapshot and
+    # replies with its own, and ``applied``/``skipped`` are the merge of that
+    # reply.  Bounded by the runtime's FAVORITES_SYNC_REPLY_WAIT.
+    "favorites.sync": "waits for the peer's reply snapshot before answering what it merged",
 }
 
 

@@ -44,7 +44,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 from internal.transport.relay import MAX_RELAY_FRAME, open_envelope_ex, pack_envelope
@@ -201,17 +201,30 @@ def is_allowed(method: str, path: str, mode: str = "full") -> bool:
 
 
 class _Broker:
-    """One parsed broker endpoint, including the optional credentials."""
+    """One parsed broker endpoint, including the optional credentials.
+
+    Credentials arrive percent-encoded in the URL's userinfo (bootstrap builds
+    that list at runtime for private-relay hosts; see
+    ``SidecarApplication._companion_tunnel_brokers``).  They are decoded for
+    the MQTT CONNECT and never kept in ``url``: that string is what logs and
+    the status result show, and a password has no business there.
+    """
 
     def __init__(self, url: str):
         parsed = urlparse(url if "://" in url else f"wss://{url}")
-        self.url = url
         self.secure = parsed.scheme in ("wss", "tls", "ssl", "mqtts")
         self.host = parsed.hostname or ""
         self.port = parsed.port or (8084 if self.secure else 8083)
         self.path = parsed.path or "/mqtt"
-        self.username = parsed.username or ""
-        self.password = parsed.password or ""
+        self.username = unquote(parsed.username or "")
+        self.password = unquote(parsed.password or "")
+        # The display/log form keeps everything the caller gave except the
+        # userinfo.  With no credentials it is byte-for-byte the input, so the
+        # "broker" field in status() stays the configured spelling.
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+        self.url = url if parsed.username is None else urlunparse(parsed._replace(netloc=netloc))
 
 
 class CompanionTunnel:

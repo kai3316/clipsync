@@ -45,6 +45,7 @@ from internal.data.logs import (
     write_share_copy,
 )
 from internal.fsutil import mask_path as _mask_path
+from internal.infrastructure.persistence.favorites import FavoritesRepository
 from internal.infrastructure.persistence.relay_delivery import RelayDeliveryQueue
 from internal.infrastructure.runtime.internet_pairing import (
     InternetPairingService,
@@ -64,6 +65,7 @@ from internal.protocol.codec import (
     CLIP_FILE_MSG_TYPES,
     ENCODE_REASON_FILE_UNSERVABLE,
     ENDING_MSG_TYPES,
+    FAVORITES_SYNC_MSG_TYPES,
     PAIRING_MSG_TYPES,
     UNPAIRED_FILE_MSG_TYPES,
     decode_message,
@@ -78,6 +80,7 @@ from internal.security.pairing import (
     PAIRING_TIMEOUT,
     fingerprint_short,
 )
+from internal.sync import favorites_sync
 from internal.sync.ai_config import AIConfigManager
 from internal.sync.file_transfer import (
     FileTooLargeError,
@@ -499,6 +502,17 @@ class LanRuntime:
     # changed certificate would otherwise stack prompts.  Legacy throttled the
     # same way (its ``_cert_alert_throttle``).
     CERT_ALERT_THROTTLE = 30.0
+    # How long an unfinished favourites union exchange is remembered.  One
+    # click's pages and the reply that answers them are one exchange; a record
+    # left behind by a peer that never answered must expire rather than pin
+    # memory and make a much later frame look solicited.
+    FAVORITES_SYNC_TIMEOUT = 60.0
+    # How long the click waits for the peer's reply snapshot before answering
+    # with what it has.  The union completes either way -- the receive path
+    # merges a late reply and publishes ``favorites.changed`` -- but a click
+    # that waited for a sleeping peer would be a spinner with no reason to be
+    # one.  A test shrinks this the way it shrinks REFRESH_INTERVAL.
+    FAVORITES_SYNC_REPLY_WAIT = 5.0
 
     def __init__(
         self,
@@ -515,6 +529,7 @@ class LanRuntime:
         discovery=None,
         transport=None,
         open_url=None,
+        favorites=None,
     ):
         self.config = config
         self.pairing = pairing
@@ -523,6 +538,21 @@ class LanRuntime:
         # Injected so tests never launch a real browser for a peer's nav_url.
         self._open_url = open_url if open_url is not None else webbrowser.open
         self._lock = threading.RLock()
+        # The favourites library the union sync reads and merges.  It is
+        # injected when the caller already owns the store (the application
+        # layer builds its use case before the runtime); otherwise it is opened
+        # lazily at the path the application's own use case uses, because a
+        # peer's snapshot can arrive before this machine has ever opened the
+        # favourites page.  The repository (or a use case holding one) is
+        # resolved through ``favorites_repository``.
+        self._favorites_repository = favorites
+        self._favorites_store_lock = threading.Lock()
+        # The two halves of a union exchange, by sync id.  ``outbound`` holds
+        # the snapshots this machine sent (keyed by our own id; an ack or the
+        # peer's reply is matched against it), ``inbound`` the snapshot a peer
+        # sent until all its pages have arrived.
+        self._favorites_sync_outbound = {}
+        self._favorites_sync_inbound = {}
         self._idle = threading.Condition(self._lock)
         self._active = {}
         self._state = "created"
@@ -4697,6 +4727,9 @@ class LanRuntime:
         ok = True
         # Disable first, so a capture already reading cannot record or send.
         self.sync.set_enabled(False)
+        # A favourites click waiting for its peer's reply must not outlive the
+        # runtime it is waiting on: wake it with what it has.
+        self._wake_favorites_sync_waiters()
         # A paste waiting on files is part of the work being torn down: it would
         # otherwise keep a timer armed and a transfer writing into the receive
         # directory after the runtime has stopped answering for it.
@@ -4936,6 +4969,10 @@ class LanRuntime:
         # Fragmented clipboard frames: ask for the gaps in one that has gone
         # quiet, and forget the ones nobody is going to finish.
         self._sweep_clip_chunks()
+        # A favourites union exchange whose peer never finished it must expire
+        # like every other ledger here, or a much later frame could look like
+        # the answer to a click from a minute ago.
+        self._sweep_favorites_sync()
         # File transfers have a deadline of their own, written and never driven:
         # `cleanup_stale_transfers` had no caller outside the tests, so a transfer
         # whose accept frame never arrived stayed on the transfers page, and in
@@ -8068,11 +8105,11 @@ class LanRuntime:
             self._error("CLIPBOARD_TOO_LARGE")
             return False
         if not self._stop_event.is_set() and self.config.sync_enabled:
-            undelivered = self._send_local_sync(data)
-            if undelivered:
+            undelivered, reportable = self._send_local_sync(data)
+            if reportable:
                 limited_peers = [
                     peer
-                    for peer in undelivered
+                    for peer in reportable
                     if non_file_content_bytes(content) > self._peer_clipboard_limit(peer)
                 ]
                 if limited_peers:
@@ -8087,7 +8124,7 @@ class LanRuntime:
                     and self.config.internet_sync_enabled
                     and len(data) > self._relay_frame_limit()
                 )
-                peers = ", ".join(str(peer)[:12] for peer in undelivered)
+                peers = ", ".join(str(peer)[:12] for peer in reportable)
                 if oversized_relay:
                     self._error(
                         "CLIPBOARD_TOO_LARGE",
@@ -8102,8 +8139,10 @@ class LanRuntime:
                         f"{len(data)}-byte clipboard frame did not reach {peers}: "
                         f"no available route accepted it",
                     )
-                return False
-            return True
+            # Whether anything reached a peer now, not whether anything was
+            # queued: a frame held for a device that is away still leaves this
+            # copy "not sent", it just is not an error worth announcing.
+            return not undelivered
         return False
 
     def _clip_targets(self) -> set:
@@ -8238,27 +8277,34 @@ class LanRuntime:
         real = self._resolve(peer_id)
         return peer_id not in peers and real not in peers and peer_id_hash(real) not in peers
 
-    def _publish_relay(self, data: bytes, lan_delivered=(), lan_failed=()) -> list[str]:
+    def _publish_relay(
+        self, data: bytes, lan_delivered=(), lan_failed=()
+    ) -> tuple[list[str], list[str]]:
         """Persist one clipboard frame for each in-scope peer, then try a route.
 
-        Returns peers whose frame was neither published nor already delivered.
-        A successful LAN or relay publish leaves an inflight row until the peer's
-        message receipt; peers with no current route remain durably queued without
-        spending retries, and are reported as unsent for this attempt.
-        A device reachable through both pairing families uses only its netpair
-        relay channel.
+        Returns ``(undelivered, reportable)``.  *undelivered* is every peer whose
+        frame was not delivered just now, so the caller can say the copy was not
+        fully sent.  *reportable* is the subset the reader should be told about:
+        a delivery that could not be persisted or published over a live LAN
+        link.  A peer that is merely away stays in the durable queue and arrives
+        when it returns -- reporting that made a sleeping laptop re-announce
+        "the clipboard did not reach every target" on every copy.
         """
         delivery = self._delivery_metadata(data)
         if delivery is None or not delivery["msg_id"]:
-            return list(dict.fromkeys(lan_failed))
+            failed = list(dict.fromkeys(lan_failed))
+            return failed, failed
         targets = (self._clip_targets() | set(lan_failed)) - set(lan_delivered)
         content_bytes = int(delivery.get("content_bytes", 0) or 0)
         undelivered: list[str] = []
+        reportable: list[str] = []
         for peer_id in sorted(targets):
             if not self.syncs_to(peer_id):
                 continue
             if content_bytes > self._peer_clipboard_limit(peer_id):
                 undelivered.append(str(peer_id))
+                if self._peer_route_is_live(peer_id):
+                    reportable.append(str(peer_id))
                 continue
             try:
                 status = self.delivery.send_clipboard(
@@ -8271,9 +8317,29 @@ class LanRuntime:
             except Exception:
                 logger.exception("Could not persist clipboard delivery to %s", str(peer_id)[:12])
                 status = "failed"
-            if status not in ("sent", "delivered"):
-                undelivered.append(str(peer_id))
-        return undelivered
+            if status in ("sent", "delivered"):
+                continue
+            undelivered.append(str(peer_id))
+            if status == "failed" or self._peer_route_is_live(peer_id):
+                reportable.append(str(peer_id))
+        return undelivered, reportable
+
+    def _peer_route_is_live(self, peer_id) -> bool:
+        """Whether a route to *peer_id* exists right now.
+
+        The LAN link is the direct evidence; a connected relay counts too,
+        because a publish the broker refuses is a failed send rather than the
+        offline queue working (a broker that takes the frame delivers it even
+        when the peer's own client is away).  A peer with neither is simply
+        away: the queue will hand it the frame when it returns.
+        """
+        try:
+            if peer_id in (self.transport.get_connected_peers() or ()):
+                return True
+        except Exception:
+            logger.debug("Live-route probe: connected peers unavailable", exc_info=True)
+        relay = getattr(self, "relay", None)
+        return relay is not None and getattr(relay, "state", "") == "online"
 
     def _relay_publish(
         self,
@@ -8634,6 +8700,17 @@ class LanRuntime:
         if kind.startswith("aiconfig_"):
             self.ai_config.handle_message(kind, getattr(msg, "_raw_payload", {}), pid)
             return
+        if kind in FAVORITES_SYNC_MSG_TYPES:
+            # A favourites union exchange.  Paired-only, and LAN-only in v1:
+            # nothing sends one over the relay (see
+            # ``codec.FAVORITES_SYNC_MSG_TYPES``), so a relayed frame is
+            # dropped even from an internet-reachable peer rather than handing
+            # the user's library to the public channel's trust model.
+            if trusted and not via_relay:
+                self._handle_favorites_sync_frame(
+                    kind, getattr(msg, "_raw_payload", {}) or {}, pid
+                )
+            return
         if kind in ("device_ping", "device_pong"):
             if trusted:
                 self._handle_device_probe(kind, getattr(msg, "_raw_payload", {}), pid, via_relay)
@@ -8939,3 +9016,377 @@ class LanRuntime:
             ),
             pid,
         )
+
+    # ── Favourites union sync ─────────────────────────────────────────
+    #
+    # One click sends this machine's whole favourites library and merges the
+    # peer's answer, so both devices end up holding the union.  The receive
+    # half runs on the ordinary frame route (``_on_peer_message``): a peer's
+    # snapshot is merged page by page, acked page by page, and — only for the
+    # snapshot that started the exchange — answered once with this machine's
+    # own snapshot.  A reply is never answered with another reply, which is
+    # what keeps two devices from chasing each other forever.
+    #
+    # v1 deliberately does not sync deletions: see
+    # ``internal/sync/favorites_sync.py`` for the merge rules and the bounds.
+
+    @property
+    def favorites_repository(self):
+        """The favourites store the union sync reads and merges.
+
+        Opened on demand at the same path the application's own use case uses,
+        because a peer can send a snapshot before this machine ever opened the
+        favourites page.  Both repositories point at one SQLite file, and each
+        opens its own connection per operation, so sharing it this way is the
+        same thing the backup/restore path already does.
+        """
+        with self._favorites_store_lock:
+            store = self._favorites_repository
+            if store is None:
+                store = FavoritesRepository(config_dir() / "favorites.db")
+                self._favorites_repository = store
+            # A caller may inject the use case rather than the repository;
+            # either way what the sync needs is the store underneath it.
+            return getattr(store, "repository", store)
+
+    def sync_favorites(self, device_id):
+        """Send this library to one paired, connected peer and merge its reply.
+
+        Answers ``{"ok", "sent", "applied", "skipped"}``: the number of
+        favourites sent, and how many of the peer's came back new or were
+        already held here.  The exchange is bidirectional, so the counts are
+        the peer's own library merged into this one; a peer that does not
+        answer inside ``FAVORITES_SYNC_REPLY_WAIT`` still receives the union,
+        but the click answers before its half has arrived (the late reply is
+        merged by the receive path and announced as ``favorites.changed``).
+
+        ``blocking=True``: this waits for a round trip, and it must not hold
+        the pairing lock while it does — the receive path that delivers the
+        answer takes that same lock.
+        """
+        return self._command(self._sync_favorites, device_id, blocking=True)
+
+    def _sync_favorites(self, device_id):
+        if not isinstance(device_id, str) or not 0 < len(device_id) <= 128:
+            raise ApplicationError("INVALID_ARGUMENT", "Invalid device id")
+        pid = self._resolve(device_id)
+        if pid not in {peer.device_id for peer in self.pairing.get_known_peers()}:
+            raise ApplicationError("NOT_FOUND", "Device not found")
+        if not self.pairing.is_peer_paired(pid):
+            raise ApplicationError("NOT_PAIRED", "Device is not paired")
+        try:
+            connected = set(self.transport.get_connected_peers() or ())
+        except Exception:
+            logger.debug("Favorites sync: connected peers unavailable", exc_info=True)
+            connected = set()
+        if pid not in connected:
+            raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+        try:
+            groups, favorites = favorites_sync.build_snapshot(self.favorites_repository)
+            payloads = favorites_sync.split_snapshot(
+                uuid.uuid4().hex, groups, favorites, reply=False
+            )
+        except favorites_sync.SyncValidationError as exc:
+            # The click cannot be fulfilled, and the reason is the library's
+            # own shape: a row past a limit, or a library past the snapshot
+            # ceiling.  Nothing has been sent, so saying so is the whole truth.
+            raise ApplicationError("INVALID_ARGUMENT", str(exc)) from None
+        sync_id = payloads[0]["sync_id"]
+        record = {
+            "peer_id": pid,
+            "reply": False,
+            "parts": len(payloads),
+            "acked": set(),
+            "event": threading.Event(),
+            "applied": 0,
+            "skipped": 0,
+            "done": False,
+            "created": time.monotonic(),
+            "deadline": time.monotonic() + self.FAVORITES_SYNC_TIMEOUT,
+        }
+        with self._lock:
+            self._favorites_sync_outbound[sync_id] = record
+        for payload in payloads:
+            if not self._send_favorites_frame(pid, payload):
+                with self._lock:
+                    self._favorites_sync_outbound.pop(sync_id, None)
+                raise ApplicationError(
+                    "SEND_FAILED", "Favorites were not sent", retryable=True
+                )
+        deadline = time.monotonic() + self.FAVORITES_SYNC_REPLY_WAIT
+        while not record["event"].is_set() and not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            record["event"].wait(min(0.1, remaining))
+        return {
+            "ok": True,
+            "sent": len(favorites),
+            "applied": int(record["applied"]),
+            "skipped": int(record["skipped"]),
+        }
+
+    def _send_favorites_frame(self, pid, payload) -> bool:
+        """Encode and hand one favourites frame to the transport."""
+        try:
+            frame = encode_frame(payload, source_device=self.config.device_id)
+        except Exception:
+            logger.debug("Favorites sync: could not encode a frame", exc_info=True)
+            return False
+        try:
+            return bool(self.transport.send_to_peer(pid, frame))
+        except Exception:
+            logger.debug("Favorites sync: send to %s failed", str(pid)[:12], exc_info=True)
+            return False
+
+    def _handle_favorites_sync_frame(self, kind, payload, pid):
+        if kind == "favorites_sync_ack":
+            self._on_favorites_sync_ack(payload, pid)
+        else:
+            self._on_favorites_snapshot(payload, pid)
+
+    def _on_favorites_sync_ack(self, payload, pid):
+        """Read one page ack for a snapshot this machine sent.
+
+        Acks are matched to the click that sent the snapshot and nothing else:
+        an ack for a sync id this machine is not waiting on (an old exchange, a
+        different peer, a fabricated frame) is ignored rather than counted.
+        """
+        if not isinstance(payload, dict):
+            return
+        sync_id = payload.get("sync_id")
+        if not isinstance(sync_id, str) or not 0 < len(sync_id) <= favorites_sync.MAX_SYNC_ID:
+            return
+        with self._lock:
+            record = self._favorites_sync_outbound.get(sync_id)
+        if record is None or record["peer_id"] != pid:
+            return
+        version = payload.get("v")
+        if type(version) is not int or version != favorites_sync.SYNC_VERSION:
+            return
+        error = payload.get("error")
+        if isinstance(error, str) and error:
+            logger.info(
+                "Favorites sync %s: peer refused a page (%s)", sync_id[:8], error[:64]
+            )
+            return
+        part = payload.get("part")
+        if isinstance(part, bool) or not isinstance(part, int):
+            return
+        with self._lock:
+            record["acked"].add(part)
+
+    def _on_favorites_snapshot(self, payload, pid):
+        """Merge one page of a peer's snapshot, ack it, and answer a fresh one."""
+        if not isinstance(payload, dict):
+            return
+        sync_id = payload.get("sync_id")
+        part = payload.get("part")
+        parts = payload.get("parts")
+        if not isinstance(sync_id, str) or not 0 < len(sync_id) <= favorites_sync.MAX_SYNC_ID:
+            return
+        if (
+            isinstance(part, bool)
+            or not isinstance(part, int)
+            or isinstance(parts, bool)
+            or not isinstance(parts, int)
+            or not 1 <= parts <= favorites_sync.MAX_PARTS
+            or not 0 <= part < parts
+        ):
+            self._send_favorites_ack(pid, payload, error="invalid_page")
+            return
+        version = payload.get("v")
+        if type(version) is not int or version != favorites_sync.SYNC_VERSION:
+            # An unknown version is never written; the sender is told so its
+            # side can report a refusal rather than sit waiting.
+            self._send_favorites_ack(pid, payload, error="unsupported_version")
+            return
+        reply = payload.get("reply") is True
+        with self._lock:
+            record = self._favorites_sync_inbound.get(sync_id)
+            # A reply is only ever the answer to a snapshot this machine sent.
+            # A peer that volunteers one (or replays an old one) is dropped,
+            # the same rule an ack for an unknown id follows.
+            pending_click = reply and any(
+                other["peer_id"] == pid and not other["reply"] and not other["done"]
+                for other in self._favorites_sync_outbound.values()
+            )
+        if record is None:
+            if reply and not pending_click:
+                logger.debug(
+                    "Favorites sync: ignoring unsolicited reply from %s", str(pid)[:12]
+                )
+                return
+            record = {
+                "peer_id": pid,
+                "parts": parts,
+                "reply": reply,
+                "seen": {},
+                "rows": 0,
+                "bytes": 0,
+                "applied": 0,
+                "skipped": 0,
+                "deadline": time.monotonic() + self.FAVORITES_SYNC_TIMEOUT,
+            }
+            with self._lock:
+                record = self._favorites_sync_inbound.setdefault(sync_id, record)
+        if record["peer_id"] != pid or record["parts"] != parts:
+            self._send_favorites_ack(pid, payload, error="sync_mismatch")
+            return
+        previous = record["seen"].get(part)
+        if previous is not None:
+            # A retransmitted page is acked again, never merged twice.
+            self._send_favorites_ack(
+                pid, payload, applied=previous[0], skipped=previous[1], error=previous[2]
+            )
+            return
+        favorites = payload.get("favorites")
+        groups = payload.get("groups", [])
+        cost = 0
+        try:
+            if isinstance(favorites, list):
+                cost = favorites_sync.snapshot_bytes(favorites)
+                if (
+                    record["rows"] + len(favorites) > favorites_sync.MAX_ROWS
+                    or record["bytes"] + cost > favorites_sync.MAX_SNAPSHOT_BYTES
+                ):
+                    raise favorites_sync.SyncValidationError(
+                        "too_large", "Favorites snapshot is too large"
+                    )
+            result = favorites_sync.merge_page(
+                self.favorites_repository, groups, favorites
+            )
+        except favorites_sync.SyncValidationError as exc:
+            # One bad row refuses the page whole: nothing of it was written
+            # (merge_page validates before it writes), and the peer hears why.
+            record["seen"][part] = (0, 0, exc.reason)
+            self._send_favorites_ack(pid, payload, error=exc.reason)
+            self._finish_favorites_page(record, sync_id)
+            return
+        except Exception:
+            logger.exception("Favorites sync: merge failed")
+            record["seen"][part] = (0, 0, "merge_failed")
+            self._send_favorites_ack(pid, payload, error="merge_failed")
+            self._finish_favorites_page(record, sync_id)
+            return
+        record["rows"] += len(favorites) if isinstance(favorites, list) else 0
+        record["bytes"] += cost
+        record["applied"] += result["applied"]
+        record["skipped"] += result["skipped"]
+        record["seen"][part] = (result["applied"], result["skipped"], "")
+        self._send_favorites_ack(
+            pid, payload, applied=result["applied"], skipped=result["skipped"]
+        )
+        # Only a page that actually changed the library makes every surface
+        # re-read it; an idempotent sync stays quiet.
+        if result["applied"] or result["groups_added"]:
+            self._publish("favorites.changed", {})
+        self._finish_favorites_page(record, sync_id)
+
+    def _send_favorites_ack(self, pid, inbound, *, applied=0, skipped=0, error=""):
+        """Ack one page of a peer's snapshot; ``error`` names a refusal."""
+        payload = {
+            "msg_type": "favorites_sync_ack",
+            "v": favorites_sync.SYNC_VERSION,
+            "sync_id": inbound.get("sync_id", ""),
+            "part": inbound.get("part", 0),
+            "parts": inbound.get("parts", 1),
+            "applied": int(applied),
+            "skipped": int(skipped),
+        }
+        if error:
+            payload["error"] = str(error)[:64]
+        self._send_favorites_frame(pid, payload)
+
+    def _finish_favorites_page(self, record, sync_id):
+        """Finish an inbound exchange once every page of it has arrived."""
+        if len(record["seen"]) < record["parts"]:
+            return
+        peer_id = record["peer_id"]
+        with self._lock:
+            self._favorites_sync_inbound.pop(sync_id, None)
+        if record["reply"]:
+            self._signal_favorites_reply(record)
+        else:
+            self._send_favorites_reply(peer_id)
+
+    def _signal_favorites_reply(self, record):
+        """Hand a finished reply's merge counts to the click that waits for it."""
+        with self._lock:
+            target = None
+            for other in self._favorites_sync_outbound.values():
+                if other["peer_id"] != record["peer_id"] or other["reply"]:
+                    continue
+                if other["done"]:
+                    continue
+                if target is None or other["created"] >= target["created"]:
+                    target = other
+            if target is not None:
+                target["applied"] += record["applied"]
+                target["skipped"] += record["skipped"]
+                target["done"] = True
+        if target is not None:
+            target["event"].set()
+
+    def _send_favorites_reply(self, pid):
+        """Answer a peer's snapshot with this machine's own, marked as a reply."""
+        try:
+            groups, favorites = favorites_sync.build_snapshot(self.favorites_repository)
+            sync_id = uuid.uuid4().hex
+            payloads = favorites_sync.split_snapshot(
+                sync_id, groups, favorites, reply=True
+            )
+        except favorites_sync.SyncValidationError as exc:
+            logger.warning(
+                "Favorites sync: this library cannot be sent to %s (%s)",
+                str(pid)[:12],
+                exc,
+            )
+            return
+        except Exception:
+            logger.exception("Favorites sync: could not build this library's snapshot")
+            return
+        now = time.monotonic()
+        record = {
+            "peer_id": pid,
+            "reply": True,
+            "parts": len(payloads),
+            "acked": set(),
+            "event": threading.Event(),
+            "applied": 0,
+            "skipped": 0,
+            "done": False,
+            "created": now,
+            "deadline": now + self.FAVORITES_SYNC_TIMEOUT,
+        }
+        with self._lock:
+            self._favorites_sync_outbound[sync_id] = record
+        for index, payload in enumerate(payloads, start=1):
+            if not self._send_favorites_frame(pid, payload):
+                logger.warning(
+                    "Favorites sync: reply to %s stopped after %d page(s)",
+                    str(pid)[:12],
+                    index,
+                )
+                break
+
+    def _sweep_favorites_sync(self):
+        """Forget unfinished union exchanges past their deadline."""
+        now = time.monotonic()
+        with self._lock:
+            for sync_id, record in list(self._favorites_sync_outbound.items()):
+                if now >= record["deadline"]:
+                    record["event"].set()
+                    self._favorites_sync_outbound.pop(sync_id, None)
+            for sync_id, record in list(self._favorites_sync_inbound.items()):
+                if now >= record["deadline"]:
+                    self._favorites_sync_inbound.pop(sync_id, None)
+
+    def _wake_favorites_sync_waiters(self):
+        """Wake clicks waiting on a reply, for a runtime that is stopping."""
+        with self._lock:
+            records = list(self._favorites_sync_outbound.values())
+            self._favorites_sync_outbound.clear()
+            self._favorites_sync_inbound.clear()
+        for record in records:
+            record["event"].set()

@@ -2193,6 +2193,26 @@ async fn copy_favorite(
         .await
 }
 
+/// Send this machine's library to one device and apply what that device sends
+/// back.
+///
+/// The exchange is the sidecar's: it owns both libraries and the peer link, and
+/// it answers with what each direction moved.  The host only names the device
+/// the reader picked — a sync is not a broadcast, and a peer id that is missing
+/// or unknown is the sidecar's refusal to word.
+#[tauri::command]
+async fn sync_favorites(
+    window: WebviewWindow,
+    host: State<'_, Host>,
+    peer_id: String,
+) -> Result<Value, BridgeError> {
+    authorize(&window)?;
+    host.bridge()
+        .await?
+        .call("favorites.sync", json!({"peer_id": peer_id}))
+        .await
+}
+
 #[tauri::command]
 async fn read_logs(
     window: WebviewWindow,
@@ -2597,11 +2617,41 @@ async fn update_install_ready(
     install_staged_update(&app, &bridge).await
 }
 
-/// Write verified installer bytes to a private per-process temp path.
+/// Install the rejected candidate the reader has explicitly accepted.
+///
+/// The sidecar keeps a candidate whose bytes matched a digest this machine could
+/// check but whose authenticity could not be settled, publishes it as
+/// `rejected`, and never installs it on its own.  This is the one route that may:
+/// the reader was shown why it was refused and chose to run it anyway.  Nothing
+/// here pretends that choice made the file verified -- the install runs the same
+/// platform code the verified path uses, on the bytes already on disk, with no
+/// signature check and with `verified` never set.
+///
+/// The host re-checks what it was handed rather than trusting the state: the
+/// phase must still be `rejected`, the path must still be a regular file whose
+/// SHA-256 is the digest the sidecar published, it must be an installer shape
+/// this platform can run, and the version it names must be newer than the
+/// running build.  The retained file is never removed here; a failure returns a
+/// `BridgeError` and leaves the candidate for the card to offer again.
+#[tauri::command]
+async fn update_install_unverified(
+    app: tauri::AppHandle,
+    window: WebviewWindow,
+    host: State<'_, Host>,
+) -> Result<Value, BridgeError> {
+    authorize(&window)?;
+    let bridge = host.bridge().await?;
+    install_unverified_update(&app, &bridge).await
+}
+
+/// Write installer bytes to a private per-process temp path.
 ///
 /// The staged path itself is never executed: a second transfer could replace
-/// it between the signature check and the spawn, and the copy holds exactly
-/// the bytes that were checked.
+/// it between the check that admitted it and the spawn, and the copy holds
+/// exactly the bytes that were checked.  The verified path hands it
+/// signature-checked bytes; [`install_unverified_bytes`] hands it the
+/// digest-checked bytes of a retained candidate -- the copy is the same either
+/// way, and the file name it carries is a temp detail, never a claim.
 #[cfg(target_os = "windows")]
 fn private_installer_copy(bytes: &[u8]) -> Result<std::path::PathBuf, BridgeError> {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3180,6 +3230,361 @@ async fn run_staged_installer(
         let _ = (app, version);
         let _ = bridge.call("update.open_folder", json!({})).await;
         Ok(json!({"ok": true, "installed": false, "reason": "manual"}))
+    }
+}
+
+/// The SHA-256 digest of *bytes*, lowercase hex.
+///
+/// The unverified install re-checks the retained file against the digest the
+/// sidecar published, so the bytes that are hashed are the bytes that get
+/// installed — there is no second read a swap could land between.  Written out
+/// here rather than pulled in as a crate: this is the only digest this host
+/// computes, and a dependency for one comparison would make an update path wait
+/// on a crate the updater plugin carries but does not lend.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in sha256_digest(bytes) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut blocks = bytes.chunks_exact(64);
+    for block in &mut blocks {
+        sha256_compress(&mut state, block);
+    }
+    // The final one or two blocks: the remainder, one set high bit, zero pad to
+    // 56 bytes mod 64, then the message length in bits, big-endian.
+    let tail = blocks.remainder();
+    let mut padding = [0u8; 128];
+    padding[..tail.len()].copy_from_slice(tail);
+    padding[tail.len()] = 0x80;
+    let filled = if tail.len() < 56 { 64 } else { 128 };
+    padding[filled - 8..filled].copy_from_slice(&((bytes.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for block in padding[..filled].chunks_exact(64) {
+        sha256_compress(&mut state, block);
+    }
+    let mut digest = [0u8; 32];
+    for (index, word) in state.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+    // FIPS 180-4's constants: the first 32 bits of the fractional parts of the
+    // cube roots of the first 64 primes, and the square-root ones in the state
+    // initialisation above.
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut words = [0u32; 64];
+    for (index, word) in block.chunks_exact(4).enumerate() {
+        words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    for index in 16..64 {
+        let s0 = words[index - 15].rotate_right(7)
+            ^ words[index - 15].rotate_right(18)
+            ^ (words[index - 15] >> 3);
+        let s1 = words[index - 2].rotate_right(17)
+            ^ words[index - 2].rotate_right(19)
+            ^ (words[index - 2] >> 10);
+        words[index] = words[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(words[index - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for index in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[index])
+            .wrapping_add(words[index]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+/// Whether a rejected candidate is an installer shape this platform can run.
+///
+/// The verified path answers this with a signature check, which is exactly what
+/// a rejected candidate does not have, so the shape is the only thing left to
+/// require: this platform's own artifact kind, by name and magic.  A `.dmg`, a
+/// `.deb` on macOS or a macOS payload on Linux is revealed to the reader by the
+/// verified path and is refused here for the same reason -- this build has no
+/// way to install it.
+#[cfg(target_os = "windows")]
+fn unverified_installer_shape(name: &str, _bytes: &[u8]) -> bool {
+    is_runnable_installer(name)
+}
+
+#[cfg(target_os = "macos")]
+fn unverified_installer_shape(name: &str, bytes: &[u8]) -> bool {
+    matches!(
+        offline_update::classify_installer(bytes, name),
+        offline_update::InstallerKind::MacAppTarGz
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn unverified_installer_shape(name: &str, bytes: &[u8]) -> bool {
+    matches!(
+        offline_update::classify_installer(bytes, name),
+        offline_update::InstallerKind::Deb
+            | offline_update::InstallerKind::Rpm
+            | offline_update::InstallerKind::AppImage
+    )
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn unverified_installer_shape(_name: &str, _bytes: &[u8]) -> bool {
+    false
+}
+
+/// [`update_install_unverified`]'s body, so its refusals share one decision log.
+///
+/// Every check below is a refusal the card would otherwise have no account of,
+/// and each records itself with [`note_install_decision`] before answering — the
+/// same reason the verified installer logs its decisions: the reader's card is
+/// dismissed, and the log is the only place left that says what happened.
+async fn install_unverified_update(
+    app: &tauri::AppHandle,
+    bridge: &Arc<Bridge>,
+) -> Result<Value, BridgeError> {
+    let status = bridge.call("update.status", json!({})).await?;
+    let state = status.get("state").cloned().unwrap_or(Value::Null);
+    let phase = state.get("phase").and_then(Value::as_str).unwrap_or_default();
+    let path = state.get("path").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let published_sha = state.get("sha256").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let rejection = state.get("rejection").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let peer = state.get("peer_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let version = state.get("version").and_then(Value::as_str).unwrap_or_default().to_owned();
+    // The sidecar keeps `rejected` for a candidate that cannot be installed
+    // automatically.  `ready` is the verified path's phase and is deliberately
+    // not accepted here: the ordinary install commands are what it is for.
+    if phase != "rejected" {
+        note_install_decision(
+            bridge,
+            "unverified_no_candidate",
+            &format!("phase={phase:?} path={path:?}"),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "NOT_FOUND",
+            "No rejected update candidate is staged",
+        ));
+    }
+    // The digest is the only reason this file may still be run: the sidecar
+    // checked the bytes and kept them, so the host has to be looking at the same
+    // bytes before it runs them.  A missing digest is the absence of a check,
+    // not a pass.
+    let exists = !path.is_empty() && std::path::Path::new(&path).is_file();
+    if !exists || published_sha.is_empty() {
+        note_install_decision(
+            bridge,
+            "unverified_candidate_gone",
+            &format!(
+                "phase={phase:?} path={path:?} exists={exists} digest_bytes={}",
+                published_sha.len()
+            ),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "NOT_FOUND",
+            "The rejected update candidate is no longer on disk",
+        ));
+    }
+    // Read once and hash what was read: the bytes the installer is handed are
+    // the bytes the digest covered, so a swap between a check and a read has no
+    // window here.
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            note_install_decision(
+                bridge,
+                "unverified_candidate_unreadable",
+                &format!("{path}: {err}"),
+                &version,
+            )
+            .await;
+            return Err(BridgeError::new(
+                "UPDATE_INSTALL_ERROR",
+                &format!("The retained update file could not be read: {err}"),
+            ));
+        }
+    };
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&published_sha) {
+        note_install_decision(
+            bridge,
+            "unverified_candidate_changed",
+            &format!(
+                "the retained file's digest is {actual_sha}, the sidecar published {published_sha}"
+            ),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "UPDATE_INSTALL_ERROR",
+            "The retained update file no longer matches the digest the sidecar checked it against",
+        ));
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if !unverified_installer_shape(&name, &bytes) {
+        note_install_decision(
+            bridge,
+            "unverified_installer_shape_refused",
+            &format!("{name:?} is not an installer this build can run"),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "UPDATE_INSTALL_ERROR",
+            "The retained update is not an installer this build can run",
+        ));
+    }
+    // The version has to come from the file itself, through the same helpers the
+    // offline verified path uses.  The state's `version` is only what the sender
+    // claimed -- an unauthenticated file must at least be shown not to be a
+    // downgrade, and the sender's word is not evidence.
+    let Some(candidate) = offline_update_version(&name, &bytes) else {
+        note_install_decision(
+            bridge,
+            "unverified_version_unknown",
+            &format!("{name:?} names no version this build can read"),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "UPDATE_INSTALL_ERROR",
+            "The retained update does not name a version that can be checked against the running build",
+        ));
+    };
+    let current = app.package_info().version.clone();
+    if candidate <= current {
+        note_install_decision(
+            bridge,
+            "unverified_version_refused",
+            &format!("the retained update names {candidate}, the running build is {current}"),
+            &version,
+        )
+        .await;
+        return Err(BridgeError::new(
+            "UPDATE_INSTALL_ERROR",
+            "The retained update is not newer than the running build",
+        ));
+    }
+    // The one line that says what is being done on purpose: a person accepted an
+    // unverified file, and no signature check stands behind this install.
+    note_install_decision(
+        bridge,
+        "unverified_user_approved",
+        &format!(
+            "the reader accepted the rejected candidate from {peer:?} \
+             (rejection={rejection:?}, sha256={}...); installing {name} unverified",
+            &actual_sha[..actual_sha.len().min(12)],
+        ),
+        &candidate.to_string(),
+    )
+    .await;
+    install_unverified_bytes(app, bridge, &bytes, &name, &candidate.to_string()).await
+}
+
+/// Run the retained installer unverified, on the same platform code the verified
+/// path uses.
+///
+/// Windows gets the private copy and the NSIS installer the verified path runs,
+/// with the same `/P /UPDATE /R` arguments; the installer's relaunch is the
+/// automatic restart, and this process exits.  macOS and Linux install from the
+/// bytes already checked here, through the offline installer the verified peer
+/// path uses (pkexec for deb/rpm, the AppImage swap, the .app bundle swap), and
+/// restart on success.  A failure publishes `failed` and answers with an error;
+/// the retained file stays where it is.
+async fn install_unverified_bytes(
+    app: &tauri::AppHandle,
+    bridge: &Arc<Bridge>,
+    bytes: &[u8],
+    signed_name: &str,
+    version: &str,
+) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = signed_name;
+        // The private copy holds exactly the digest-checked bytes, so nothing can
+        // swap the retained file between that check and the installer.
+        let copy = private_installer_copy(bytes)
+            .map_err(|err| BridgeError::new("UPDATE_INSTALL_ERROR", &err.message))?;
+        let result = run_staged_installer(app, bridge, &copy.to_string_lossy(), version).await;
+        if result.is_err() {
+            if let Some(directory) = copy.parent() {
+                let _ = std::fs::remove_dir_all(directory);
+            }
+        }
+        // `run_staged_installer` has already published `failed` and brought the
+        // sidecar back; the code the window sees names the step this command took.
+        result.map_err(|err| BridgeError::new("UPDATE_INSTALL_ERROR", &err.message))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(err) = offline_update::install_offline_from_bytes(bytes, signed_name) {
+            note_install_decision(bridge, "unverified_bundle_swap_failed", &err.message, version)
+                .await;
+            emit_update_state(app, json!({"phase": "failed", "error": err.message}));
+            return Err(BridgeError::new(
+                "UPDATE_INSTALL_ERROR",
+                &format!("The retained update could not be installed: {}", err.message),
+            ));
+        }
+        note_install_decision(
+            bridge,
+            "unverified_installing_offline",
+            &format!("swapped the bundle for {signed_name}; restarting"),
+            version,
+        )
+        .await;
+        bridge.stop().await;
+        emit_update_state(app, json!({"phase": "installing", "version": version}));
+        app.restart();
     }
 }
 
@@ -4417,6 +4822,7 @@ fn main() {
             reorder_favorites,
             delete_favorite,
             copy_favorite,
+            sync_favorites,
             create_favorite_group,
             rename_favorite_group,
             delete_favorite_group,
@@ -4434,6 +4840,7 @@ fn main() {
             update_open_folder,
             update_install,
             update_install_ready,
+            update_install_unverified,
             open_data_folder,
             share_file_to_phone,
             export_logs,
@@ -5192,6 +5599,36 @@ mod tests {
                 "VALIDATION_ERROR",
                 "{target} should be refused",
             );
+        }
+    }
+
+    #[test]
+    fn the_retained_install_digest_matches_sha256() {
+        // The unverified install refuses a retained file whose bytes no longer
+        // hash to what the sidecar published, so the host's own digest has to be
+        // the real one.  The vectors are FIPS 180-4's examples plus the lengths
+        // where the padding block boundary moves (55/56 and 63/64/65) and a
+        // two-block input.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        for (length, expected) in [
+            (55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+            (56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+            (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+            (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+            (65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+        ] {
+            assert_eq!(sha256_hex(&vec![b'a'; length]), expected, "{length} bytes");
         }
     }
 

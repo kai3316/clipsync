@@ -1,6 +1,8 @@
 """The shared update lifecycle: staging, verification and the silent check."""
 
 import hashlib
+import json
+import logging
 import os
 import re
 import threading
@@ -134,6 +136,11 @@ def test_a_peer_blob_without_a_release_reference_is_refused_not_re_downloaded(
     # download, which is the fetch that had just been shown not to work, and the
     # card sat on a progress bar for a file that was already here — so the
     # refusal is the answer, in its own words, and the blob goes with it.
+    #
+    # This is the same verdict the manual-install fallback keeps for a blob whose
+    # *origin* could not be settled, and this one is discarded because there is no
+    # digest to hold the bytes against at all: `rejected` is for a candidate whose
+    # bytes matched a digest, never for one whose bytes could not be checked.
     path = _write_asset(str(tmp_path))
     downloads = []
     monkeypatch.setattr(updater, "fetch_latest_asset_info", lambda timeout=None: None)
@@ -149,6 +156,9 @@ def test_a_peer_blob_without_a_release_reference_is_refused_not_re_downloaded(
     assert not Path(path).exists()
     assert state["error"] == T("notify.update_unverifiable")
     assert state["source"] == "p2p"
+    # Nothing was kept for a manual install: no staged copy and no retention ledger.
+    staged = ready_archive_dir(str(tmp_path))
+    assert not staged.exists() or not (staged / update_service.RETENTION_LEDGER).exists()
 
 
 def test_a_peer_blob_that_fails_the_digest_is_discarded(service, monkeypatch, tmp_path):
@@ -664,3 +674,353 @@ def test_a_peer_blob_without_a_signature_has_no_sig_file_and_an_empty_state(
     assert state["signature"] == ""
     assert not Path(f"{state['path']}.sig").exists()
     assert not (cache / f"{name}.sig").exists()
+
+
+# ── the unverified/manual-install fallback: kept vs deleted ──────────────
+
+
+@pytest.fixture
+def lan_offline(tmp_path, monkeypatch):
+    """A receiver with no route to the release server and an update cache of its own."""
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(updater, "_cache_dir", lambda: str(cache))
+    monkeypatch.setattr(updater, "_asset_matchers", lambda: [INSTALLER])
+    monkeypatch.setattr(updater, "fetch_latest_asset_info", lambda timeout=None: None)
+    return cache
+
+
+def _retain_candidate(
+    service,
+    monkeypatch,
+    tmp_path,
+    name,
+    *,
+    payload=b"release-bytes",
+    verdict="no_release_info",
+    peer_id="",
+    signature="",
+):
+    """Hand the service a peer arrival whose verification fails with *verdict*.
+
+    The bytes are written where a LAN transfer leaves them and the sender's digest is the one
+    those bytes actually have, so "integrity holds" is true while the verdict says the online or
+    the signing half of verification did not.  The verifier is stubbed because an authenticity
+    verdict is the shared verifier's to produce (the host checks the minisign signature); what
+    is under test here is this side's decision about what to do with such a verdict.
+    """
+    path = _write_asset(str(tmp_path), name=name, payload=payload)
+    digest = _digest(path)
+    monkeypatch.setattr(updater, "verify_update_blob", lambda *a, **k: (False, verdict))
+    service.finish_from_peer(path, sha256=digest, peer_id=peer_id, signature=signature)
+    return path, digest
+
+
+def test_a_peer_blob_with_an_unreachable_release_lookup_is_kept_for_a_manual_install(
+    service, published, lan_offline, monkeypatch, tmp_path, caplog
+):
+    """The online half failed and the bytes matched: the only copy must not be deleted.
+
+    Today's verifier answers this arrival `peer_verified` and it goes `ready` — the older flow,
+    untouched (see `test_a_peer_signature_is_staged_beside_the_archive_and_in_the_state`).  This
+    pins the other half of the policy: when verification reports the unreachable lookup itself as
+    the failure while the bytes match the sender's digest, the file is kept for a person to
+    install deliberately — never as `ready`, the one phase the hosts install on their own — and
+    the state carries everything the offer needs, with `verified` empty because nothing about
+    the bytes was verified.
+    """
+    name = "ClipSync_2.0.0_x64-setup.exe"
+    with caplog.at_level(logging.WARNING):
+        path, digest = _retain_candidate(
+            service,
+            monkeypatch,
+            tmp_path,
+            name,
+            peer_id="peer-1",
+            signature="minisign-text",
+        )
+
+    state = service.status()["state"]
+    assert state["phase"] == "rejected"
+    assert state["phase"] != "ready"
+    assert state["verified"] == ""
+    assert state["rejection"] == "no_release_info"
+    assert state["sha256"] == digest
+    assert state["peer_id"] == "peer-1"
+    assert state["signature"] == "minisign-text"
+    assert state["version"] == "2.0.0"
+    assert state["source"] == "p2p"
+    assert state["error"] == ""
+    assert Path(state["path"]).parent == ready_archive_dir(str(tmp_path))
+    assert Path(state["path"]).read_bytes() == b"release-bytes"
+    assert Path(f"{state['path']}.sig").read_text(encoding="utf-8") == "minisign-text"
+    assert not Path(path).exists()
+    # The published event names the phase a host has to render, and the log says why the file
+    # was kept rather than deleted.
+    assert published[-1][0] == "update.state"
+    assert published[-1][1]["state"]["phase"] == "rejected"
+    assert "manual install" in caplog.text
+    # Kept, not copied for other peers: an update this machine could not tie to the release is
+    # not one to hand on as an update.
+    assert not (lan_offline / name).exists()
+
+
+def test_a_peer_blob_whose_signature_cannot_be_verified_is_kept_unverified(
+    service, lan_offline, monkeypatch, tmp_path
+):
+    """Authenticity failed while the bytes matched: the reader may still choose to run it."""
+    path, digest = _retain_candidate(
+        service,
+        monkeypatch,
+        tmp_path,
+        "ClipSync_2.0.0_x64-setup.exe",
+        payload=b"signed-elsewhere",
+        verdict="signature_mismatch",
+        peer_id="peer-2",
+        signature="a-signature-that-does-not-verify",
+    )
+
+    state = service.status()["state"]
+    assert state["phase"] == "rejected"
+    assert state["rejection"] == "signature_mismatch"
+    assert state["sha256"] == digest
+    assert state["signature"] == "a-signature-that-does-not-verify"
+    assert state["verified"] == ""
+    assert Path(state["path"]).read_bytes() == b"signed-elsewhere"
+    assert not Path(path).exists()
+
+
+def test_an_older_peer_blob_is_still_deleted(service, lan_offline, tmp_path):
+    """The downgrade guard is policy rather than a doubt about the bytes, so it still deletes.
+
+    The real verifier runs here: with no release info, the version in the installer's own name is
+    held against this build, and the sender's digest does match — integrity is not what refused
+    it, which is exactly why no manual install may be offered.
+    """
+    path = _write_asset(str(tmp_path), name="ClipSync_0.0.1_x64-setup.exe", payload=b"older-build")
+    service.finish_from_peer(path, sha256=_digest(path))
+
+    state = service.status()["state"]
+    assert state["phase"] == "failed"
+    assert state["error"] == T("notify.update_rejected_old")
+    assert not Path(path).exists()
+    assert not ready_archive_dir(str(tmp_path)).exists()
+
+
+def test_a_peer_blob_that_does_not_match_the_senders_digest_is_still_deleted(
+    service, lan_offline, tmp_path
+):
+    """The one failure that is evidence about the bytes themselves still deletes.
+
+    No release info and a declared digest these bytes do not have: the real verifier says
+    `hash_mismatch`, and nothing is kept even though the verdict could otherwise be retained
+    on a lookup that merely failed.
+    """
+    path = _write_asset(str(tmp_path), name="ClipSync_2.0.0_x64-setup.exe", payload=b"corrupted")
+    service.finish_from_peer(path, sha256="0" * 64)
+
+    state = service.status()["state"]
+    assert state["phase"] == "failed"
+    assert state["error"] == T("notify.update_rejected_hash")
+    assert not Path(path).exists()
+    assert not ready_archive_dir(str(tmp_path)).exists()
+
+
+def test_a_later_ready_archive_does_not_inherit_the_rejected_fields(
+    service, lan_offline, monkeypatch, tmp_path
+):
+    """The state's new fields belong to the one file currently offered, not to the service."""
+    real_verify = updater.verify_update_blob
+    _retain_candidate(service, monkeypatch, tmp_path, "ClipSync_2.0.0_x64-setup.exe")
+    assert service.status()["state"]["phase"] == "rejected"
+    # Back to the real verifier and a release that names these bytes: this arrival is verified,
+    # and it must not inherit the rejected candidate's digest, peer or rejection code.
+    monkeypatch.setattr(updater, "verify_update_blob", real_verify)
+
+    name = "ClipSync_3.0.0_x64-setup.exe"
+    path = _write_asset(str(tmp_path), name=name, payload=b"verified-bytes")
+    digest = _digest(path)
+    monkeypatch.setattr(
+        updater,
+        "fetch_latest_asset_info",
+        lambda timeout=None: {"version": "3.0.0", "sha256": digest},
+    )
+    service.finish_from_peer(path, sha256=digest, peer_id="peer-2")
+
+    state = service.status()["state"]
+    assert state["phase"] == "ready"
+    assert state["verified"] == "release"
+    # The rejected candidate's own fields are not part of a phase that is not `rejected`.
+    assert "rejection" not in state
+    assert "sha256" not in state
+    assert "peer_id" not in state
+
+
+def test_a_verified_archive_replaces_a_retained_candidate_of_the_same_name(
+    service, lan_offline, monkeypatch, tmp_path
+):
+    """One file per name: the ledger must stop describing bytes a verified arrival replaced.
+
+    Otherwise a later prune would delete the archive the ready state points at.
+    """
+    real_verify = updater.verify_update_blob
+    _retain_candidate(
+        service,
+        monkeypatch,
+        tmp_path,
+        "ClipSync_2.0.0_x64-setup.exe",
+        payload=b"unverified-bytes",
+        verdict="signature_mismatch",
+    )
+    retained = service.status()["state"]["path"]
+    monkeypatch.setattr(updater, "verify_update_blob", real_verify)
+
+    path = _write_asset(
+        str(tmp_path), name="ClipSync_2.0.0_x64-setup.exe", payload=b"published-bytes"
+    )
+    digest = _digest(path)
+    monkeypatch.setattr(
+        updater,
+        "fetch_latest_asset_info",
+        lambda timeout=None: {"version": "2.0.0", "sha256": digest},
+    )
+    service.finish_from_peer(path, sha256=digest)
+
+    state = service.status()["state"]
+    assert state["phase"] == "ready"
+    assert state["path"] == retained
+    assert Path(state["path"]).read_bytes() == b"published-bytes"
+    ledger = ready_archive_dir(str(tmp_path)) / update_service.RETENTION_LEDGER
+    assert json.loads(ledger.read_text(encoding="utf-8"))["retained"] == []
+
+
+def test_open_folder_reveals_a_retained_unverified_archive(
+    service, lan_offline, monkeypatch, tmp_path
+):
+    """The manual escape has to be findable: the reveal action reaches the kept file."""
+    _retain_candidate(service, monkeypatch, tmp_path, "ClipSync_2.0.0_x64-setup.exe")
+    state = service.status()["state"]
+    calls = []
+    monkeypatch.setattr(
+        update_service, "reveal_folder", lambda path: (calls.append(path), (True, ""))[1]
+    )
+
+    assert service.open_folder() == {"ok": True}
+    assert calls == [state["path"]]
+
+    # The card is still a refusal when the kept file has gone, exactly as for a ready archive.
+    os.remove(state["path"])
+    assert service.open_folder() == {"ok": False, "error": "ready file missing"}
+
+    # And an idle card has nothing to reveal.
+    assert UpdateService(home=str(tmp_path)).open_folder() == {
+        "ok": False,
+        "error": "no ready update",
+    }
+
+
+def test_retained_candidates_are_bounded_and_never_duplicated(
+    service, lan_offline, monkeypatch, tmp_path
+):
+    """A kept candidate is a file a person could run, so the folder stays bounded."""
+    names = [
+        f"ClipSync_2.0.{index}_x64-setup.exe" for index in range(update_service.RETAINED_LIMIT + 2)
+    ]
+    digests = []
+    for index, name in enumerate(names):
+        _, digest = _retain_candidate(
+            service, monkeypatch, tmp_path, name, payload=f"bytes-{index}".encode()
+        )
+        digests.append(digest)
+
+    staged = ready_archive_dir(str(tmp_path))
+    ledger = staged / update_service.RETENTION_LEDGER
+    kept_names = names[-update_service.RETAINED_LIMIT :]
+    kept_digests = digests[-update_service.RETAINED_LIMIT :]
+    assert sorted(p.name for p in staged.iterdir() if p.name.endswith(".exe")) == kept_names
+    assert [
+        record["sha256"] for record in json.loads(ledger.read_text(encoding="utf-8"))["retained"]
+    ] == kept_digests
+
+    # The same bytes arriving again are not a second copy: the arrival is dropped and the file
+    # already kept is what the offer points at.
+    duplicate = _write_asset(
+        str(tmp_path / "again"),
+        name=names[-1],
+        payload=f"bytes-{len(names) - 1}".encode(),
+    )
+    monkeypatch.setattr(updater, "verify_update_blob", lambda *a, **k: (False, "no_release_info"))
+    service.finish_from_peer(duplicate, sha256=digests[-1], peer_id="peer-again")
+
+    assert not Path(duplicate).exists()
+    assert sorted(p.name for p in staged.iterdir() if p.name.endswith(".exe")) == kept_names
+    assert [
+        record["sha256"] for record in json.loads(ledger.read_text(encoding="utf-8"))["retained"]
+    ] == kept_digests
+    assert service.status()["state"]["path"] == str(staged / names[-1])
+
+
+def _write_retained_ledger(staged, records):
+    (staged / update_service.RETENTION_LEDGER).write_text(
+        json.dumps({"retained": records}), encoding="utf-8"
+    )
+
+
+def test_retained_candidates_are_pruned_on_startup(published, tmp_path):
+    """A run that keeps nothing still bounds what an earlier run left behind."""
+    staged = ready_archive_dir(str(tmp_path))
+    staged.mkdir(parents=True)
+    records = []
+    for index in range(update_service.RETAINED_LIMIT + 2):
+        archive = staged / f"ClipSync_2.0.{index}_x64-setup.exe"
+        archive.write_bytes(f"bytes-{index}".encode())
+        records.append(
+            {
+                "path": str(archive),
+                "sha256": f"{index + 1:064x}",
+                "retained_at": float(index),
+            }
+        )
+    _write_retained_ledger(staged, records)
+
+    service = UpdateService(
+        publish=lambda name, data: published.append((name, data)), home=str(tmp_path)
+    )
+    service.start()
+    service.stop()
+
+    excess = 2
+    expected = [
+        f"ClipSync_2.0.{index}_x64-setup.exe"
+        for index in range(excess, excess + update_service.RETAINED_LIMIT)
+    ]
+    assert sorted(p.name for p in staged.iterdir() if p.name.endswith(".exe")) == expected
+    saved = json.loads((staged / update_service.RETENTION_LEDGER).read_text(encoding="utf-8"))
+    assert [record["sha256"] for record in saved["retained"]] == [
+        f"{index + 1:064x}" for index in range(excess, excess + update_service.RETAINED_LIMIT)
+    ]
+
+
+def test_a_tampered_ledger_never_deletes_outside_the_staging_folder(tmp_path):
+    """The ledger is a file a person can edit; pruning must not follow it out of its folder."""
+    outside = tmp_path / "keep-me.txt"
+    outside.write_bytes(b"not an update")
+    staged = ready_archive_dir(str(tmp_path))
+    staged.mkdir(parents=True)
+    records = [{"path": str(outside), "sha256": "0" * 64, "retained_at": 0.0}]
+    for index in range(update_service.RETAINED_LIMIT):
+        archive = staged / f"ClipSync_2.0.{index}_x64-setup.exe"
+        archive.write_bytes(f"bytes-{index}".encode())
+        records.append(
+            {
+                "path": str(archive),
+                "sha256": f"{index + 1:064x}",
+                "retained_at": float(index + 1),
+            }
+        )
+    _write_retained_ledger(staged, records)
+
+    service = UpdateService(home=str(tmp_path))
+    service.start()
+    service.stop()
+
+    assert outside.exists()

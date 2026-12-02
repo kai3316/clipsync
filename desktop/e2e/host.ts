@@ -89,6 +89,7 @@ export const fixtures: Record<string, unknown> = {
       "devices.disconnect", "devices.forget",
       "devices.restore", "devices.purge", "devices.test", "devices.certs",
       "devices.set_sync", "devices.set_receive_sync",
+      "favorites.sync",
       "devices.scan",
       "devices.retrust", "devices.offer_update", "devices.fetch_update",
       "logs.collect", "logs.collect_all",

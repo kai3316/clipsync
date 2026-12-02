@@ -457,6 +457,198 @@ def test_remote_access_stays_off_where_it_would_serve_without_a_token(tmp_path, 
     assert config_module.load().web_enabled is False
 
 
+# ── v7: secure-first relay defaults ──────────────────────────────────
+
+# The exact lists the v6-and-earlier builds shipped.  The migration compares
+# against these; the tests use them to build an "untouched default" config.
+_V6_PRIVATE_BROKERS = ["mqtt://mqttyyc.top:1883", "ws://mqttyyc.top:8083/mqtt"]
+_V6_COMPANION_BROKERS = [
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+    "wss://test.mosquitto.org:8081/mqtt",
+]
+
+
+def test_the_shipped_relay_defaults_are_secure_first():
+    """Both lists lead with a TLS transport and no plaintext entry first."""
+    from internal.config.config import DEFAULT_RELAY_PRIVATE_BROKERS
+
+    cfg = config_module.Config()
+    assert cfg.config_version == 7
+    assert cfg.relay_private_brokers == list(DEFAULT_RELAY_PRIVATE_BROKERS)
+    assert cfg.relay_private_brokers == [
+        "mqtts://mqttyyc.top:8883",
+        "wss://mqttyyc.top:8084/mqtt",
+        "mqtt://mqttyyc.top:1883",
+        "ws://mqttyyc.top:8083/mqtt",
+    ]
+    assert cfg.companion_remote_brokers == [
+        "wss://mqttyyc.top:8084/mqtt",
+        "wss://broker.emqx.io:8084/mqtt",
+        "wss://broker.hivemq.com:8884/mqtt",
+        "wss://test.mosquitto.org:8081/mqtt",
+    ]
+    assert cfg.relay_private_brokers[0].startswith("mqtts://")
+    assert cfg.companion_remote_brokers[0].startswith("wss://")
+    # The shipped credentials are unchanged: the private host is the only one
+    # that can use them, and bootstrap injects them at runtime.
+    assert cfg.relay_username == "clipsync_mqtt"
+    assert cfg.relay_password
+
+
+def test_a_v6_config_with_the_old_default_lists_is_upgraded(tmp_path, monkeypatch):
+    """The untouched shipped defaults are replaced, in any order.
+
+    The stored lists here are reversed and the host is upper-case: the
+    comparison ignores order and host case, so this is still "never edited".
+    """
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {
+            "config_version": 6,
+            "relay_private_brokers": [
+                "ws://mqttyyc.top:8083/mqtt",
+                "MQTT://MQTTYYC.TOP:1883",
+            ],
+            "companion_remote_brokers": list(reversed(_V6_COMPANION_BROKERS)),
+        },
+    )
+    cfg = config_module.load()
+    assert cfg.relay_private_brokers == [
+        "mqtts://mqttyyc.top:8883",
+        "wss://mqttyyc.top:8084/mqtt",
+        "mqtt://mqttyyc.top:1883",
+        "ws://mqttyyc.top:8083/mqtt",
+    ]
+    assert cfg.companion_remote_brokers == [
+        "wss://mqttyyc.top:8084/mqtt",
+        "wss://broker.emqx.io:8084/mqtt",
+        "wss://broker.hivemq.com:8884/mqtt",
+        "wss://test.mosquitto.org:8081/mqtt",
+    ]
+    assert cfg.config_version == 7
+
+
+def test_the_v7_broker_migration_is_one_way_and_idempotent(tmp_path, monkeypatch):
+    """After one load+save the file says v7, and a later load changes nothing.
+
+    The migration may only run once: an explicit old-default spelling that is
+    already in a v7 file is a value the user wrote, not an untouched default.
+    """
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {
+            "config_version": 6,
+            "relay_private_brokers": list(_V6_PRIVATE_BROKERS),
+            "companion_remote_brokers": list(_V6_COMPANION_BROKERS),
+        },
+    )
+    cfg = config_module.load()
+    config_module.save(cfg)
+    raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+    assert raw["config_version"] == 7
+
+    reloaded = config_module.load()
+    assert reloaded.config_version == 7
+    assert reloaded.relay_private_brokers == [
+        "mqtts://mqttyyc.top:8883",
+        "wss://mqttyyc.top:8084/mqtt",
+        "mqtt://mqttyyc.top:1883",
+        "ws://mqttyyc.top:8083/mqtt",
+    ]
+    assert reloaded.companion_remote_brokers == [
+        "wss://mqttyyc.top:8084/mqtt",
+        "wss://broker.emqx.io:8084/mqtt",
+        "wss://broker.hivemq.com:8884/mqtt",
+        "wss://test.mosquitto.org:8081/mqtt",
+    ]
+
+    # A v7 file that happens to hold the old spelling is a user choice now.
+    config_module._config_path().write_text(
+        json.dumps({
+            "config_version": 7,
+            "relay_private_brokers": list(_V6_PRIVATE_BROKERS),
+            "companion_remote_brokers": list(_V6_COMPANION_BROKERS),
+        }),
+        encoding="utf-8",
+    )
+    kept = config_module.load()
+    assert kept.relay_private_brokers == _V6_PRIVATE_BROKERS
+    assert kept.companion_remote_brokers == _V6_COMPANION_BROKERS
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["relay_private_brokers", "companion_remote_brokers"],
+)
+def test_a_custom_broker_list_is_never_merged_or_replaced(tmp_path, monkeypatch, field):
+    """Only the exact old default is replaced; a custom list is left alone.
+
+    The list deliberately contains one old-default entry: an overlap is not an
+    untouched default, and merging would silently add brokers the user removed.
+    """
+    custom = {
+        "relay_private_brokers": [
+            "mqtts://mine.example.com:8883",
+            "wss://mine.example.com:8084/mqtt",
+            "mqtt://mqttyyc.top:1883",
+        ],
+        "companion_remote_brokers": ["wss://relay.example.com:8084/mqtt"],
+    }
+    data = {"config_version": 6, **custom}
+    config_module = _point_config_at(tmp_path, monkeypatch, data)
+    cfg = config_module.load()
+    assert getattr(cfg, field) == custom[field]
+
+
+def test_an_unparseable_stored_broker_url_does_not_break_loading(tmp_path, monkeypatch):
+    """A hand-edited URL is a custom list, not a reason to fail the whole load."""
+    stored = ["mqtt://host:not-a-port", "ws://host:8083/mqtt"]
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {"config_version": 6, "relay_private_brokers": stored},
+    )
+    assert config_module.load().relay_private_brokers == stored
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["relay_private_brokers", "companion_remote_brokers"],
+)
+def test_an_empty_broker_list_is_an_explicit_opt_out_that_stays_empty(
+    tmp_path, monkeypatch, field
+):
+    """``[]`` means "use no brokers", not "give me the new default"."""
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {"config_version": 6, field: []},
+    )
+    assert getattr(config_module.load(), field) == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["relay_private_brokers", "companion_remote_brokers"],
+)
+def test_an_absent_broker_key_keeps_the_new_default(tmp_path, monkeypatch, field):
+    """A key that was never written is a default, so the new default applies."""
+    from internal.config.config import (
+        DEFAULT_COMPANION_REMOTE_BROKERS,
+        DEFAULT_RELAY_PRIVATE_BROKERS,
+    )
+
+    config_module = _point_config_at(tmp_path, monkeypatch, {"config_version": 6})
+    cfg = config_module.load()
+    if field == "relay_private_brokers":
+        assert cfg.relay_private_brokers == list(DEFAULT_RELAY_PRIVATE_BROKERS)
+    else:
+        assert cfg.companion_remote_brokers == list(DEFAULT_COMPANION_REMOTE_BROKERS)
+
+
 @pytest.fixture()
 def _isolated_favorites(tmp_path, monkeypatch):
     """Point the favorites paths at tmp so tests never touch real user data."""

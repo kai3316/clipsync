@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from internal.application.errors import ApplicationError
 from internal.application.events import EventJournal
@@ -116,6 +116,89 @@ def capability_warnings(language: str = "") -> list[dict]:
             or probe.get("guidance", ""),
         }
     ]
+
+
+def _broker_url_host(url: str) -> str:
+    """The host of a broker URL, lower-cased, or "" when it has none.
+
+    A bare host is given the tunnel's own ``wss://`` fallback so
+    ``broker.example`` and ``wss://broker.example`` name the same host.
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text if "://" in text else f"wss://{text}")
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        # A malformed URL from a hand-edited config is not this helper's job to
+        # reject: it simply matches no private host, and the tunnel reports the
+        # broker failure as it always has.
+        return ""
+
+
+def _broker_url_with_credentials(url: str, username: str, password: str) -> str:
+    """*url* with percent-encoded userinfo, every other part preserved.
+
+    The tunnel and the phone page both read MQTT credentials from URL userinfo
+    and percent-decode them, so characters that are illegal in a URL (``#``,
+    ``$``, ``+`` …) survive the round trip.  They are encoded here and decoded
+    on arrival -- never written to a config, status or log.
+    """
+    text = str(url).strip()
+    parsed = urlsplit(text if "://" in text else f"wss://{text}")
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):  # IPv6 literal
+        host = f"[{host}]"
+    userinfo = quote(username, safe="")
+    if password:
+        userinfo += f":{quote(password, safe='')}"
+    netloc = f"{userinfo}@{host}"
+    if parsed.port is not None:
+        netloc += f":{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def companion_wire_broker_urls(
+    brokers: tuple[str, ...] | list[str],
+    private_brokers: tuple[str, ...] | list[str],
+    username: str,
+    password: str,
+) -> list[str]:
+    """The broker list handed to the companion tunnel and the remote QR.
+
+    The relay's private credentials are attached only to hosts that also appear
+    in ``relay_private_brokers``; every other (public) broker stays anonymous.
+    This is a runtime-only view: it is never written back to the configuration,
+    and ``companion_remote_status`` keeps publishing the uncredentialed list.
+    """
+    urls = [str(url) for url in brokers]
+    if not (username and password):
+        return urls
+    private_hosts = {_broker_url_host(url) for url in private_brokers if str(url).strip()}
+    private_hosts.discard("")
+    if not private_hosts:
+        return urls
+    return [
+        _broker_url_with_credentials(url, username, password)
+        if _broker_url_host(url) in private_hosts
+        else url
+        for url in urls
+    ]
+
+
+# Settings whose live change must re-sync the companion tunnel.  The tunnel's
+# signature includes the credentialed broker list, so editing the private relay
+# credentials or the broker lists has to move it just like the remote-access
+# RPC does; without this a saved password only took effect on the next restart.
+_TUNNEL_SETTING_FIELDS = frozenset({
+    "relay_username",
+    "relay_password",
+    "relay_private_brokers",
+    "companion_remote_enabled",
+    "companion_remote_brokers",
+    "companion_remote_mode",
+})
 
 
 class SidecarApplication:
@@ -512,13 +595,34 @@ class SidecarApplication:
             except Exception:
                 logger.debug("Remote token could not be saved yet", exc_info=True)
 
+    def _companion_tunnel_brokers(self) -> tuple[str, ...]:
+        """The tunnel's broker list, with private-relay credentials injected.
+
+        The configured ``companion_remote_brokers`` are anonymous public URLs;
+        the private relay's username/password live in ``relay_username`` /
+        ``relay_password`` and are only attached to hosts that also appear in
+        ``relay_private_brokers``.  The result is runtime-only state: the
+        config keeps the clean list and the status surfaces publish it.
+        """
+        cfg = self.config
+        if cfg is None:
+            return ()
+        return tuple(
+            companion_wire_broker_urls(
+                tuple(cfg.companion_remote_brokers or ()),
+                tuple(getattr(cfg, "relay_private_brokers", None) or ()),
+                str(getattr(cfg, "relay_username", "") or ""),
+                str(getattr(cfg, "relay_password", "") or ""),
+            )
+        )
+
     def _tunnel_settings(self):
         cfg = self.config
         token = "" if cfg is None else cfg.companion_remote_token
         return (
             bool(cfg and cfg.companion_remote_enabled),
             token,
-            tuple(cfg.companion_remote_brokers if cfg else ()),
+            self._companion_tunnel_brokers(),
             self._tunnel_port(),
             str(getattr(cfg, "device_name", "") or "") if cfg else "",
             str(getattr(cfg, "companion_remote_mode", "readonly")) if cfg else "readonly",
@@ -541,10 +645,13 @@ class SidecarApplication:
     def _sync_companion_tunnel(self):
         """Start, restart or stop the tunnel to match the configuration.
 
-        Called on companion start, on a companion token rotation, and from the
-        remote-access RPC.  A settings signature decides what "matches" means:
-        the token, broker list, port and computer name all feed it, so rotating
-        the token moves the channel instead of leaving an old one subscribed.
+        Called on companion start, on a companion token rotation, from the
+        remote-access RPC, and from ``_on_settings_change`` when relay
+        credentials or broker lists are edited.  A settings signature decides
+        what "matches" means: the token, the *credentialed* broker list, the
+        port and the computer name all feed it, so rotating the token, editing
+        a broker or changing the private relay's password moves the channel
+        instead of leaving an old one subscribed.
         """
         self._ensure_remote_token()
         enabled, token, brokers, port, name, mode = self._tunnel_settings()
@@ -645,6 +752,17 @@ class SidecarApplication:
         cfg = self.config
         if cfg is None or self.identity is None:
             raise ApplicationError("APP_NOT_READY", "Application is not running")
+        # A remote tunnel in front of a stopped companion only ever answers
+        # 503 ("start Phone Companion"), so "enable remote access" while the
+        # service is down would produce a QR code that cannot work.  Refuse the
+        # enable and name the fix; disabling always stays possible, because
+        # that is how a user gets out of a bad state.
+        if enabled is not None and bool(enabled) and not self._companion_running():
+            raise ApplicationError(
+                "COMPANION_NOT_RUNNING",
+                "Start the phone companion service first",
+                retryable=True,
+            )
         if enabled is not None:
             cfg.companion_remote_enabled = bool(enabled)
         if mode is not None:
@@ -757,6 +875,11 @@ class SidecarApplication:
         status = self.companion_remote_status()
         if not status["enabled"]:
             return {"ok": False, "error": "REMOTE_DISABLED", "url": None, "qr": None}
+        # The tunnel may deliberately outlive a stopped companion (it answers
+        # 503 so the phone learns what is wrong), but a QR code for a remote
+        # page that can only reach that 503 is not a code worth showing.
+        if not status["companion_running"]:
+            return {"ok": False, "error": "COMPANION_NOT_RUNNING", "url": None, "qr": None}
         token = cfg.companion_remote_token
         if not token:
             return {"ok": False, "error": "REMOTE_TOKEN_MISSING", "url": None, "qr": None}
@@ -764,9 +887,15 @@ class SidecarApplication:
         if not page.startswith(("https://", "http://")):
             return {"ok": False, "error": "REMOTE_PAGE_NOT_SET", "url": None, "qr": None}
         page = page.split("#", 1)[0]
+        # The phone already percent-decodes userinfo (remote-transport.js), so
+        # the fragment carries the credentialed list while the static page base
+        # never does.  This is the same list the tunnel dials.
         fragment = "v=1&t={}&b={}".format(
             quote(token, safe=""),
-            quote(json.dumps(list(cfg.companion_remote_brokers), separators=(",", ":")), safe=""),
+            quote(
+                json.dumps(list(self._companion_tunnel_brokers()), separators=(",", ":")),
+                safe="",
+            ),
         )
         url = f"{page}#{fragment}"
         try:
@@ -1070,6 +1199,10 @@ class SidecarApplication:
                     # page draws.
                     "devices.set_sync",
                     "devices.set_receive_sync",
+                    # The one-click favourites union sync: it sends the library
+                    # over the LAN session and merges what the peer answers, so
+                    # it has nothing to do with the engine down.
+                    "favorites.sync",
                     "devices.scan",
                     "devices.retrust",
                     "devices.offer_update",
@@ -1667,6 +1800,12 @@ class SidecarApplication:
         applied = self._apply_encryption_change(updated, special)
         if self.runtime is not None:
             self.runtime.apply_settings(updated, special)
+        # The remote tunnel's signature includes the credentialed broker list,
+        # so relay credentials and broker lists edited here must move it live.
+        # This is cheap when nothing relevant changed: it only builds the
+        # signature and compares it, and it fails closed when remote is off.
+        if _TUNNEL_SETTING_FIELDS & set(updated):
+            self._sync_companion_tunnel()
         return applied
 
     def _on_companion_settings_change(self, updated, special):

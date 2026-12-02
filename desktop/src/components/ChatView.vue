@@ -696,17 +696,28 @@ const stream = computed<StreamRow[]>(() => {
  * message is what makes catching up quick, and a page that scrolled itself
  * into the middle of a backlog every time would make that slow instead.
  */
-function jumpToUnread() {
+async function jumpToUnread() {
   const list = messageList.value;
   jumpedToUnread.value = true;
   if (!list) return;
+  // After the pill is gone, not before: the click is what removes it, and the
+  // target's place in the list is measured in the layout that has it gone.
+  await nextTick();
   const target = [...list.querySelectorAll<HTMLElement>("[data-entry-id]")]
     .find((node) => node.dataset.entryId === firstUnreadId.value);
   if (!target) return;
   // Above the end is not following the end: the next message to arrive must
   // not pull the page away from what the reader just asked to look at.
   following = false;
-  target.scrollIntoView?.({ block: "center" });
+  // Offset arithmetic in the list's own coordinates rather than `scrollIntoView`:
+  // the list is the scroll container this jump is for, but `scrollIntoView` walks
+  // every ancestor and scrolls the page-level `.content` too on a short window —
+  // which moved the whole chat pane, not just the transcript.  The target is put
+  // in the middle of the list's viewport, the place `block: "center"` meant, and
+  // clamped by the browser when it is near either end.
+  const listTop = list.getBoundingClientRect().top;
+  const targetTop = target.getBoundingClientRect().top - listTop + list.scrollTop;
+  list.scrollTop = Math.max(0, targetTop - (list.clientHeight - target.offsetHeight) / 2);
 }
 
 /** Clear one conversation's unread count, without opening it.
@@ -1286,7 +1297,14 @@ onUnmounted(() => {
    message list took the second `auto` row and grew to its full content height
    instead of scrolling in the `1fr`, and the composer landed in the `1fr`, where
    a textarea that stretches to fill its row drew 125px of empty box under a
-   44px field with the two send buttons stranded at its top. */
+   44px field with the two send buttons stranded at its top.
+
+   The bands also name their column (`grid-column: 1` on the transcript and the
+   two overlay pills): this grid has rows and no `grid-template-columns`, so a
+   child given only a row is auto-placed into a column of its own.  The two pills
+   were the children that showed it — they sat beside the transcript in an
+   implicit second column, and removing one on click collapsed that column and
+   widened the transcript and composer under the reader. */
 .chat-conversation > .chat-heading { grid-row: 1; }
 .chat-conversation > .chat-invite { grid-row: 2; }
 .chat-conversation > .chat-messages { grid-row: 3; }
@@ -1358,7 +1376,7 @@ onUnmounted(() => {
    under the sentence taking a line of its own, so the two buttons sit together
    rather than trailing the sentence. */
 .chat-invite span { flex: 1 1 100%; }
-.chat-messages { padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 9px; }
+.chat-messages { grid-column: 1; padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 9px; }
 /* The line at the top of a paged transcript: what the page is holding, and the
    way to ask for the rest.  It is the only row in the list that is not a
    message, so it takes no bubble and no width of its own — it reads as one
@@ -1376,15 +1394,21 @@ onUnmounted(() => {
 .chat-unread-line { align-self: stretch; display: flex; align-items: center; gap: 10px; color: var(--accent-text); font-size: 12px; font-weight: 600; }
 .chat-unread-line::before, .chat-unread-line::after { content: ""; flex: 1; height: 1px; background: var(--accent-line); }
 /* The way up to that line, over the head of the transcript — the mirror of the
-   pill over its foot, and in the same grid row so neither moves anything. */
-.chat-unread-jump { grid-row: 3; align-self: start; justify-self: center; margin-top: 8px; z-index: 1;
+   pill over its foot, and in the same grid cell as it: the transcript's row and
+   the conversation's one explicit column, so neither pill takes a column of its
+   own. */
+.chat-unread-jump { grid-row: 3; grid-column: 1; align-self: start; justify-self: center; margin-top: 8px; z-index: 1;
   display: inline-flex; align-items: center; gap: 4px; padding: 5px 12px; font-size: 12px;
   border: 1px solid var(--accent-line); border-radius: 999px;
   background: var(--accent-soft); color: var(--accent-text); box-shadow: var(--shadow-soft); }
 /* The way back down to a message the reader did not see arrive: a pill over the
-   foot of the transcript.  It shares the transcript's grid row and is only ever
-   as tall as itself, so nothing above it moves. */
-.chat-unseen { grid-row: 3; align-self: end; justify-self: center; margin-bottom: 12px; z-index: 1;
+   foot of the transcript.  It shares the transcript's grid cell — its row and
+   the one explicit column — and is only ever as tall as itself, so nothing
+   above it moves.  The column is named on the three children that share this
+   row rather than left to auto-placement: a child with only a row was put in an
+   implicit second column, and the pill going away collapsed that column and
+   widened the transcript and composer under the reader. */
+.chat-unseen { grid-row: 3; grid-column: 1; align-self: end; justify-self: center; margin-bottom: 12px; z-index: 1;
   display: inline-flex; align-items: center; gap: 4px; padding: 5px 12px; font-size: 12px;
   border: 1px solid var(--accent-solid); border-radius: 999px;
   background: var(--accent-solid); color: var(--on-accent); box-shadow: var(--shadow-soft); }

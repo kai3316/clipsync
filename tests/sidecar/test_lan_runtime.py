@@ -1078,6 +1078,31 @@ def test_push_text_reports_when_no_route_accepted_the_clipboard(rig):
     assert events_named(events, "runtime.error")[-1]["code"] == "SEND_FAILED"
 
 
+def test_a_paired_device_that_is_away_queues_without_announcing_a_failure(rig):
+    """A sleeping peer is the queue's job, not the reader's.
+
+    The frame is still persisted for that device and delivered when it comes
+    back; raising "the clipboard did not reach every target" for it made every
+    copy complain while one paired laptop was away.
+    """
+    runtime, pairing, transport, _, _, history, events, *_ = rig
+    connect(pairing, transport)
+    # The saved peer is what `_clip_targets` reads; a paired-but-away device
+    # still owes this frame a durable queue row.
+    runtime.config.peers["remote"] = PeerInfo(
+        "remote", "Remote", pairing.get_peer_certificate("remote"), paired=True
+    )
+    transport.connected.discard("remote")  # paired, but away (lid closed)
+    transport.send_result = False
+
+    assert runtime.push_text("hello") == {"ok": True, "len": 5, "sent": False}
+
+    assert [item.types[ContentType.TEXT] for item in history.items] == [b"hello"]
+    assert events_named(events, "runtime.error") == []
+    queued = runtime.delivery.status("remote")["items"]
+    assert [row["status"] for row in queued] == ["queued"]
+
+
 def test_push_text_accepts_a_relay_fallback_after_the_lan_send_fails(rig):
     runtime, pairing, transport, *_ = rig
     connect(pairing, transport)

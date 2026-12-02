@@ -111,6 +111,7 @@ describe("browser isolation", () => {
     await bridge.updateOpenFolder();
     await bridge.updateInstall();
     await bridge.updateInstallReady();
+    await bridge.updateInstallUnverified();
     expect(vi.mocked(invoke).mock.calls).toEqual([
       ["update_check", undefined],
       ["update_status", undefined],
@@ -118,6 +119,9 @@ describe("browser isolation", () => {
       ["update_open_folder", undefined],
       ["update_install", undefined],
       ["update_install_ready", undefined],
+      // The reader's "install anyway" choice: a command of its own, with no
+      // arguments, so the ordinary install path can never be reached by it.
+      ["update_install_unverified", undefined],
     ]);
   });
   it("releases the first listener when the second subscription fails", async () => {
@@ -143,6 +147,13 @@ describe("browser isolation", () => {
       ["delete_favorite", { favoriteId: "f" }],
       ["copy_favorite", { favoriteId: "f" }],
       ["export_favorites", { format: "markdown" }],
+    ]);
+  });
+  it("syncs favourites with one device through its own command", async () => {
+    vi.mocked(invoke).mockClear();
+    await bridge.syncFavorites("p");
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["sync_favorites", { peerId: "p" }],
     ]);
   });
   it("uses the desktop chat commands with the backend contract fields", async () => {

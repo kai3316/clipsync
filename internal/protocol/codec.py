@@ -271,6 +271,22 @@ AICONFIG_MSG_TYPES = frozenset(
     }
 )
 
+# Favourites union sync (v1): one click on "同步到设备" sends this machine's
+# whole favourites library as ``favorites_sync`` pages, and the peer answers
+# with an ack per page and then its own snapshot (marked ``reply`` so nobody
+# answers it again).  The payloads carry the user's saved text and pictures,
+# which are local content rather than metadata, so they are paired-only by
+# construction -- deliberately NOT in UNPAIRED_GATE_MSG_TYPES (the transport
+# gate drops them from unpaired peers, and the runtime's handler re-checks
+# pairing as defence in depth).  They are LAN-only in v1 as well: a click sync
+# needs a connected peer, so nothing here has a relay send path yet.
+FAVORITES_SYNC_MSG_TYPES = frozenset(
+    {
+        "favorites_sync",
+        "favorites_sync_ack",
+    }
+)
+
 # Internet pairing-code handshake (Round 14): ``netpair_hello`` rides the
 # encrypted public-relay channel on a topic derived from a shared pairing code,
 # so it is implicitly authenticated by that secret — there is no LAN trust to

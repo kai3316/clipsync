@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from internal.security.encryption import EncryptionManager
@@ -118,13 +119,47 @@ _V4_DEFAULT_HOTKEYS: dict[str, str] = {
 }
 
 
-# The public brokers remote phone access tries, in order.  These are
-# best-effort free services: any one of them can be down, rate-limiting or
-# blocked by a given mobile network, which is why the list exists at all and is
-# tried rather than picked from.  Named at module level so the window can offer
-# "restore defaults" from the same list instead of carrying a second copy that
-# drifts.
+# The brokers remote phone access tries, in order.  The first entry is the
+# shipped private relay (it authenticates with ``relay_username``/
+# ``relay_password``, which bootstrap injects into the tunnel URL at runtime),
+# the rest are free public services kept as fallbacks: any one of them can be
+# down, rate-limiting or blocked by a given mobile network, which is why the
+# list exists at all and is tried rather than picked from.  Public endpoints
+# never receive the private relay's password -- only hosts that also appear in
+# ``relay_private_brokers`` do.
+#
+# Named at module level so the window can offer "restore defaults" from the
+# same list instead of carrying a second copy that drifts.
 DEFAULT_COMPANION_REMOTE_BROKERS = (
+    "wss://mqttyyc.top:8084/mqtt",
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+    "wss://test.mosquitto.org:8081/mqtt",
+)
+
+# The broker list internet (cross-network) sync ships with for its credentialed
+# private relay.  Secure transports first: MQTT over TLS (8883), then MQTT over
+# secure WebSocket, and only then the plaintext forms as last-resort mirrors.
+# Paid for by the same ``relay_username``/``relay_password`` defaults as the
+# companion below, so it is kept apart from the anonymous public list.
+DEFAULT_RELAY_PRIVATE_BROKERS = (
+    "mqtts://mqttyyc.top:8883",
+    "wss://mqttyyc.top:8084/mqtt",
+    "mqtt://mqttyyc.top:1883",
+    "ws://mqttyyc.top:8083/mqtt",
+)
+
+# The lists the v6-and-earlier builds shipped, kept only for the one-way v7
+# migration: a stored list that is still exactly one of these was never edited
+# by the user, so v7 may replace it with the new defaults in any order.  A
+# custom list, and above all an empty one (the explicit "use no relays"
+# opt-out), is a choice and is left alone.  Comparison rules for that decision
+# are documented at ``_same_broker_set``.
+_V6_DEFAULT_RELAY_PRIVATE_BROKERS = (
+    "mqtt://mqttyyc.top:1883",
+    "ws://mqttyyc.top:8083/mqtt",
+)
+_V6_DEFAULT_COMPANION_REMOTE_BROKERS = (
     "wss://broker.emqx.io:8084/mqtt",
     "wss://broker.hivemq.com:8884/mqtt",
     "wss://test.mosquitto.org:8081/mqtt",
@@ -141,8 +176,10 @@ class Config:
     # global hotkeys on by default, follows the platform's modifier (Cmd on
     # macOS) and leaves the paste_1..9 slots unbound so they cannot take
     # Ctrl+1…9 away from every other application; v6 turns launch-at-login on
-    # by default, because a clipboard manager that is not running cannot paste.
-    config_version: int = 6
+    # by default, because a clipboard manager that is not running cannot paste;
+    # v7 replaces the old shipped relay defaults with secure-first lists (see
+    # DEFAULT_RELAY_PRIVATE_BROKERS / DEFAULT_COMPANION_REMOTE_BROKERS).
+    config_version: int = 7
     device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     device_name: str = field(default_factory=platform.node)
     port: int = 19990
@@ -429,12 +466,10 @@ class Config:
     # Private credentialed relay(s) — these authenticate with
     # relay_username/relay_password below.  Preconfigured with mqttyyc.top,
     # which is preferred as the primary; the free list becomes mirrors +
-    # failover.
+    # failover.  Secure transports come first (see
+    # DEFAULT_RELAY_PRIVATE_BROKERS).
     relay_private_brokers: list[str] = field(
-        default_factory=lambda: [
-            "mqtt://mqttyyc.top:1883",
-            "ws://mqttyyc.top:8083/mqtt",
-        ]
+        default_factory=lambda: list(DEFAULT_RELAY_PRIVATE_BROKERS)
     )
     # Default broker credentials for the private relay above — filled in so
     # the default server "just works" with no typing.  Stored in the config
@@ -1040,6 +1075,52 @@ def _validate_field(key: str, value: object):
     return _SKIP_FIELD
 
 
+def _broker_comparison_key(url: object) -> tuple[str, str, str, str, str]:
+    """One broker URL in the form the v7 migration compares.
+
+    The URL is split rather than string-matched so the host can be compared
+    case-insensitively while everything else (scheme, userinfo, port, path,
+    query, fragment) stays exact.  A bare host is read as ``wss://``, which is
+    the same fallback the tunnel uses.
+    """
+    text = str(url).strip()
+    parts = urlsplit(text if "://" in text else f"wss://{text}")
+    host = (parts.hostname or "").lower()
+    userinfo = ""
+    if parts.username is not None:
+        userinfo = parts.username
+        if parts.password is not None:
+            userinfo += f":{parts.password}"
+        userinfo += "@"
+    port = f":{parts.port}" if parts.port is not None else ""
+    return (parts.scheme, f"{userinfo}{host}{port}", parts.path, parts.query, parts.fragment)
+
+
+def _same_broker_set(stored: object, expected: tuple[str, ...]) -> bool:
+    """Whether *stored* is exactly the *expected* shipped default set.
+
+    The rules are deliberately simple and kept to two: order does not matter,
+    and only the host is case-insensitive (URL hosts are; the rest of the URL
+    is compared exactly).  A list that merely overlaps the defaults -- one
+    entry added or removed, a different path or port -- is the user's custom
+    list and must not be merged or replaced.  An empty list is the explicit
+    "use no relays" opt-out, never the old default, and a malformed value is
+    not evidence of anything.
+    """
+    if not isinstance(stored, list) or not stored or not all(isinstance(i, str) for i in stored):
+        return False
+    if len(stored) != len(expected):
+        return False
+    try:
+        stored_keys = {_broker_comparison_key(url) for url in stored}
+        expected_keys = {_broker_comparison_key(url) for url in expected}
+    except (TypeError, ValueError):
+        # A hand-edited URL that cannot even be parsed is not the shipped
+        # default, and it must not make the whole config fail to load.
+        return False
+    return stored_keys == expected_keys
+
+
 def _archive_corrupt_config(path: Path) -> None:
     """Preserve an unreadable config.json before degrading to defaults.
 
@@ -1347,6 +1428,25 @@ def load() -> Config:
             if data.get("config_version", 1) < 6:
                 cfg.auto_start = True
                 cfg.config_version = 6
+            # v7: the shipped relay lists are secure-first now, and the
+            # companion's list starts with the private relay instead of the
+            # public services.  Only a stored list that is still *exactly* the
+            # old shipped default (compared in any order, host case-insensitive
+            # -- see ``_same_broker_set``) is replaced.  A missing key keeps the
+            # new default, an empty list is the user's explicit opt-out, and a
+            # custom list is a choice: neither is merged or touched.  This is
+            # one-way like the migrations above; the save that follows writes
+            # version 7, so the rewrite happens once.
+            if data.get("config_version", 1) < 7:
+                if "relay_private_brokers" in data and _same_broker_set(
+                    data["relay_private_brokers"], _V6_DEFAULT_RELAY_PRIVATE_BROKERS
+                ):
+                    cfg.relay_private_brokers = list(DEFAULT_RELAY_PRIVATE_BROKERS)
+                if "companion_remote_brokers" in data and _same_broker_set(
+                    data["companion_remote_brokers"], _V6_DEFAULT_COMPANION_REMOTE_BROKERS
+                ):
+                    cfg.companion_remote_brokers = list(DEFAULT_COMPANION_REMOTE_BROKERS)
+                cfg.config_version = 7
             # Migrate from legacy dict-format peers (pre-list) to list format:
             #   {"device_id": {device_name, public_key_pem, paired, notes}, ...}
             cfg.peers = _parse_peer_list(data, "peers")
@@ -1383,7 +1483,7 @@ def _read_stored_config(config_path: Path) -> dict | None:
 
 def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
     with config_lock:
-        cfg.config_version = 6
+        cfg.config_version = 7
         config_dir = _config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
         config_path = _config_path()

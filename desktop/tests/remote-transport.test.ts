@@ -234,6 +234,41 @@ function parseSubscribe(packet: Uint8Array, headerLength: number): ParsedSubscri
   return { topic, packetId, qos: packet[headerLength + 4 + topicLength] };
 }
 
+interface ParsedConnect {
+  username: string;
+  password: string;
+}
+
+/**
+ * The CONNECT payload's credentials, as the broker receives them.
+ *
+ * MQTT 3.1.1 CONNECT: protocol name, level, flags, keepalive, then the
+ * payload (client id, optional will, optional username, optional password).
+ * The page writes no will, so this only has to skip the client id.
+ */
+function parseConnect(packet: Uint8Array, headerLength: number): ParsedConnect {
+  const protocolLength = (packet[headerLength] << 8) | packet[headerLength + 1];
+  // Protocol level, then flags, then the two keepalive bytes.
+  const flagsAt = headerLength + 2 + protocolLength + 1;
+  const flags = packet[flagsAt];
+  let cursor = flagsAt + 3;
+  const readString = (): string => {
+    const length = (packet[cursor] << 8) | packet[cursor + 1];
+    const value = textDecoder.decode(packet.slice(cursor + 2, cursor + 2 + length));
+    cursor += 2 + length;
+    return value;
+  };
+  readString(); // client id
+  if (flags & 0x04) {
+    readString(); // will topic
+    readString(); // will payload
+  }
+  const username = flags & 0x80 ? readString() : "";
+  const password = flags & 0x40 ? readString() : "";
+  return { username, password };
+}
+
+
 /** Copy whatever the page handed to `WebSocket#send` into a host Uint8Array. */
 function toHostBytes(data: unknown): Uint8Array {
   if (data instanceof Uint8Array) return new Uint8Array(data);
@@ -286,6 +321,17 @@ function pageHash(token: string, brokers: string[]): string {
     "&b=" +
     encodeURIComponent(JSON.stringify(brokers))
   );
+}
+
+/**
+ * The WebSocket URL the page dials for one configured broker: userinfo stripped
+ * (it rides in the MQTT CONNECT instead).  Also the key the fake broker is
+ * registered under, because `FakeSocket.url` is what the page dialled.
+ */
+function dialUrl(url: string): string {
+  const parsed = new NodeURL(url.includes("://") ? url : `wss://${url}`);
+  const secure = parsed.protocol === "wss:" || parsed.protocol === "mqtts:";
+  return `${secure ? "wss" : "ws"}://${parsed.host}${parsed.pathname || "/mqtt"}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +471,8 @@ class RelayPage {
   dials: string[] = [];
   /** Broker URL of every CONNACK the broker actually sent. */
   connacks: string[] = [];
+  /** Credentials exactly as they arrived in each MQTT CONNECT payload. */
+  connects: { socket: FakeSocket; username: string; password: string }[] = [];
   subscribes: { socket: FakeSocket; topic: string; packetId: number; qos: number }[] = [];
   publishes: RecordedPublish[] = [];
   /** Frames the fake broker successfully decrypted, tagged with their attempt. */
@@ -450,12 +498,16 @@ class RelayPage {
     this.hash = pageHash(this.token, this.brokers);
     this.href = `https://127.0.0.1:8765/mobile.html${this.hash}`;
     for (const url of this.brokers) {
-      this.behaviors.set(url, {
+      const behavior: BrokerBehavior = {
         connack: "accept",
         hello: "ignore",
         pong: true,
         ...(options.behaviors?.[url] ?? {}),
-      });
+      };
+      // The page keys the socket by its sanitized dial URL, so register the
+      // behavior under both spellings (they differ only by userinfo).
+      this.behaviors.set(url, behavior);
+      this.behaviors.set(dialUrl(url), behavior);
     }
   }
 
@@ -629,6 +681,7 @@ class RelayPage {
     const behavior = this.behaviorOf(socket.url);
     if (type === 1) {
       // CONNECT: the broker's one and only proof that a socket reached it.
+      this.connects.push({ socket, ...parseConnect(packet, headerLength) });
       if (behavior.connack === "refuse") {
         this.connacks.push(socket.url);
         this.events.push("connack:refused");
@@ -1277,5 +1330,35 @@ describe("phone relay transport handshake (internal/web/static/remote-transport.
     expect(page.states.filter((state) => state.state === "online")).toEqual([]);
     expect(page.openSockets()).toEqual([]);
     expectNoOnlineBeforeHelloAck(page);
+  });
+
+  it("case 8: percent-encoded broker credentials are decoded for the MQTT CONNECT, never dialled in the URL", async () => {
+    // The private relay's password contains URL-reserved characters, so the QR
+    // list carries it percent-encoded.  MQTT needs the raw value, and the
+    // WebSocket URL must stay clean: credentials travel in the CONNECT packet.
+    const username = "clipsync_mqtt";
+    const password = "Y*CT$#qgn_Ft#p6JG+";
+    const credentialUrl = `wss://${encodeURIComponent(username)}:${encodeURIComponent(
+      password,
+    )}@broker-a.example.com:8084/mqtt`;
+    const page = await new RelayPage({
+      brokers: [credentialUrl],
+      behaviors: { [credentialUrl]: { connack: "accept", hello: "ignore" } },
+    }).boot();
+
+    // The socket is opened at the sanitized URL only.
+    expect(page.dials).toEqual(["wss://broker-a.example.com:8084/mqtt"]);
+
+    page.acceptAll();
+    await page.waitFor(
+      () => page.connects.length === 1 && page.decoded.length >= 1,
+      "the MQTT CONNECT and the sealed hello",
+    );
+
+    // ...while the CONNECT payload carries the decoded credentials.
+    expect(page.connects[0].username).toBe(username);
+    expect(page.connects[0].password).toBe(password);
+    expect(page.connects[0].socket.url).toBe("wss://broker-a.example.com:8084/mqtt");
+    expect(page.decoded[0].type).toBe("hello");
   });
 });
