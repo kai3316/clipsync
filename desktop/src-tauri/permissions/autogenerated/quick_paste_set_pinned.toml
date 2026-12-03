@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quick-paste-set-pinned"
+description = "Enables the quick_paste_set_pinned command without any pre-configured scope."
+commands.allow = ["quick_paste_set_pinned"]
+
+[[permission]]
+identifier = "deny-quick-paste-set-pinned"
+description = "Denies the quick_paste_set_pinned command without any pre-configured scope."
+commands.deny = ["quick_paste_set_pinned"]

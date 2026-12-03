@@ -1067,7 +1067,7 @@ def _dispatch(
             return _json_response(data, status)
 
         elif path == "/api/backup":
-            data, status = create_backup_api(cfg, history)
+            data, status = create_backup_api(cfg, history, body)
             return _json_response(data, status)
 
         elif path == "/api/data/open-folder":

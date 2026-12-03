@@ -77,6 +77,17 @@ struct PasteOrigin(std::sync::Mutex<Option<paste::Foreground>>);
 #[derive(Default)]
 struct QuickPasteOpenedFromMain(std::sync::Mutex<bool>);
 
+/// Whether the reader pinned the overlay open.
+///
+/// The overlay is a transient surface: the host hides it the moment it loses
+/// focus (see `ensure_quick_paste_window`).  A pinned panel is the reader saying
+/// "keep this here" -- usually to read a clip while working in another window --
+/// so the focus-loss hide stands down until the pin is released or the panel is
+/// closed and opened again.  Shared with the window's focus handler through an
+/// `Arc` because that handler outlives the state lookup made when it was built.
+#[derive(Default)]
+struct QuickPastePinned(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
 /// Take the recorded foreground application, leaving the slot empty for the
 /// next open.
 fn take_paste_origin(app: &tauri::AppHandle) -> Option<paste::Foreground> {
@@ -810,7 +821,7 @@ async fn choose_file(window: WebviewWindow, kind: Option<String>) -> Result<Opti
     let dialog = rfd::FileDialog::new();
     let dialog = match kind.as_deref() {
         Some("history") => dialog.add_filter(strings.filter_history, &["json", "csv"]),
-        Some("backup") => dialog.add_filter(strings.filter_backup, &["zip"]),
+        Some("backup") => dialog.add_filter(strings.filter_backup, &["zip", "csbak"]),
         // Only this project's own JSON: the importer reads that shape and
         // refuses everything else, so offering .md here would be an open door
         // onto a refusal.
@@ -968,17 +979,40 @@ async fn list_backups(window: WebviewWindow, host: State<'_, Host>) -> Result<Va
     host.bridge().await?.call("backups.list", json!({})).await
 }
 #[tauri::command]
-async fn create_backup(window: WebviewWindow, host: State<'_, Host>) -> Result<Value, BridgeError> {
+async fn create_backup(
+    window: WebviewWindow,
+    host: State<'_, Host>,
+    password: Option<String>,
+) -> Result<Value, BridgeError> {
     authorize(&window)?;
-    host.bridge().await?.call("backups.create", json!({})).await
+    let password = password.unwrap_or_default();
+    if password.chars().count() > 1024 {
+        return Err(BridgeError::new("VALIDATION_ERROR", "Invalid backup password"));
+    }
+    host.bridge()
+        .await?
+        .call("backups.create", json!({"password": password}))
+        .await
 }
 #[tauri::command]
-async fn restore_backup(window: WebviewWindow, host: State<'_, Host>, path: String) -> Result<Value, BridgeError> {
+async fn restore_backup(
+    window: WebviewWindow,
+    host: State<'_, Host>,
+    path: String,
+    password: Option<String>,
+) -> Result<Value, BridgeError> {
     authorize(&window)?;
     if path.is_empty() || path.chars().count() > 4096 {
         return Err(BridgeError::new("VALIDATION_ERROR", "Invalid backup path"));
     }
-    host.bridge().await?.call("backups.restore", json!({"path": path})).await
+    let password = password.unwrap_or_default();
+    if password.chars().count() > 1024 {
+        return Err(BridgeError::new("VALIDATION_ERROR", "Invalid backup password"));
+    }
+    host.bridge()
+        .await?
+        .call("backups.restore", json!({"path": path, "password": password}))
+        .await
 }
 
 #[tauri::command]
@@ -2296,7 +2330,7 @@ async fn recover_data_dir(
         }
     };
     host.restart_bridge().await?;
-    Ok(json!({ "items": items }))
+    Ok(items)
 }
 
 /// Record a failure to bring the sidecar back after a repair pass.
@@ -4061,6 +4095,9 @@ fn quick_paste_close(
 ) -> Result<Value, BridgeError> {
     authorize_quick_paste(&window)?;
     let _ = window.hide();
+    if let Some(state) = app.try_state::<QuickPastePinned>() {
+        state.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     let restore = restore_main.unwrap_or(false);
     let opened_from_main = app
         .try_state::<QuickPasteOpenedFromMain>()
@@ -4081,6 +4118,53 @@ fn quick_paste_close(
         }
     }
     Ok(json!({"ok": true}))
+}
+
+/// The overlay's two window sizes: the full list, and a compact panel meant to
+/// sit pinned in a corner while the reader works elsewhere.
+const QUICK_PASTE_SIZES: [(f64, f64); 2] = [(760.0, 520.0), (480.0, 340.0)];
+
+/// Width and height for the overlay in either shape, in logical pixels.
+fn quick_paste_size(compact: bool) -> (f64, f64) {
+    QUICK_PASTE_SIZES[usize::from(compact)]
+}
+
+/// The overlay's normal dismissal: losing focus hides it.  A pinned panel is
+/// the one exception, and it is a property of this predicate rather than of the
+/// event handler so the rule can be read (and tested) on its own.
+fn overlay_hides_on_blur(pinned: bool) -> bool {
+    !pinned
+}
+
+/// Pin the overlay open, or let it go back to dismissing itself on blur.
+///
+/// The pin is per showing: `open_quick_paste_for` clears it, and a close clears
+/// it too, so a reader who pinned a panel once cannot find the overlay refusing
+/// to go away on the next press of the shortcut.
+#[tauri::command]
+fn quick_paste_set_pinned(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    pinned: bool,
+) -> Result<Value, BridgeError> {
+    authorize_quick_paste(&window)?;
+    if let Some(state) = app.try_state::<QuickPastePinned>() {
+        state.0.store(pinned, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(json!({"pinned": pinned}))
+}
+
+/// Switch the overlay between its two shapes, keeping it centred so a compact
+/// panel never grows or shrinks off the edge of the screen.
+#[tauri::command]
+fn quick_paste_resize(window: WebviewWindow, compact: bool) -> Result<Value, BridgeError> {
+    authorize_quick_paste(&window)?;
+    let (width, height) = quick_paste_size(compact);
+    window
+        .set_size(tauri::LogicalSize::new(width, height))
+        .map_err(|error| BridgeError::new("WINDOW_FAILED", &error.to_string()))?;
+    let _ = window.center();
+    Ok(json!({"compact": compact, "width": width, "height": height}))
 }
 
 /// Whether the caller may use the paste-fetch family.
@@ -4212,6 +4296,11 @@ fn open_quick_paste_for(app: tauri::AppHandle) {
         // A previous paste hid ClipSync on macOS so the target could become
         // frontmost; bring the app back before showing this next overlay.
         paste::activate_app();
+        // Each showing starts unpinned: the pin is about this look at the list,
+        // not a property of the window that survives the shortcut press.
+        if let Some(state) = app.try_state::<QuickPastePinned>() {
+            state.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         let existing = app.get_webview_window("quick-paste").is_some();
         match ensure_quick_paste_window(&app) {
             Ok(window) => {
@@ -4268,12 +4357,18 @@ fn ensure_quick_paste_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWin
     // window that really had the focus first, so the initial unfocused state
     // of a freshly created window cannot dismiss it.
     let had_focus = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pinned = app
+        .try_state::<QuickPastePinned>()
+        .map(|state| state.0.clone())
+        .unwrap_or_default();
     let hide_target = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Focused(focused) = event {
             if *focused {
                 had_focus.store(true, std::sync::atomic::Ordering::SeqCst);
-            } else if had_focus.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            } else if had_focus.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && overlay_hides_on_blur(pinned.load(std::sync::atomic::Ordering::SeqCst))
+            {
                 let _ = hide_target.hide();
             }
         }
@@ -4597,6 +4692,7 @@ fn main() {
             app.manage(Hotkeys::default());
             app.manage(PasteOrigin(std::sync::Mutex::new(None)));
     app.manage(QuickPasteOpenedFromMain::default());
+    app.manage(QuickPastePinned::default());
             // Built in the source language; `tray::refresh` below relabels it
             // from the saved setting as soon as the sidecar can answer.
             let tray_menu = tray::TrayMenu::build(app.handle(), i18n::DEFAULT_LOCALE)?;
@@ -4855,6 +4951,8 @@ fn main() {
             quick_paste_favorites,
             quick_paste_choose_favorite,
             quick_paste_close,
+            quick_paste_set_pinned,
+            quick_paste_resize,
             quick_paste_settings,
             prepare_paste_entry,
             cancel_paste_entry,
@@ -5325,6 +5423,24 @@ mod offline_update {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_overlay_does_not_dismiss_itself_on_blur() {
+        assert!(overlay_hides_on_blur(false), "an unpinned panel still hides");
+        assert!(!overlay_hides_on_blur(true), "a pinned panel stays");
+    }
+
+    #[test]
+    fn the_overlay_switches_between_two_known_sizes() {
+        // The compact panel exists to sit pinned out of the way, so it has to be
+        // smaller in both dimensions than the full list.
+        let (wide, tall) = quick_paste_size(false);
+        let (narrow, short) = quick_paste_size(true);
+        assert_eq!((wide, tall), (760.0, 520.0));
+        assert_eq!((narrow, short), (480.0, 340.0));
+        assert!(narrow < wide && short < tall);
+    }
+
     #[test]
     fn autostart_entry_distinguishes_absence_from_access_failure() {
         assert!(autostart_entry_exists(Ok(())).unwrap());

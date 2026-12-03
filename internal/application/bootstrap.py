@@ -40,7 +40,12 @@ from internal.data.reset import reset_data_dir, retry_failed
 from internal.diagnostics.localize import localize, translate
 from internal.diagnostics.report import build_report
 from internal.i18n import set_locale
-from internal.infrastructure.persistence.favorites import FavoritesRepository
+from internal.infrastructure.persistence.favorites import (
+    FavoritesRepository,
+)
+from internal.infrastructure.persistence.favorites import (
+    set_encryption_manager as set_favorites_encryption,
+)
 from internal.infrastructure.persistence.instance_lock import DataInUseError, InstanceLock
 from internal.infrastructure.security.device_identity import (
     IdentityInvalidError,
@@ -208,6 +213,7 @@ class SidecarApplication:
         runtime_factory=None,
         companion_factory=None,
         update_checks=True,
+        auto_backups=False,
     ):
         self.events = EventJournal()
         # Owns the update lifecycle (check / download / stage / reveal). It needs
@@ -226,6 +232,11 @@ class SidecarApplication:
         # opens a socket on the first tick, which both breaks the mode's promise
         # and leaves a request in flight at exit.
         self._update_checks = update_checks
+        # Scheduled backups are off unless the desktop entrypoint asks for them:
+        # the isolated verification mode and the test suite must not start
+        # writing archives into a data directory they did not choose.
+        self._auto_backups_enabled = auto_backups
+        self._auto_backup_service = None
         # Timers from _defer, cancelled on the stop path.
         self._defer_lock = threading.Lock()
         self._defer_timers: list[threading.Timer] = []
@@ -294,6 +305,13 @@ class SidecarApplication:
             self._health = "locked"
         else:
             self._open_history(self.config.encryption_password)
+        if getattr(self, "_auto_backups_enabled", False) and self._repository is not None:
+            from internal.data.auto_backup import AutoBackupService
+
+            self._auto_backup_service = AutoBackupService(
+                lambda: self.config, lambda: self._repository
+            )
+            self._auto_backup_service.start()
 
     def _open_history(self, password: str = "") -> None:
         cfg = self.config
@@ -325,6 +343,10 @@ class SidecarApplication:
         self.config = identity.config
         self.identity = identity
         self._repository = repository
+        # Favourites are encrypted under the same manager as the history while
+        # encryption is on.  Installed before the use case is built so the very
+        # first read migrates a legacy plaintext library (see FavoritesRepository).
+        set_favorites_encryption(identity.encryption)
         # The opener is injected rather than imported by the use case: opening a
         # URL is the app's own decision (internal.system.about owns the rules),
         # and a test can pass a recorder instead of launching a browser.
@@ -508,12 +530,24 @@ class SidecarApplication:
         return True
 
     def _start_companion(self):
-        if (
-            self.identity is None
-            or self.runtime is None
-            or not self.config.web_enabled
-            or self.companion is not None
-        ):
+        if self.identity is None or self.runtime is None or self.companion is not None:
+            return
+        if not self.config.web_enabled:
+            # A remote tunnel in front of a stopped companion only ever answers
+            # 503.  Remote access cannot work without the service, so a config
+            # that still says "remote on" (written by a build that kept the
+            # tunnel alive through a manual stop) is corrected here and saved
+            # before any status is published.
+            if self.config.companion_remote_enabled:
+                self.config.companion_remote_enabled = False
+                try:
+                    save(self.config, self.identity.encryption)
+                except Exception:
+                    logger.debug(
+                        "Could not persist remote access being off with the companion",
+                        exc_info=True,
+                    )
+                self.events.publish("companion.changed", {})
             return
         # Starting is not a reason to re-arm a token the user cleared: this runs
         # on every app launch, so minting here meant "clear the token" lasted
@@ -791,12 +825,12 @@ class SidecarApplication:
         return self.companion_remote_status()
 
     def _stop_companion(self):
-        # With remote access on, the tunnel deliberately outlives the companion.
-        # The phone can still reach this machine through the relay, and the
-        # tunnel's 503 ("companion unavailable") is the actionable answer its
-        # page shows ("start Phone Companion on the computer") instead of a
-        # silent "no response".  Switching remote access off, or the application
-        # exiting, tears the tunnel down; a later companion start re-syncs it.
+        # A low-level stop from shutdown keeps a remote-enabled tunnel until
+        # ``_close`` releases it; an explicit stop through ``configure_companion``
+        # clears ``companion_remote_enabled`` first, so the tunnel comes down with
+        # the listener it fronts.  Remote access cannot serve anything useful
+        # behind a stopped companion (only a 503), which is why the switch and the
+        # service now turn off together.
         if not (self.config is not None and self.config.companion_remote_enabled):
             self._stop_companion_tunnel()
         if self.companion is None:
@@ -912,13 +946,34 @@ class SidecarApplication:
                 raise ApplicationError("APP_NOT_READY", "Application is not running")
             self.require_runtime()
             cfg = self.config
-            old = (cfg.web_enabled, cfg.web_port, cfg.web_token, cfg.web_token_disabled)
+            old = (
+                cfg.web_enabled,
+                cfg.web_port,
+                cfg.web_token,
+                cfg.web_token_disabled,
+                cfg.companion_remote_enabled,
+            )
             desired_port = cfg.web_port if port is None else port
             status = self.companion_status()
             replace = (
                 desired_port != cfg.web_port or rotate_token or not enabled or not status["running"]
             )
+            # Remote access is the same service seen through a relay: turning the
+            # service off turns it off too.  Leaving the remote switch on behind
+            # a stopped listener was the state this fixes — it kept a tunnel up
+            # to answer 503 and showed "远程访问已开启" over a service that was
+            # not running.  Set before the stop so the tunnel comes down with the
+            # listener rather than outliving it.
+            if not enabled:
+                cfg.companion_remote_enabled = False
             if replace and not self._stop_companion():
+                (
+                    cfg.web_enabled,
+                    cfg.web_port,
+                    cfg.web_token,
+                    cfg.web_token_disabled,
+                    cfg.companion_remote_enabled,
+                ) = old
                 raise ApplicationError(
                     "COMPANION_STOP_FAILED",
                     "Mobile companion is still stopping",
@@ -954,7 +1009,13 @@ class SidecarApplication:
                 # Persist credentials before exposing the listener.
                 save(cfg, self.identity.encryption)
             except Exception:
-                (cfg.web_enabled, cfg.web_port, cfg.web_token, cfg.web_token_disabled) = old
+                (
+                    cfg.web_enabled,
+                    cfg.web_port,
+                    cfg.web_token,
+                    cfg.web_token_disabled,
+                    cfg.companion_remote_enabled,
+                ) = old
                 self.events.publish("companion.changed", {})
                 raise ApplicationError(
                     "SAVE_FAILED",
@@ -1806,6 +1867,13 @@ class SidecarApplication:
         # signature and compares it, and it fails closed when remote is off.
         if _TUNNEL_SETTING_FIELDS & set(updated):
             self._sync_companion_tunnel()
+        auto_backup_service = getattr(self, "_auto_backup_service", None)
+        if auto_backup_service is not None and (
+            {"auto_backup_enabled", "auto_backup_interval_hours", "auto_backup_keep"} & set(updated)
+        ):
+            # A saved switch or cadence should take effect now, not at the next
+            # scheduled tick (which may be hours away).
+            auto_backup_service.wake()
         return applied
 
     def _on_companion_settings_change(self, updated, special):
@@ -1986,19 +2054,36 @@ class SidecarApplication:
         # The history's rows are under the old key until they are moved.  Re-key
         # them before the new password reaches the disk: a launch after a saved
         # change derives the new key, and rows still under the old one would fail
-        # their GCM tag and read back as ciphertext for good.
+        # their GCM tag and read back as ciphertext for good.  The favourites
+        # store is keyed the same way and must move in the same window.
         previous = self.identity.encryption
         repository = self._repository
-        if repository is not None:
-            try:
+        favorites_repository = getattr(getattr(self, "favorites", None), "repository", None)
+        try:
+            if repository is not None:
                 repository.rekey(encryption)
-            except Exception as exc:
-                raise ApplicationError(
-                    "SAVE_FAILED",
-                    "Could not re-encrypt the history under the new key",
-                    retryable=True,
-                ) from exc
+            if favorites_repository is not None:
+                favorites_repository.rekey(encryption)
+        except Exception as exc:
+            # Put back whatever moved; a library half on the new key and half on
+            # the old one has no password that opens it.
+            if repository is not None:
+                try:
+                    repository.rekey(previous)
+                except Exception:
+                    logger.error("History re-key rollback failed", exc_info=True)
+            if favorites_repository is not None:
+                try:
+                    favorites_repository.rekey(previous)
+                except Exception:
+                    logger.error("Favorites re-key rollback failed", exc_info=True)
+            raise ApplicationError(
+                "SAVE_FAILED",
+                "Could not re-encrypt the stored data under the new key",
+                retryable=True,
+            ) from exc
         self.identity.encryption = encryption
+        set_favorites_encryption(encryption)
         try:
             save(cfg, encryption)
         except Exception as exc:
@@ -2009,6 +2094,12 @@ class SidecarApplication:
                     repository.rekey(previous)
                 except Exception:
                     logger.error("History re-key rollback failed", exc_info=True)
+            if favorites_repository is not None:
+                try:
+                    favorites_repository.rekey(previous)
+                except Exception:
+                    logger.error("Favorites re-key rollback failed", exc_info=True)
+            set_favorites_encryption(previous)
             raise ApplicationError(
                 "SAVE_FAILED", "Could not save the encryption setting", retryable=True
             ) from exc
@@ -2075,11 +2166,11 @@ class SidecarApplication:
 
         return {"backups": list_backups()}
 
-    def create_backup(self) -> dict:
+    def create_backup(self, password: str = "") -> dict:
         from internal.data.backup import BackupIncompleteError, create_backup
 
         try:
-            path = str(create_backup(self.config, self._repository))
+            path = str(create_backup(self.config, self._repository, password=password))
         except BackupIncompleteError as exc:
             # A component the backup could not read is not a backup.  Reported
             # as its own code so the window says why instead of showing a
@@ -2087,12 +2178,16 @@ class SidecarApplication:
             raise ApplicationError(
                 "BACKUP_INCOMPLETE", f"Backup is incomplete: {exc}", retryable=True
             ) from exc
-        return {"backup_path": path}
+        return {"backup_path": path, "encrypted": bool(password)}
 
-    def restore_backup(self, path: str) -> dict:
+    def restore_backup(self, path: str, password: str = "") -> dict:
         from copy import deepcopy
 
-        from internal.data.backup import restore_backup
+        from internal.data.backup import (
+            BackupPasswordRequiredError,
+            BackupPasswordWrongError,
+            restore_backup,
+        )
 
         live_fields = (
             "device_name",
@@ -2106,7 +2201,16 @@ class SidecarApplication:
         # The core restore persists its prepared config before committing any
         # store. Saving again here could fail after that commit and report a
         # partial restore with no corresponding rollback.
-        result = restore_backup(path, self.config, self._repository)
+        try:
+            result = restore_backup(path, self.config, self._repository, password=password)
+        except BackupPasswordRequiredError as exc:
+            raise ApplicationError(
+                "BACKUP_PASSWORD_REQUIRED", "This backup is password protected"
+            ) from exc
+        except BackupPasswordWrongError as exc:
+            raise ApplicationError(
+                "BACKUP_PASSWORD_WRONG", "The backup password is not correct"
+            ) from exc
         if result.get("config"):
             updated = {
                 key: getattr(self.config, key)
@@ -2180,6 +2284,12 @@ class SidecarApplication:
         # connection and its event subscription even when remote access is on.
         self._stop_companion_tunnel()
         self.updates.stop()
+        service = getattr(self, "_auto_backup_service", None)
+        self._auto_backup_service = None
+        if service is not None:
+            # Before the repository closes: an in-flight backup reads it.
+            service.stop()
+        set_favorites_encryption(None)
         if self._repository is not None:
             self._repository.close()
             self._repository = None

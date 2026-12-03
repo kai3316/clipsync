@@ -10,6 +10,7 @@ thread-ownership and lock-ordering cases live with the transport itself.
 
 import base64
 import hashlib
+import logging
 import socket
 import tempfile
 import time
@@ -3660,20 +3661,219 @@ def test_current_relay_broker_requires_internet_sync_and_a_live_relay(rig):
         runtime.relay = None
 
 
-def test_connect_and_disconnect_publish_presence_events(rig):
+def presence_clock(monkeypatch, runtime, start=10_000.0):
+    """Drive the presence-notice windows from a fake monotonic clock.
+
+    The real windows are tens of seconds (``PRESENCE_CONNECT_DELAY``,
+    ``PRESENCE_DISCONNECT_GRACE``, ``PRESENCE_NOTICE_MIN_INTERVAL``), and the
+    runtime reads them through ``_presence_clock`` so a test can jump between
+    two refreshes instead of sleeping through them and racing the state loop.
+    """
+    clock = [start]
+    monkeypatch.setattr(runtime, "_presence_clock", lambda: clock[0])
+    return clock
+
+
+def test_connect_and_disconnect_publish_presence_events(rig, monkeypatch):
+    """One notice per real transition, with the up edge held until it is stable.
+
+    The transport's heartbeat accepts and drops a sleeping peer on a half-minute
+    cycle; the notice is the reader's view, so it is announced only after the
+    link has outlived the window and a disconnect only after the link has stayed
+    down.  The minimum interval still separates the two notices below.
+    """
     runtime, pairing, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
     pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
     transport.connected.add("remote")
     runtime._refresh()
+    # The first sighting is not a notice: the link has not proved it stays up.
+    assert events_named(events, "device.connected") == []
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
     assert events_named(events, "device.connected") == [{"device_id": "remote", "name": "Remote"}]
     # A refresh with nothing changed must not repeat the notice.
+    clock[0] += 1.0
     runtime._refresh()
     assert len(events_named(events, "device.connected")) == 1
     transport.connected.discard("remote")
     runtime._refresh()
+    # The down edge is held for the grace window, and this pair of notices is
+    # still closer than the per-peer minimum interval.
+    assert events_named(events, "device.disconnected") == []
+    clock[0] += lan.PRESENCE_NOTICE_MIN_INTERVAL
+    runtime._refresh()
     assert events_named(events, "device.disconnected") == [
         {"device_id": "remote", "name": "Remote"}
     ]
+
+
+def test_a_flapping_peer_produces_one_connected_notice_and_no_disconnect(rig, monkeypatch):
+    """The reported symptom: 已连接/已断开/已连接 over and over.
+
+    Every flap here lasts longer than the transport's own heartbeat cycle but
+    shorter than the notice windows, so the connection really does go up and
+    down; the notices are what must not follow it.
+    """
+    runtime, _, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
+    assert len(events_named(events, "device.connected")) == 1
+
+    # Three reconnects inside the disconnect grace: each one cancels the
+    # pending "已断开", and the way back must not repeat "已连接" either.
+    for _ in range(3):
+        transport.connected.discard("remote")
+        runtime._refresh()
+        clock[0] += lan.PRESENCE_DISCONNECT_GRACE / 2
+        runtime._refresh()
+        assert events_named(events, "device.disconnected") == []
+        transport.connected.add("remote")
+        runtime._refresh()
+        clock[0] += lan.PRESENCE_CONNECT_DELAY
+        runtime._refresh()
+        assert len(events_named(events, "device.connected")) == 1
+
+    assert events_named(events, "device.disconnected") == []
+
+
+def test_a_link_shorter_than_the_stability_window_is_never_announced(rig, monkeypatch):
+    """A drop before the up edge was announced produces no notice at all."""
+    runtime, _, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY - 1.0
+    runtime._refresh()
+    assert events_named(events, "device.connected") == []
+    transport.connected.discard("remote")
+    clock[0] += 1.0
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_DISCONNECT_GRACE + 1.0
+    runtime._refresh()
+    assert events_named(events, "device.connected") == []
+    assert events_named(events, "device.disconnected") == []
+
+
+def test_disconnect_is_announced_only_after_the_grace_window(rig, monkeypatch):
+    runtime, _, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
+    assert len(events_named(events, "device.connected")) == 1
+
+    # Let the minimum interval clear while the peer is still up, so what this
+    # test is about is the grace window and not the spam guard.
+    clock[0] += lan.PRESENCE_NOTICE_MIN_INTERVAL
+    runtime._refresh()
+    transport.connected.discard("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_DISCONNECT_GRACE - 1.0
+    runtime._refresh()
+    assert events_named(events, "device.disconnected") == []
+    clock[0] += 1.0
+    runtime._refresh()
+    assert events_named(events, "device.disconnected") == [
+        {"device_id": "remote", "name": "Remote"}
+    ]
+
+
+def test_a_second_notice_inside_the_minimum_interval_is_suppressed(rig, monkeypatch, caplog):
+    """The final spam guard: two notices for one peer never land close together."""
+    runtime, _, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    caplog.set_level(logging.INFO, logger="internal.infrastructure.runtime.lan")
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
+    assert len(events_named(events, "device.connected")) == 1
+
+    # The disconnect is due on its own window but far too soon after the
+    # connected notice; it is dropped and the suppression is logged.
+    transport.connected.discard("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_DISCONNECT_GRACE
+    runtime._refresh()
+    assert events_named(events, "device.disconnected") == []
+    assert "Presence notice for remote (disconnected) suppressed" in caplog.text
+
+    # The way back is suppressed the same way: still one notice in total.
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
+    assert len(events_named(events, "device.connected")) == 1
+    assert "Presence notice for remote (connected) suppressed" in caplog.text
+    assert events_named(events, "device.disconnected") == []
+
+
+def test_notify_device_connect_off_suppresses_notices_but_keeps_the_device_state(
+    rig, monkeypatch
+):
+    """The setting is about notices, not about the device list.
+
+    `device.connected` is a notice only; the row's `connection_state` travels
+    in `devices.changed`, so switching the notices off must not stop the list
+    from showing the peer online.
+    """
+    runtime, pairing, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    monkeypatch.setattr(runtime.config, "notify_device_connect", False)
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_CONNECT_DELAY
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_NOTICE_MIN_INTERVAL
+    runtime._refresh()
+    assert events_named(events, "device.connected") == []
+
+    # The state still reached the window: no notice was published, but the
+    # device list says the peer is online.
+    rows = {
+        row["id"]: row
+        for snapshot in events_named(events, "devices.changed")
+        for row in snapshot["items"]
+    }
+    assert rows["remote"]["connection_state"] == "online"
+
+    transport.connected.discard("remote")
+    clock[0] += lan.PRESENCE_DISCONNECT_GRACE
+    runtime._refresh()
+    clock[0] += lan.PRESENCE_NOTICE_MIN_INTERVAL
+    runtime._refresh()
+    assert events_named(events, "device.disconnected") == []
+
+
+def test_stop_drops_pending_presence_notices(rig, monkeypatch):
+    """A notice half-way through its window dies with the runtime.
+
+    Nothing clocks the state machine after the state loop stops, and a notice
+    that was still pending must not be published for a runtime that is gone.
+    """
+    runtime, _, transport, _, _, _, events, *_ = rig
+    clock = presence_clock(monkeypatch, runtime)
+    transport.connected.add("remote")
+    runtime._refresh()
+    assert events_named(events, "device.connected") == []
+
+    transport.stop_result = True
+    assert runtime.stop()
+    # The pending state is dropped on the way out...
+    with runtime._lock:
+        assert runtime._presence_notices == {}
+    # ...and even a tick driven by hand cannot say anything for it: publishing
+    # is gated on the runtime's own state.
+    clock[0] += lan.PRESENCE_CONNECT_DELAY + lan.PRESENCE_NOTICE_MIN_INTERVAL
+    runtime._publish_presence({"remote"}, {}, {"remote": "Remote"})
+    assert events_named(events, "device.connected") == []
+    assert events_named(events, "device.disconnected") == []
 
 
 def test_connecting_to_a_peer_that_is_nowhere_publishes_the_reason(rig):

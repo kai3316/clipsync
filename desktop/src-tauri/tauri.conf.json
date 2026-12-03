@@ -15,8 +15,8 @@
       "title": "ClipSync",
       "width": 1120,
       "height": 760,
-      "minWidth": 380,
-      "minHeight": 440,
+      "minWidth": 1024,
+      "minHeight": 600,
       "dragDropEnabled": true,
       "visible": false,
       "backgroundColor": "#f5f6f8"

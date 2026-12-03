@@ -231,6 +231,56 @@ const settingsGroups = computed<Array<{ label: string; items: Array<{ id: string
  * does not, for an answer that here is exactly the button that was clicked.
  */
 const settingsSection = ref("general");
+/** Which group of the two-level navigation is open.
+ *
+ * The old rail listed all fourteen cards under four group labels; at the
+ * window's own minimum height it was taller than the page, so reaching a card
+ * meant scrolling the rail before scrolling the card.  The navigation is now
+ * two rows over the form: a group row, then the open group's cards.  The group
+ * is derived state — it is wherever the open card lives — so a card opened from
+ * another page (诊断, 网络与高级, 数据备份) still lights the right group.
+ */
+const settingsGroupIndex = ref(0);
+/** The last card opened in each group, so returning to a group is returning to
+ *  the card the reader was on rather than to the group's first entry. */
+const settingsGroupMemory = ref<Record<number, string>>({ 0: "general" });
+function settingsGroupIndexOfSection(id: string): number {
+  return settingsGroups.value.findIndex(group => group.items.some(item => item.id === id));
+}
+/** The chips the second navigation row draws.
+ *
+ * Not searching: the open group's cards, which is at most five and always fits
+ * one row.  Searching: every card in the page, because a query is about every
+ * card and a match the reader cannot reach without dropping the query would be
+ * a match the search hid.  The group row still says which group each run
+ * belongs to.
+ */
+const settingsSectionChips = computed<Array<{ id: string; label: string }>>(() => {
+  if (settingsSearching.value) {
+    return settingsGroups.value.flatMap(group => group.items);
+  }
+  const group = settingsGroups.value[settingsGroupIndex.value] ?? settingsGroups.value[0];
+  return group ? group.items : [];
+});
+/** Whether a group holds an unsaved edit, for the dot on its tab.
+ *
+ * The card's own dot is enough while its group is open.  In every other group
+ * the card is behind one click, so the group tab is the one place that can say
+ * "there is an edit in here" — without it, switching groups would make a pending
+ * change on the card just left look saved.
+ */
+function settingsGroupHasEdits(index: number): boolean {
+  return (settingsGroups.value[index]?.items || []).some(item => cardHasEdits(item.id));
+}
+function openSettingsGroup(index: number) {
+  const group = settingsGroups.value[index];
+  if (!group || !group.items.length) return;
+  const remembered = settingsGroupMemory.value[index];
+  const target = group.items.some(item => item.id === remembered)
+    ? remembered
+    : group.items[0].id;
+  openSettingsCard(target);
+}
 /** What the reader has typed into the rail's search box. */
 const settingsQuery = ref("");
 /** Which cards hold that query, and how many places in each.
@@ -300,6 +350,11 @@ function showSettingsCard(id: string): boolean {
  * them and the counts on the rail.
  */
 function openSettingsCard(id: string) {
+  const groupIndex = settingsGroupIndexOfSection(id);
+  if (groupIndex >= 0) {
+    settingsGroupIndex.value = groupIndex;
+    settingsGroupMemory.value = { ...settingsGroupMemory.value, [groupIndex]: id };
+  }
   settingsSection.value = id;
   if (settingsSearching.value) clearSettingsSearch();
 }
@@ -796,6 +851,10 @@ const companionRemoteBrokerDraft = ref("");
 const companionRemoteBrokersDirty = ref(false);
 const companionRemoteBusy = ref(false);
 const companionRemoteQrOpen = ref(false);
+/** Which companion card the toolbar shows: the same-network page or the relay
+ *  page.  Both used to sit in one column, and the relay card — the one with the
+ *  settings — was the second thing to scroll past. */
+const companionTab = ref<"local" | "remote">("local");
 const companionRemoteDialog = useDialog(companionRemoteQrOpen);
 const companionRemoteQrBusy = ref(false);
 const companionRemoteQrImage = ref("");
@@ -1014,6 +1073,55 @@ function backupMeta(item: Record<string, unknown>): string {
 const backupMessage = ref("");
 const restorePath = ref<string | null>(null);
 const restoreBusy = ref(false);
+/** The password prompt belongs to one selected archive, not to the card.
+ *
+ * Most backups are plaintext zips and need nothing; a `.csbak` is unreadable
+ * without its password, and the list already says which one it is.  A file
+ * picked from the native dialog is unknown until the restore answers, so the
+ * sidecar's BACKUP_PASSWORD_REQUIRED opens this field after the first attempt
+ * rather than forcing every restore through a password box. */
+const restorePassword = ref("");
+const restoreNeedsPassword = ref(false);
+const restoreError = ref("");
+watch(restorePath, (value) => {
+  if (value) return;
+  restorePassword.value = "";
+  restoreNeedsPassword.value = false;
+  restoreError.value = "";
+});
+/** Creating a backup optionally seals it with a password.
+ *
+ * Empty means the legacy plaintext zip, which is still restorable everywhere;
+ * the password is forwarded to the sidecar and never stored in the config, so
+ * it cannot be recovered from the app. */
+const createBackupOpen = ref(false);
+const createBackupUsePassword = ref(false);
+const createBackupPassword = ref("");
+const createBackupPasswordConfirm = ref("");
+const createBackupDialog = useDialog(createBackupOpen, () => {
+  createBackupUsePassword.value = false;
+  createBackupPassword.value = "";
+  createBackupPasswordConfirm.value = "";
+});
+const createBackupPasswordProblem = computed(() => {
+  if (!createBackupUsePassword.value) return "";
+  const password = createBackupPassword.value;
+  if (!password) return t("请输入备份密码");
+  if (password.length > 1024) return t("备份密码过长");
+  if (password !== createBackupPasswordConfirm.value) return t("两次输入的密码不一致");
+  return "";
+});
+const createBackupPasswordWeak = computed(
+  () => createBackupUsePassword.value && createBackupPassword.value.length > 0
+    && createBackupPassword.value.length < 8,
+);
+/** The newest scheduled archive, for the card's status line. */
+const lastAutoBackup = computed(() =>
+  backups.value.find((item) => String(item.kind) === "auto"));
+const lastAutoBackupLabel = computed(() =>
+  lastAutoBackup.value
+    ? t("最近一次自动备份：{date}", { date: String(lastAutoBackup.value.date || "") })
+    : t("还没有自动备份"));
 /** Which of the backup card's long calls is running, and since when.
  *
  *  Each of them is one blocking call in the sidecar: no progress events, no
@@ -1678,8 +1786,11 @@ function deviceMenu(event: MouseEvent, device: Device) {
       ? {
           id: "send-update", label: t("发送更新"), icon: FileUp,
           // The row's button, its rule and its two sentences: what this machine
-          // can send is the installer its own upgrade kept.
-          disabled: busy.value || !!updateBusyId.value || !device.update_cached || !canDial(device),
+          // can send is the installer its own upgrade kept.  `busy` is the
+          // store's background refresh as much as an action, so it stays out of
+          // this one's way; only this entry's own request and the device's
+          // reachability decide whether it can be clicked.
+          disabled: !!updateBusyId.value || !device.update_cached || !canDial(device),
           title: device.update_cached
             ? t("把本机的安装包发送给该设备")
             : t("本机还没有安装包可发送：本机只保留自己升级时下载的那一个，对方可自行检查更新"),
@@ -1689,7 +1800,7 @@ function deviceMenu(event: MouseEvent, device: Device) {
     device.update_fetchable
       ? {
           id: "fetch-update", label: t("获取更新"), icon: Download,
-          disabled: busy.value || !!fetchBusyId.value || !canDial(device),
+          disabled: !!fetchBusyId.value || !canDial(device),
           title: t("从该设备获取新版本安装包并安装"),
           run: () => fetchDeviceUpdate(device),
         }
@@ -2049,6 +2160,16 @@ const discoveryDiagOpen = ref(false);
 const discoveryDiagIds = ["discovery", "advertising", "mdns", "server_port", "network", "firewall", "permissions"];
 const discoveryDiagChecks = computed(() =>
   (diagnosticsReport.value?.checks || []).filter((check) => discoveryDiagIds.includes(check.id)));
+/** How the discovery checks came out, for the dialog's summary line: a reader
+ *  should know whether to read the list at all before reading it. */
+const discoveryDiagTally = computed(() => {
+  const checks = discoveryDiagChecks.value;
+  return {
+    ok: checks.filter((check) => !check.pending && check.ok).length,
+    pending: checks.filter((check) => check.pending).length,
+    failed: checks.filter((check) => !check.pending && !check.ok).length,
+  };
+});
 const discoveryDiagLabels = computed<Record<string, string>>(() => ({
   discovery: t("局域网发现"),
   advertising: t("对外广播"),
@@ -3765,6 +3886,7 @@ async function confirmRestart() {
   await bridge.restartApp();
 }
 const diagnosticsDialog = useDialog(diagnosticsOpen);
+const discoveryDiagDialog = useDialog(discoveryDiagOpen);
 function diagnosticLabel(item: DiagnosticItem) {
   return item.label_text || item.id;
 }
@@ -4764,6 +4886,12 @@ function buildSettingsForm(loaded: Record<string, any>): Record<string, any> {
     // form writes, and the two have to agree or the first save silently turns
     // categories on that the reader never picked.
     filter_enabled_categories: loaded.filter_enabled_categories ?? [],
+    // Scheduled backups (1.4.1).  The sidecar owns the defaults; these mirrors
+    // keep an older payload from drawing an unset checkbox or an empty box.
+    auto_backup_enabled: loaded.auto_backup_enabled ?? true,
+    auto_backup_interval_hours: clampNumber(
+      loaded.auto_backup_interval_hours ?? 24, 24, 1, 168),
+    auto_backup_keep: clampNumber(loaded.auto_backup_keep ?? 7, 7, 1, 50),
     relay_brokers: Array.isArray(loaded.relay_brokers) ? loaded.relay_brokers.join("\n") : (loaded.relay_brokers || ""),
     relay_private_brokers: Array.isArray(loaded.relay_private_brokers) ? loaded.relay_private_brokers.join("\n") : (loaded.relay_private_brokers || ""),
     // The broker's limit is stored in bytes and typed in kilobytes, so the
@@ -5415,6 +5543,9 @@ async function saveSettings() {
         MIN_MAX_CLIPBOARD_SYNC_MB,
         MAX_MAX_CLIPBOARD_SYNC_MB,
       ),
+      auto_backup_interval_hours: clampNumber(
+        settings.value.auto_backup_interval_hours, 24, 1, 168),
+      auto_backup_keep: clampNumber(settings.value.auto_backup_keep, 7, 1, 50),
     };
     const fileReceiveDir = String(settings.value.file_receive_dir || "").trim();
     const serviceType = String(settings.value.service_type || "").trim() || "_clipsync._tcp.local.";
@@ -5437,6 +5568,9 @@ async function saveSettings() {
       filter_enabled_categories: settings.value.filter_enabled_categories,
       history_max_entries: settings.value.history_max_entries,
       history_max_age_days: settings.value.history_max_age_days,
+      // The scheduled-backup preferences.  The sidecar's service reads them on
+      // its next tick, and a saved switch wakes it (see bootstrap).
+      auto_backup_enabled: !!settings.value.auto_backup_enabled,
       translate_url: settings.value.translate_url,
       ...(autoStart !== savedAutoStart.value ? { auto_start: autoStart } : {}),
       sound_enabled: settings.value.sound_enabled,
@@ -5799,15 +5933,28 @@ async function renameInternet(peer: any) {
   renameTarget.value = { kind: "internet", peerId: peer.peer_id };
   renameValue.value = current;
 }
-async function createBackup() {
+/** Open the create dialog: the password is a per-archive choice, not a setting. */
+function askCreateBackup() {
+  if (backupTask.value) return;
+  createBackupOpen.value = true;
+}
+async function createBackup(password = "") {
   if (backupTask.value) return;
   startBackupTask("backup");
   try {
-    const result = await bridge.createBackup();
-    backupMessage.value = t("备份已创建：{path}", { path: result.backup_path });
+    const result = await bridge.createBackup(password);
+    backupMessage.value = result.encrypted
+      ? t("已创建加密备份：{path}（恢复时需要这个密码）", { path: result.backup_path })
+      : t("备份已创建：{path}", { path: result.backup_path });
     await refreshBackups();
   } catch (error) { store.setError(error); }
   finally { endBackupTask(); }
+}
+async function confirmCreateBackup() {
+  if (createBackupPasswordProblem.value) return;
+  const password = createBackupUsePassword.value ? createBackupPassword.value : "";
+  createBackupOpen.value = false;
+  await createBackup(password);
 }
 async function openDataFolder(which: "data" | "backups") {
   try {
@@ -5817,7 +5964,13 @@ async function openDataFolder(which: "data" | "backups") {
 }
 async function restoreBackup() {
   if (restoreBusy.value) return;
-  try { restorePath.value = await bridge.chooseFile("backup"); }
+  try {
+    restorePath.value = await bridge.chooseFile("backup");
+    // The picker cannot say whether this is a sealed archive; the restore
+    // answer is what tells us, and it still needs no password for an old zip.
+    restoreNeedsPassword.value = false;
+    restoreError.value = "";
+  }
   catch (error) { store.setError(error); }
 }
 /** Offer one of the listed backups for restore, the way the legacy panel did.
@@ -5830,6 +5983,10 @@ function restoreListedBackup(item: Record<string, unknown>) {
   const path = String(item.path || "");
   if (!path || restoreBusy.value) return;
   restorePath.value = path;
+  // The list knows which archives are sealed, so the password box is already
+  // there instead of appearing after a failed attempt.
+  restoreNeedsPassword.value = item.encrypted === true;
+  restoreError.value = "";
 }
 /** What a restore did, in the reader's words rather than the host's.
  *
@@ -5857,16 +6014,34 @@ function onRestoreCancel() {
 async function confirmRestoreBackup() {
   const path = restorePath.value;
   if (!path || restoreBusy.value) return;
+  if (restoreNeedsPassword.value && !restorePassword.value) {
+    restoreError.value = t("这个备份已加密，请输入密码");
+    return;
+  }
   restoreBusy.value = true;
   backupMessage.value = "";
+  restoreError.value = "";
   startBackupTask("restore");
   try {
-    const result = await bridge.restoreBackup(path);
+    const result = restoreNeedsPassword.value
+      ? await bridge.restoreBackup(path, restorePassword.value)
+      : await bridge.restoreBackup(path);
     backupMessage.value = restoreSummary(result);
     restorePath.value = null;
     await store.refresh();
-  } catch (error) { store.setError(error); }
-  finally {
+  } catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    if (code === "BACKUP_PASSWORD_REQUIRED" || code === "BACKUP_PASSWORD_WRONG") {
+      // Keep the dialog open with the field it needs: closing it would make the
+      // reader find the same archive again just to retype one word.
+      restoreNeedsPassword.value = true;
+      restoreError.value = code === "BACKUP_PASSWORD_WRONG"
+        ? t("备份密码不正确，请重试")
+        : t("这个备份已加密，请输入密码");
+    } else {
+      store.setError(error);
+    }
+  } finally {
     // Even a partial restore can change configuration.
     settingsLoaded.value = false;
     await openSettings();
@@ -6126,7 +6301,7 @@ async function translateText() {
         <button v-else class="icon-button" :title="t('关闭')" :aria-label="t('关闭提示')" @click="store.dismissError()"><X :size="18" /></button>
       </div>
 
-      <div class="content" ref="contentEl">
+      <div class="content" ref="contentEl" :class="{ 'content--fixed': ['favorites', 'transfers', 'history', 'devices', 'ai', 'chat'].includes(tab) }">
         <form v-if="state.status?.health === 'locked'" class="unlock" @submit.prevent="unlock">
           <LockKeyhole :size="34" /><h2>{{ t("解锁 ClipSync") }}</h2>
           <label for="password">{{ t("加密密码") }}</label>
@@ -6149,11 +6324,13 @@ async function translateText() {
           @companion-page="openPage('companion')" @internet-page="openPage('internet')"
           @check-update="checkForUpdate" @settings="openSettings" @ready="onOverviewReady" />
 
-        <HistoryView v-else-if="tab === 'history'" ref="historyView"
+        <div v-else-if="tab === 'history'" class="history-frame">
+        <HistoryView ref="historyView"
           :store="store" :ready="ready" :native="native" :translating="translateItemReading"
 :quick-paste-shortcut="overviewQuickPasteShortcut"
           @menu="historyMenu" @translate="openTranslateItem" @delete="deleteItem = $event"
           @batch-delete="batchDeleteIds = $event" @paste-to-app="pasteToCurrentApp" />
+        </div>
 
         <FavoritesView v-else-if="tab === 'favorites'" ref="favoritesView"
           :store="store.favorites" :devices="state.devices"
@@ -6191,13 +6368,46 @@ async function translateText() {
         </template>
         <section v-else-if="tab === 'settings'" class="settings-panel">
           <div class="settings-layout">
-            <div class="settings-rail">
-            <!-- The legacy Settings window searched itself the same way: over
-                 the text the reader can see, marking which parts of the page
-                 hold it.  The box is the page's rather than the strip's — it is
-                 about all ten cards, and a reader with a query in mind
-                 should not have to guess which one holds it — and it sits above
-                 the strip, which stays put as the card scrolls. -->
+            <!-- The form wraps the navigation as well as the card: the save
+                 actions live in the navigation surface now, and a submit button
+                 outside its form would need a `form=` association to work at
+                 all.  The handlers below see the search box's input too, but the
+                 snapshot comparison ignores it — it is not a setting. -->
+            <form ref="settingsForm" class="settings-form" @submit.prevent="saveSettings"
+              @input="markSettingsEdited" @change="markSettingsEdited"
+              @wheel="guardNumberWheel">
+            <!-- Navigation is two rows over the card, not a rail beside it.
+                 The rail held fourteen cards under four headings; at the
+                 window's minimum height it was taller than the page and had to
+                 be scrolled before anything could be opened.  The first row is
+                 the four groups with the search at its right, the second is the
+                 open group's cards; both stay put while the card scrolls, and
+                 the card itself gets the full width.  Three stacked rows (search
+                 above both) made the navigation taller than the content it was
+                 navigating. -->
+            <div class="settings-toolbar">
+            <div class="settings-navcard">
+            <div class="settings-navline">
+            <!-- The four groups.  They are controls now rather than labels over
+                 the chips: the top row chooses the group, the second row the
+                 card in it, and both are one click from anything.  A group with
+                 an unsaved edit says so while it is closed, because the card's
+                 own dot is not visible from another group. -->
+            <div class="settings-groups" role="group" :aria-label="t('设置分组')">
+              <button v-for="(group, index) in settingsGroups" :key="group.label" type="button"
+                :class="{
+                  active: settingsGroupIndex === index && !settingsSearching,
+                  dimmed: settingsSearching && !settingsGroupMatches(group),
+                }"
+                :aria-pressed="settingsGroupIndex === index && !settingsSearching ? 'true' : 'false'"
+                @click="openSettingsGroup(index)">{{ group.label }}<span
+                  v-if="settingsGroupHasEdits(index)" class="settings-edited" role="img"
+                  :title="t('有未保存的更改')" :aria-label="t('有未保存的更改')"></span></button>
+            </div>
+            <!-- The search shares the group row's line, at its right: it is
+                 about every card, so it does not belong inside a group, and a
+                 row of its own made the navigation taller than the card it
+                 switches. -->
             <div class="settings-search">
               <input ref="settingsSearchInput" v-model="settingsQuery" type="search" :aria-label="t('搜索设置…')" :placeholder="t('搜索设置…')"
                 @keydown.enter.prevent="jumpToSettingsMatch" @keydown.esc="clearSettingsSearch" />
@@ -6206,47 +6416,51 @@ async function translateText() {
                 ? t("{count} 个分区匹配“{query}”", { count: settingsMatchTotal, query: settingsQuery.trim() })
                 : t("没有匹配“{query}”的设置项", { query: settingsQuery.trim() }) }}</p>
             </div>
-            <!-- One row, because a card is one click from the strip rather
-                 than two.  It used to be two rows — four groups, then the open
-                 group's cards — which put every card but a group's first one
-                 behind its tab, and made the group names a second name for a
-                 place the cards already named: 系统 held 软件更新 and 诊断与维护,
-                 and neither of those words was 系统.  The four names are the
-                 table of contents now, set into the strip as labels over the run
-                 of chips they introduce, so the page is ten chips and every one
-                 of them is one click.  `role="group"` carries each name to a
-                 screen reader and the visible label is hidden from it, the way
-                 the sidebar's two groups already work.  The chip's own dot is
-                 also what made the group dot redundant: every card is on screen,
-                 so the dot that says where an unsaved edit is no longer has to
-                 be kept one level up.  See U37. -->
-            <nav class="settings-nav" :aria-label="t('设置分区')">
-              <div v-for="group in settingsGroups" :key="group.label" class="settings-nav-group"
-                role="group" :aria-label="group.label">
-                <p class="settings-nav-label" aria-hidden="true"
-                  :class="{ dimmed: settingsSearching && !settingsGroupMatches(group) }">{{ group.label }}</p>
-                <button v-for="section in group.items" :key="section.id" type="button"
-                  :class="{
-                    active: settingsSection === section.id && !settingsSearching,
-                    'has-match': settingsSearching && !!settingsMatches[section.id],
-                    dimmed: settingsSearching && !settingsMatches[section.id],
-                  }"
-                  :aria-current="settingsSection === section.id && !settingsSearching ? 'true' : undefined"
-                  @click="openSettingsCard(section.id)">{{ section.label }}<span
-                    v-if="settingsSearching && settingsMatches[section.id]"
-                    class="settings-match-count"> · {{ settingsMatches[section.id] }}</span><span
-                    v-if="cardHasEdits(section.id)" class="settings-edited" role="img"
-                    :title="t('有未保存的更改')" :aria-label="t('有未保存的更改')"></span></button>
-              </div>
-            </nav>
             </div>
-            <!-- The rail answers "did I leave an edit on a card I cannot see",
-                 so the form reports every edit as it happens: `input` because a
-                 keystroke is itself the edit, `change` because a select and a
-                 checkbox announce themselves only once they are done. -->
-            <form ref="settingsForm" class="settings-form" @submit.prevent="saveSettings"
-              @input="markSettingsEdited" @change="markSettingsEdited"
-              @wheel="guardNumberWheel">
+            <div class="settings-sections-row">
+            <!-- The open group's cards, or every card while a query is up. -->
+            <div class="settings-sections" role="group" :aria-label="t('设置分区')">
+              <button v-for="section in settingsSectionChips" :key="section.id" type="button"
+                :class="{
+                  active: settingsSection === section.id && !settingsSearching,
+                  'has-match': settingsSearching && !!settingsMatches[section.id],
+                  dimmed: settingsSearching && !settingsMatches[section.id],
+                }"
+                :aria-current="settingsSection === section.id && !settingsSearching ? 'true' : undefined"
+                @click="openSettingsCard(section.id)">{{ section.label }}<span
+                  v-if="settingsSearching && settingsMatches[section.id]"
+                  class="settings-match-count"> · {{ settingsMatches[section.id] }}</span><span
+                  v-if="cardHasEdits(section.id)" class="settings-edited" role="img"
+                  :title="t('有未保存的更改')" :aria-label="t('有未保存的更改')"></span></button>
+            </div>
+            <!-- The save actions belong to the page, not to one card: they sit
+                 with the navigation so they are visible whatever card is open,
+                 and are no longer a sticky bar floating over the card's last
+                 row. -->
+            <div class="settings-save">
+              <button type="button" :disabled="settingsBusy || !settingsLoaded || !settingsDirty" :title="t('放弃未保存的更改，恢复为已保存的设置')" @click="revertSettings">{{ t("撤销") }}</button>
+              <button class="primary" type="submit" formnovalidate :disabled="settingsBusy || !settingsLoaded || passwordBlocked || settingsBlocked"
+                :title="passwordBlockedReason || (settingsBlocked ? t('有字段还不能保存，改好之后才能保存') : undefined)"><Save :size="17" />{{ settingsSaved ? t('已保存') : t('保存设置') }}</button>
+              <span v-if="passwordBlocked" class="settings-save-block" role="status">{{ passwordBlockedReason }}</span>
+              <!-- A field the sidecar would refuse: the box is on one card, the
+                   button is in the navigation, and an invalid field on a card
+                   the reader has walked away from would otherwise hold the save
+                   with nothing on screen saying why. -->
+              <span v-else-if="settingsBlocked" class="settings-save-block" role="status">
+                {{ t("有 {count} 个字段还不能保存", { count: Object.keys(settingsErrors).length }) }}
+                <button type="button" class="settings-save-jump" @click="focusFirstFieldError">{{ t("去修改") }}</button>
+              </span>
+              <span v-if="settingsSaveFailed" class="settings-save-status settings-save-status--failed" role="alert">{{ t("保存失败，更改还没有写入") }}</span>
+              <span v-else-if="settingsDirty" class="settings-save-status" role="status">{{ t("有未保存的更改") }}</span>
+              <span v-else-if="settingsSaved" class="settings-save-status" role="status">{{ settingsSavedTime ? t("所有更改都已保存 · {time}", { time: settingsSavedTime }) : t("所有更改都已保存") }}</span>
+            </div>
+            </div>
+            </div>
+            </div>
+            <!-- The card's rows report every edit as it happens: `input`
+                 because a keystroke is itself the edit, `change` because a
+                 select and a checkbox announce themselves only once they are
+                 done. -->
               <section v-show="showSettingsCard('general')" id="settings-general" class="settings-section">
                 <h2>{{ t("常规") }}</h2>
                 <label class="setting">
@@ -6860,13 +7074,34 @@ async function translateText() {
                   <Loader2 :size="14" class="spinning" />{{ backupProgress }}
                 </p>
                 <div class="setting-actions setting-actions--card">
-                  <button type="button" class="primary" :disabled="!!backupTask" @click="createBackup"><Save :size="17" />{{ t("创建备份") }}</button>
+                  <button type="button" class="primary" :disabled="!!backupTask" @click="askCreateBackup"><Save :size="17" />{{ t("创建备份") }}</button>
                   <button type="button" :disabled="restoreBusy || !!backupTask" @click="restoreBackup">{{ t("选择备份恢复") }}</button>
                   <button type="button" :disabled="!!backupTask" @click="importHistory">{{ t("导入历史") }}</button>
                   <button type="button" :disabled="!!backupTask" @click="exportHistory('json')">{{ t("导出 JSON") }}</button>
                   <button type="button" :disabled="!!backupTask" @click="exportHistory('csv')">{{ t("导出 CSV") }}</button>
                   <button type="button" :disabled="!!backupTask" @click="exportHistory('markdown')">{{ t("导出 Markdown") }}</button>
                 </div>
+                <!-- Scheduled backups (1.4.1).  The card's manual actions are
+                     what a reader does when they remember; this is what happens
+                     when they do not, and the setting lives beside the archives
+                     it produces rather than on the history card. -->
+                <div class="card-sub card-sub--row">
+                  <h3>{{ t("自动备份") }}</h3>
+                  <span class="note">{{ lastAutoBackupLabel }}</span>
+                </div>
+                <label class="setting setting--check">
+                  <span class="setting-control"><input type="checkbox" v-model="settings.auto_backup_enabled"
+                    :aria-label="t('自动备份')" /><span>{{ t("自动备份") }}<span class="note setting-inline-note">{{ t("按下面的间隔自动创建，保存在备份文件夹里；改完按「保存设置」生效") }}</span></span></span>
+                </label>
+                <label class="setting">
+                  <span class="setting-name">{{ t("备份间隔（小时）") }}</span>
+                  <span class="setting-control"><input v-model.number="settings.auto_backup_interval_hours" :aria-label="t('备份间隔（小时）')" type="number" min="1" max="168" step="1" :disabled="!settings.auto_backup_enabled" /><span class="note">{{ t("两次自动备份之间至少间隔多少小时（1–168）") }}</span></span>
+                </label>
+                <label class="setting">
+                  <span class="setting-name">{{ t("保留份数") }}</span>
+                  <span class="setting-control"><input v-model.number="settings.auto_backup_keep" :aria-label="t('保留份数')" type="number" min="1" max="50" step="1" :disabled="!settings.auto_backup_enabled" /><span class="note">{{ t("只保留最新这些份自动备份；手动备份永远不会被自动删除（1–50）") }}</span></span>
+                </label>
+                <p class="note setting-note">{{ t("开启应用加密密码后，自动备份也会用该密码加密（恢复时需要它）；没有设置密码时，自动备份是普通的备份文件。") }}</p>
                 <div class="setting-actions setting-actions--card">
                   <button type="button" @click="openDataFolder('data')"><FolderOpen :size="17" />{{ t("打开数据文件夹") }}</button>
                   <button type="button" @click="openDataFolder('backups')"><FolderOpen :size="17" />{{ t("打开备份文件夹") }}</button>
@@ -6881,7 +7116,7 @@ async function translateText() {
                 </div>
                 <ul v-if="backups.length" class="setting-block backup-list"><li v-for="item in backups" :key="String(item.path)">
                   <span class="backup-name">{{ item.filename || item.path }}</span>
-                  <span class="note">{{ backupMeta(item) }}</span>
+                  <span class="note">{{ backupMeta(item) }} · {{ item.kind === 'auto' ? t('自动') : t('手动') }}<template v-if="item.encrypted"> · {{ t("已加密") }}</template></span>
                   <!-- One button per row would otherwise be one repeated label
                        to a screen reader; the name says which backup this one
                        restores. -->
@@ -7026,34 +7261,21 @@ async function translateText() {
                 <AboutPanel :version="state.status ? state.status.version : ''" :shortcuts="shortcutRows"
                   :message="aboutMessage" :busy="aboutBusy" @open-link="openAboutLink" />
               </section>
-              <div class="settings-save">
-                <button type="button" :disabled="settingsBusy || !settingsLoaded || !settingsDirty" :title="t('放弃未保存的更改，恢复为已保存的设置')" @click="revertSettings">{{ t("撤销") }}</button>
-                <button class="primary" type="submit" formnovalidate :disabled="settingsBusy || !settingsLoaded || passwordBlocked || settingsBlocked"
-                  :title="passwordBlockedReason || (settingsBlocked ? t('有字段还不能保存，改好之后才能保存') : undefined)"><Save :size="17" />{{ settingsSaved ? t('已保存') : t('保存设置') }}</button>
-                <span v-if="passwordBlocked" class="settings-save-block" role="status">{{ passwordBlockedReason }}</span>
-                <!-- A field the sidecar would refuse, said at the foot of the
-                     page as well as under the box: the box is on one card, the
-                     button is under all of them, and an invalid field on a card
-                     the reader has walked away from would otherwise hold the
-                     save with nothing on screen saying why. -->
-                <span v-else-if="settingsBlocked" class="settings-save-block" role="status">
-                  {{ t("有 {count} 个字段还不能保存", { count: Object.keys(settingsErrors).length }) }}
-                  <button type="button" class="settings-save-jump" @click="focusFirstFieldError">{{ t("去修改") }}</button>
-                </span>
-                <span v-if="settingsSaveFailed" class="settings-save-status settings-save-status--failed" role="alert">{{ t("保存失败，更改还没有写入") }}</span>
-                <span v-else-if="settingsDirty" class="settings-save-status" role="status">{{ t("有未保存的更改") }}</span>
-                <span v-else-if="settingsSaved" class="settings-save-status" role="status">{{ settingsSavedTime ? t("所有更改都已保存 · {time}", { time: settingsSavedTime }) : t("所有更改都已保存") }}</span>
-              </div>
             </form>
           </div>
         </section>
         <section v-else-if="tab === 'companion'" class="settings-panel companion-page">
-            <section class="settings-section companion-panel">
-              <div class="companion-head">
-                <div>
-                  <p class="note">{{ t("手机通过浏览器访问这台电脑。") }}</p>
+            <!-- The service's state and its two jobs live on one toolbar card:
+                 starting or stopping the service, and switching between the
+                 same-network page and the relay page.  The cards below change
+                 with that switch instead of sitting side by side. -->
+            <div class="companion-toolbar">
+              <div class="companion-toolbar-row">
+                <div class="companion-toolbar-title">
+                  <strong>{{ t("手机伴侣") }}</strong>
+                  <span class="note">{{ t("手机通过浏览器访问这台电脑。") }}</span>
                 </div>
-                <div class="companion-head-actions">
+                <div class="companion-toolbar-actions">
                   <span v-if="companion" class="companion-status" :class="{ 'companion-status--on': companion.running }">{{ companion.running ? t("正在运行") : companion.state === 'stopping' ? t("正在停止") : t("已停止") }}</span>
                   <button v-if="companion" type="button" class="companion-power" :class="companion.running ? 'danger' : 'primary'"
                     :disabled="companionBusy || companion.state === 'stopping' || (!companion.running && (!Number.isInteger(companionPort) || companionPort < 1 || companionPort > 65535))"
@@ -7064,11 +7286,19 @@ async function translateText() {
                   <button type="button" class="icon-button" :title="t('刷新服务状态')" :aria-label="t('刷新服务状态')" :disabled="companionBusy" @click="refreshCompanion"><RefreshCw :size="17" /></button>
                 </div>
               </div>
+              <div class="companion-tabs" role="tablist" :aria-label="t('手机伴侣分区')">
+                <button type="button" role="tab" :aria-selected="companionTab === 'local'" :tabindex="companionTab === 'local' ? 0 : -1"
+                  :class="{ active: companionTab === 'local' }" @click="companionTab = 'local'">{{ t("同一网络") }}</button>
+                <button type="button" role="tab" :aria-selected="companionTab === 'remote'" :tabindex="companionTab === 'remote' ? 0 : -1"
+                  :class="{ active: companionTab === 'remote' }" @click="companionTab = 'remote'">{{ t("远程访问") }}<span
+                    v-if="companion && companion.remote.enabled" class="companion-tab-mark" aria-hidden="true"></span></button>
+              </div>
+            </div>
+            <section class="settings-section companion-panel">
               <p v-if="!companion" class="note" role="status">{{ t("正在读取手机服务状态…") }}</p>
               <template v-if="companion">
                 <div class="companion-grid">
-                  <section class="companion-card companion-card--local">
-                    <h3>{{ t("同一网络") }}</h3>
+                  <section v-show="companionTab === 'local'" class="companion-card companion-card--local">
                     <p class="note">{{ t("手机与电脑同一 Wi-Fi 时扫码打开。") }}</p>
                     <label class="setting">
                       <span class="setting-name">{{ t("手机服务端口") }}</span>
@@ -7092,9 +7322,9 @@ async function translateText() {
                       <p v-else class="note companion-qr__hint">{{ t("启动服务后显示二维码") }}</p>
                     </aside>
                   </section>
-                  <section class="companion-card companion-card--remote">
-                    <h3>{{ t("远程访问") }}</h3>
+                  <section v-show="companionTab === 'remote'" class="companion-card companion-card--remote">
                     <p class="note">{{ t("跨网络经中继访问；端到端加密，会经第三方 MQTT。") }}</p>
+                    <p class="note">{{ t("远程访问依赖手机伴侣服务：关闭服务时，远程访问也会一起关闭。") }}</p>
                     <p v-if="companion.remote.enabled" class="companion-status" :class="{ 'companion-status--on': companion.remote.connected }">{{ companion.remote.connected ? t('中继已连接：{broker}', { broker: companion.remote.broker }) : t('中继未连接（会自动重试）') }}<template v-if="companion.remote.phone_online"> · {{ t("手机在线") }}</template><template v-if="companion.remote.last_seen"> · {{ t("最近访问：{time}", { time: remoteLastSeenLabel() }) }}</template></p>
                     <ErrorDetail v-if="companion.remote.error" :code="String(companion.remote.error)" />
                     <p v-if="!companion.running || companion.remote.companion_running === false" class="setting-block setting-block--card">{{ t("手机服务已停止，先在上方启动服务。") }}</p>
@@ -7374,6 +7604,7 @@ async function translateText() {
               <button class="icon-button" :aria-label="t('手动连接')" :title="t('手动连接')" :disabled="busy" @click="openManualConnect"><Link :size="17" /></button>
               <button class="icon-button" :aria-label="t('发现诊断')" :title="t('发现诊断')" :disabled="busy" @click="toggleDiscoveryDiagnostics"><Stethoscope :size="17" /></button>
             </div>
+            <div class="device-body">
 
           <!-- Three questions, one at a time.  Which machines this one knows,
                how a machine that is not on this network becomes one, and the
@@ -7384,27 +7615,6 @@ async function translateText() {
                  listed, layer by layer, in the page where the reader notices it.
                  The full diagnostics card still owns repairs; this one only
                  reports, and its data is the same report. -->
-            <section v-if="discoveryDiagOpen" class="discovery-diag card card--flush" :aria-label="t('发现与配对诊断')">
-              <div class="discovery-diag__head">
-                <h2>{{ t("发现与配对诊断") }}</h2>
-                <button class="icon-button" :aria-label="t('重新检测')" :title="t('重新检测')"
-                  :disabled="diagnosticsBusy" @click="refreshDiagnostics(true)"><RefreshCw :size="16" :class="{ spinning: diagnosticsBusy }" /></button>
-              </div>
-              <p class="note discovery-diag__note">{{ t("只读检查：本机是否在发现、广播、端口是否可达；不会修改设置。") }}</p>
-              <ul v-if="discoveryDiagChecks.length" class="discovery-diag__list">
-                <li v-for="check in discoveryDiagChecks" :key="check.id" class="discovery-diag__row"
-                  :class="`discovery-diag__row--${check.pending ? 'warn' : check.ok ? 'ok' : 'fail'}`">
-                  <span class="discovery-diag__mark" aria-hidden="true">{{ diagnosticGlyph(check.pending ? 'warn' : check.ok ? 'ok' : 'fail') }}</span>
-                  <div class="discovery-diag__copy">
-                    <strong>{{ discoveryDiagLabels[check.id] || check.id }}</strong>
-                    <p>{{ diagnosticsCheckText(check) }}</p>
-                    <p v-if="check.guidance_text || check.guidance" class="note">{{ check.guidance_text || check.guidance }}</p>
-                  </div>
-                  <span class="discovery-diag__verdict">{{ check.pending ? t("检测中") : check.ok ? t("正常") : t("需要处理") }}</span>
-                </li>
-              </ul>
-              <p v-else-if="!diagnosticsBusy" class="note discovery-diag__note">{{ t("暂时无法获取诊断信息") }}</p>
-            </section>
             <!-- No row for this machine.  There was one, at the head of the
                  list, holding the two facts a peer needs in order to pair with
                  *this* one — the name it answers to and the device id the
@@ -7519,34 +7729,29 @@ async function translateText() {
                      See U112. -->
                 <button class="icon-button icon-button--danger" :aria-label="t('全部：移除设备')" :title="t('全部：移除设备')" :disabled="busy" @click="forgetDevice = device"><Trash2 :size="18" /></button>
               </div>
-              <!-- The row's two update buttons, folded into one line that says
-                   what is between the two machines and then offers the one thing
-                   there is to do about it.
-                   They were two identical grey icons pointing opposite ways —
-                   an up arrow and a down arrow, side by side, on the same row,
-                   telling the reader nothing about which one applied to whom —
-                   and they were the two entries that made the row ten wide.  The
-                   direction is now in the sentence, where it cannot be misread,
-                   and the version chip above is what the sentence is read off.
-                   A row that advertises no version gets neither, as before: an
-                   older peer sends none, and "unknown" is not "out of date". -->
-              <p v-if="deviceVersionNote(device)" class="note device-full device-version-note" role="status">
-                <ArrowUpDown :size="14" class="device-version-note__icon" />
-                <span>{{ deviceVersionNote(device) }}</span>
-                <!-- Only when there is something to send.  The sentence says so
-                     when there is not — a dimmed button whose reason lives in a
-                     tooltip is the thing this audit keeps finding. -->
-                <button v-if="device.update_available && device.update_cached"
-                  :disabled="!!updateBusyId || !canDial(device)"
-                  :title="t('把本机的安装包发送给该设备')" @click="offerDeviceUpdate(device)">
-                  <FileUp :size="15" :class="{ spinning: updateBusyId === device.id }" />{{ t("发送更新") }}
-                </button>
-                <button v-else-if="device.update_fetchable" :disabled="!!fetchBusyId || !canDial(device)"
-                  :title="t('从该设备获取新版本安装包并安装')" @click="fetchDeviceUpdate(device)">
-                  <Download :size="15" :class="{ spinning: fetchBusyId === device.id }" />{{ t("获取更新") }}
-                </button>
+              <!-- The version disagreement is a hint only.  The row used to
+                   grow a third line with a 发送更新/获取更新 button on it, which
+                   made the one row that carries a version note noticeably taller
+                   than its neighbours and put an action at the far edge of a
+                   line about text.  What happens next lives in the row's menu,
+                   with the version entry it belongs to; the row keeps the
+                   sentence, because "these two builds disagree" is the fact a
+                   reader needs before opening anything. -->
+              <!-- Two facts about the link, on one line: the build mismatch and
+                   what the last update offer answered.  They used to be two
+                   paragraphs, so every row that had both grew a second line of
+                   muted text under itself for what is one status line. -->
+              <p v-if="deviceVersionNote(device) || updateNotes[device.id]"
+                class="note device-full device-version-note" role="status">
+                <template v-if="deviceVersionNote(device)">
+                  <ArrowUpDown :size="14" class="device-version-note__icon" />
+                  <span>{{ deviceVersionNote(device) }}</span>
+                </template>
+                <template v-if="updateNotes[device.id]">
+                  <span v-if="deviceVersionNote(device)" class="device-note-sep" aria-hidden="true">·</span>
+                  <span class="device-update-note">{{ updateNotes[device.id] }}</span>
+                </template>
               </p>
-              <p v-if="updateNotes[device.id]" class="note device-full" role="status">{{ updateNotes[device.id] }}</p>
               <p v-if="logNotes[device.id]" class="note device-full" role="status">{{ logNotes[device.id] }}</p>
               <!-- The chips under the name.  One word for the device's state —
                    正在同步 / 已连接 / 已配对 / 离线 — and then one chip per fact the
@@ -7687,6 +7892,7 @@ async function translateText() {
                 </span>
               </article>
             </section>
+            </div>
         </section>
         <!-- The AI page is drawn outside the chain above because it is shown
              rather than mounted: `v-show` keeps its state -- an edit in its
@@ -7966,6 +8172,37 @@ async function translateText() {
         <button @click="diagnosticsOpen = false">{{ t("关闭") }}</button>
       </template>
     </AppDialog>
+    <AppDialog ref="discoveryDiagDialog" heading-id="discovery-diag-title" :title='t("发现与配对诊断")' wide
+      @close="discoveryDiagOpen = false" @cancel="discoveryDiagOpen = false">
+      <div class="discovery-dialog">
+        <p class="note">{{ t("只读检查：本机是否在发现、广播、端口是否可达；不会修改设置。") }}</p>
+        <div v-if="discoveryDiagChecks.length" class="discovery-dialog-summary" role="status">
+          <span class="discovery-dialog-chip discovery-dialog-chip--ok">{{ t("正常 {count}", { count: discoveryDiagTally.ok }) }}</span>
+          <span v-if="discoveryDiagTally.pending" class="discovery-dialog-chip discovery-dialog-chip--warn">{{ t("检测中 {count}", { count: discoveryDiagTally.pending }) }}</span>
+          <span v-if="discoveryDiagTally.failed" class="discovery-dialog-chip discovery-dialog-chip--fail">{{ t("需要处理 {count}", { count: discoveryDiagTally.failed }) }}</span>
+        </div>
+        <p v-if="diagnosticsBusy" class="muted" role="status">{{ t("正在检测…") }}</p>
+        <ul v-else-if="discoveryDiagChecks.length" class="discovery-dialog-list">
+          <li v-for="check in discoveryDiagChecks" :key="check.id"
+            :class="`discovery-dialog-row--${check.pending ? 'warn' : check.ok ? 'ok' : 'fail'}`">
+            <span class="discovery-dialog-mark" aria-hidden="true">{{ diagnosticGlyph(check.pending ? 'warn' : check.ok ? 'ok' : 'fail') }}</span>
+            <div class="discovery-dialog-copy">
+              <strong>{{ discoveryDiagLabels[check.id] || check.id }}</strong>
+              <p>{{ diagnosticsCheckText(check) }}</p>
+              <p v-if="check.guidance_text || check.guidance" class="note">{{ check.guidance_text || check.guidance }}</p>
+            </div>
+            <span class="discovery-dialog-verdict">{{ check.pending ? t("检测中") : check.ok ? t("正常") : t("需要处理") }}</span>
+          </li>
+        </ul>
+        <p v-else class="muted">{{ t("暂时无法获取诊断信息") }}</p>
+        <p v-if="diagnosticsCopied" class="note" role="status">{{ diagnosticsCopied }}</p>
+      </div>
+      <template #actions>
+        <button v-if="discoveryDiagChecks.length" type="button" @click="copyDiagnostics"><Copy :size="15" />{{ t("复制诊断结果") }}</button>
+        <button type="button" :disabled="diagnosticsBusy" @click="refreshDiagnostics(true)"><RefreshCw :size="15" :class="{ spinning: diagnosticsBusy }" />{{ t("重新检测") }}</button>
+        <button autofocus @click="discoveryDiagOpen = false">{{ t("关闭") }}</button>
+      </template>
+    </AppDialog>
     <AppDialog ref="restartDialog" heading-id="restart-title" :title="t('重启 ClipSync？')" @close="restartOpen = false" @cancel="restartOpen = false">
       <p>{{ t("应用会退出并自动重新启动，同步会短暂中断。") }}</p>
       <template #actions>
@@ -8021,14 +8258,12 @@ async function translateText() {
         <li>{{ t("会重新生成设备身份：其他设备需要重新配对。") }}</li>
         <li>{{ t("用旧身份加密的剪贴板历史将无法再解密。") }}</li>
       </ul>
-      <!-- Where they go, and a way to take a copy first.  The dialog described
-           the repair to someone whose app will not start: the one thing left to
-           do before pressing it is to keep what is there now.  The suffix is the
-           real one (`<name>.corrupt-<stamp>`), and a copy of the whole directory
-           is worth more than a rename in the same place. -->
-      <p class="note">{{ t("移走的文件留在同一个数据目录里，文件名后缀是 .corrupt- 加时间戳。修复前建议先打开数据文件夹，把整个目录复制一份留档。") }}</p>
+      <!-- The copy is automatic now (backups/pre-repair-<stamp>/), so the
+           dialog's advice is about the case where that copy failed rather than
+           a chore before every repair. -->
+      <p class="note">{{ t("修复前会自动把当前数据文件复制到备份文件夹（pre-repair- 开头的目录），再把这些文件改名移走（文件名后缀是 .corrupt- 加时间戳）。两者都不会删除任何文件。") }}</p>
       <div class="setting-actions">
-        <button type="button" :disabled="state.pending" @click="openDataFolder('data')"><FolderOpen :size="16" />{{ t("先打开数据文件夹留一份") }}</button>
+        <button type="button" :disabled="state.pending" @click="openDataFolder('data')"><FolderOpen :size="16" />{{ t("打开数据文件夹") }}</button>
       </div>
       <template #actions>
         <button autofocus :disabled="state.pending" @click="recoverOpen = false">{{ t("取消") }}</button><button class="danger" :disabled="state.pending" @click="confirmRecover">{{ state.pending ? t('正在修复') : t('确认修复') }}</button></template>
@@ -8036,8 +8271,36 @@ async function translateText() {
     <AppDialog ref="restoreDialog" heading-id="restore-title" :title='t("确认恢复备份？")' @close="restorePath = null" :prevent-cancel="restoreBusy" @cancel="onRestoreCancel">
       <p>{{ restorePath }}</p>
       <p>{{ t("此操作会修改当前数据。恢复过程中请勿退出应用。") }}</p>
+      <label v-if="restoreNeedsPassword" class="setting">
+        <span class="setting-name">{{ t("备份密码") }}</span>
+        <span class="setting-control"><input v-model="restorePassword" type="password" autocomplete="off"
+          :aria-label="t('备份密码')" :disabled="restoreBusy" @keyup.enter="confirmRestoreBackup" />
+          <span class="note">{{ t("这个备份已加密。忘记密码将无法恢复；密码不会被保存。") }}</span></span>
+      </label>
+      <p v-if="restoreError" class="modal-error small" role="alert">{{ restoreError }}</p>
       <template #actions>
         <button autofocus :disabled="restoreBusy" @click="restorePath = null">{{ t("取消") }}</button><button class="danger" :disabled="restoreBusy || !restorePath" @click="confirmRestoreBackup">{{ restoreBusy ? t('正在恢复') : t('确认恢复') }}</button></template>
+    </AppDialog>
+    <AppDialog ref="createBackupDialog" heading-id="create-backup-title" :title='t("创建备份")' @close="createBackupOpen = false" :prevent-cancel="!!backupTask" @cancel="createBackupOpen = false">
+      <p>{{ t("备份包含设置、剪贴板历史和收藏夹，保存在数据文件夹的 backups 目录。") }}</p>
+      <label class="setting setting--check">
+        <span class="setting-control"><input type="checkbox" v-model="createBackupUsePassword" :aria-label="t('为这个备份设置密码')" />
+          <span>{{ t("为这个备份设置密码") }}<span class="note setting-inline-note">{{ t("加密后文件为 .csbak，恢复时必须输入密码；忘记密码将无法恢复。") }}</span></span></span>
+      </label>
+      <template v-if="createBackupUsePassword">
+        <label class="setting">
+          <span class="setting-name">{{ t("备份密码") }}</span>
+          <span class="setting-control"><input v-model="createBackupPassword" type="password" autocomplete="new-password" :aria-label="t('备份密码')" /></span>
+        </label>
+        <label class="setting">
+          <span class="setting-name">{{ t("确认备份密码") }}</span>
+          <span class="setting-control"><input v-model="createBackupPasswordConfirm" type="password" autocomplete="new-password" :aria-label="t('确认备份密码')" @keyup.enter="confirmCreateBackup" /></span>
+        </label>
+        <p v-if="createBackupPasswordWeak" class="note">{{ t("密码较短，建议至少 8 个字符；密码不会被保存，忘记后无法找回。") }}</p>
+      </template>
+      <p v-if="createBackupPasswordProblem" class="modal-error small" role="alert">{{ createBackupPasswordProblem }}</p>
+      <template #actions>
+        <button autofocus :disabled="!!backupTask" @click="createBackupOpen = false">{{ t("取消") }}</button><button class="primary" :disabled="!!backupTask || !!createBackupPasswordProblem" @click="confirmCreateBackup">{{ t("创建备份") }}</button></template>
     </AppDialog>
     <AppDialog ref="companionRotateDialog" heading-id="companion-rotate-title" :title="t('更换手机访问令牌？')" @close="companionRotatePending = false" @cancel="companionRotatePending = false">
       <p>{{ t("旧访问链接将失效，手机需要使用新地址重新连接。") }}</p>

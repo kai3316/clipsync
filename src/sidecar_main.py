@@ -38,10 +38,22 @@ def _recover() -> int:
     carry the request.  Emits one frame and exits: `fatal` when the pass itself
     failed, otherwise `recovered` with one entry per artifact that moved — an
     empty list meaning the directory was already usable.
+
+    Before anything is renamed, the directory's stores are copied verbatim into
+    ``backups/pre-repair-<stamp>/`` so the originals survive a user cleaning up
+    the ``.corrupt-*`` files.  The snapshot is reported alongside the moved
+    artifacts; a failure to copy does not stop the repair (see
+    ``snapshot_before_repair``).
     """
-    from internal.data.recovery import quarantine
+    from internal.data.recovery import inspect, quarantine, snapshot_before_repair
 
     try:
+        findings = inspect()
+        snapshot = (
+            snapshot_before_repair(findings=findings)
+            if findings
+            else {"path": None, "files": 0, "error": None}
+        )
         items = quarantine()
     except Exception:
         logging.error("Data recovery failed", exc_info=True)
@@ -51,7 +63,9 @@ def _recover() -> int:
             "retryable": False,
         })
         return 2
-    sys.stdout.buffer.write(encode_frame({"type": "recovered", "items": items}))
+    sys.stdout.buffer.write(
+        encode_frame({"type": "recovered", "items": items, "snapshot": snapshot})
+    )
     sys.stdout.buffer.flush()
     return 0
 
@@ -86,7 +100,9 @@ def main(argv=None) -> int:
         # Leaving it running made this mode's promise false, and left an HTTPS
         # request in flight over the process's exit.
         app = SidecarApplication(
-            runtime_factory=runtime_factory, update_checks=not args.history_only
+            runtime_factory=runtime_factory,
+            update_checks=not args.history_only,
+            auto_backups=not args.history_only,
         )
         app.lifecycle.start()
         # The file handler is opened before the config exists -- startup failures

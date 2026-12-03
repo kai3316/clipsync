@@ -11,7 +11,6 @@ import { useDialog } from "../lib/use-dialog";
 import ErrorDetail from "./ErrorDetail.vue";
 import EmptyState from "./EmptyState.vue";
 import AppDialog from "./AppDialog.vue";
-import { tabKeydown } from "../lib/tabs";
 import { SEARCH_DEBOUNCE_MS } from "../lib/search-box";
 import { previewText, shortTime } from "../i18n/format";
 
@@ -104,31 +103,12 @@ async function syncTo(device: Device) {
   }
 }
 
-/* ── The page's two jobs ─────────────────────────────────────────────── */
+/* ── The editor ──────────────────────────────────────────────────────── */
 
-/** Which one is on screen: the library, or the editor opened out of it.
- *
- * The page used to be a single grid of three columns — the groups rail, the
- * list, and the editor beside them — and below about 1400px all three were
- * squeezed: the rail took its 200px, the editor its 260, and the list got what
- * was left.  The editor is the one of the three that is a place of its own
- * rather than a way of reading the library, so it is the one that moved to a
- * tab, where it gets the width of the page.
- *
- * The tab does not follow `state.editorOpen`: an editor can be left open with
- * an unsaved draft, and the page opens on the library every time so that the
- * strip always starts where the reader left the list. */
-type FavoritesTab = "browse" | "edit";
-const tab = ref<FavoritesTab>("browse");
-/** The strip's ids, for the arrow keys: the labels are translated, the ids are
- *  not, and a tab's position is a fact about the strip rather than about the
- *  language it is read in. */
-const FAVORITES_TABS: readonly FavoritesTab[] = ["browse", "edit"];
-const sections = computed<Array<{ id: FavoritesTab; label: string }>>(() => [
-  { id: "browse", label: t("收藏列表") },
-  { id: "edit", label: t("编辑器") },
-]);
-
+/** The editor is a dialog opened out of the toolbar or a row's pencil, not a
+ * tab of the page.  It is a place of its own, and as a tab it cost the library
+ * its whole width whenever it was open; as a dialog the list stays behind it. */
+const editorDialog = ref<HTMLDialogElement | null>(null);
 const deleting = ref<FavoriteSummary | null>(null);
 const deleteDialog = ref<HTMLDialogElement | null>(null);
 const discardDialog = ref<HTMLDialogElement | null>(null);
@@ -138,19 +118,20 @@ function navigateEditor(action: () => void) {
   if (state.dirty) { nextEditor.value = action; discardDialog.value?.showModal(); }
   else action();
 }
-/** Open, create or close the editor, and follow it to its tab.
- *
- * Every control that touches the editor goes through here, because the editor
- * is on the other tab: a row's 铅笔 that filled in a form the reader cannot see
- * would read as a button that did nothing.  The switch is inside the action
- * rather than beside it so that it happens when the action does — a dirty
- * draft puts the discard dialog in between, and answering it with 继续编辑 must
- * leave the reader where they were. */
+/** Open, create or close the editor dialog. */
 function editHere(action: () => void) {
-  navigateEditor(() => { action(); tab.value = "edit"; });
+  navigateEditor(() => {
+    action();
+    nextTick(() => {
+      if (state.editorOpen && !editorDialog.value?.open) editorDialog.value?.showModal();
+    });
+  });
 }
 function closeEditor() {
-  navigateEditor(() => { props.store.close(); tab.value = "browse"; });
+  navigateEditor(() => {
+    props.store.close();
+    editorDialog.value?.close();
+  });
 }
 function discard() {
   const action = nextEditor.value;
@@ -158,6 +139,11 @@ function discard() {
   discardDialog.value?.close();
   action?.();
 }
+// A row deleted elsewhere (or a group removed) closes the editor in the store;
+// the dialog has to follow, or it would stay open on nothing.
+watch(() => state.editorOpen, (open) => {
+  if (!open && editorDialog.value?.open) editorDialog.value.close();
+});
 
 /* ── The duplicate question ──────────────────────────────────────────── */
 
@@ -464,28 +450,70 @@ function favoriteMenu(event: MouseEvent, item: FavoriteSummary) {
 
 const dragging = ref("");
 const dragOver = ref("");
+const dragOverGroup = ref("");
+let pointerDrag: { id: string; x: number; y: number; started: boolean } | null = null;
 
-function dragStart(event: DragEvent, item: FavoriteSummary) {
-  if (busy.value) { event.preventDefault(); return; }
-  dragging.value = item.id;
-  dragOver.value = "";
-  // Firefox will not start a drag without payload, and the payload is a
-  // courtesy to anything else that accepts a drop.
-  event.dataTransfer?.setData("text/plain", item.id);
-  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+/** Start a pointer-driven reorder from the grip.
+ *
+ * Tauri's window keeps the OS drop target enabled, which means the webview does
+ * not deliver HTML5 drag events on Windows: the grip looked draggable and did
+ * nothing.  A pointer drag is the same gesture without that dependency. */
+function pointerDragStart(event: PointerEvent, item: FavoriteSummary) {
+  if (busy.value || event.button !== 0 || state.selecting) return;
+  pointerDrag = { id: item.id, x: event.clientX, y: event.clientY, started: false };
+  event.preventDefault();
+  window.addEventListener("pointermove", pointerDragMove);
+  window.addEventListener("pointerup", pointerDragEnd);
+  window.addEventListener("pointercancel", pointerDragCancel);
 }
-function dragOverRow(item: FavoriteSummary) {
-  if (dragging.value && dragging.value !== item.id) dragOver.value = item.id;
+function pointerDragMove(event: PointerEvent) {
+  const drag = pointerDrag;
+  if (!drag) return;
+  if (!drag.started) {
+    if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+    drag.started = true;
+    dragging.value = drag.id;
+  }
+  event.preventDefault();
+  const under = document.elementFromPoint(event.clientX, event.clientY);
+  const groupEl = under?.closest<HTMLElement>("[data-favorite-group]");
+  if (groupEl) {
+    dragOver.value = "";
+    dragOverGroup.value = groupEl.dataset.favoriteGroup || "";
+    return;
+  }
+  dragOverGroup.value = "";
+  const row = under?.closest<HTMLElement>(".favorite-row");
+  const id = row?.dataset.favoriteId || "";
+  dragOver.value = id && id !== drag.id ? id : "";
 }
-function dragEnd() {
+async function pointerDragEnd(event: PointerEvent) {
+  const drag = pointerDrag;
+  const under = document.elementFromPoint(event.clientX, event.clientY);
+  const groupEl = under?.closest<HTMLElement>("[data-favorite-group]");
+  const target = under?.closest<HTMLElement>(".favorite-row");
+  const targetId = target?.dataset.favoriteId || "";
+  pointerDragCleanup();
+  if (!drag?.started) return;
+  if (groupEl) {
+    await report(await props.store.moveToGroup(drag.id, groupEl.dataset.favoriteGroup || ""));
+    return;
+  }
+  if (targetId && targetId !== drag.id) {
+    await report(await props.store.reorder(drag.id, targetId));
+  }
+}
+function pointerDragCancel() {
+  pointerDragCleanup();
+}
+function pointerDragCleanup() {
+  pointerDrag = null;
   dragging.value = "";
   dragOver.value = "";
-}
-async function drop(item: FavoriteSummary) {
-  const from = dragging.value;
-  dragEnd();
-  if (!from || from === item.id) return;
-  await report(await props.store.reorder(from, item.id));
+  dragOverGroup.value = "";
+  window.removeEventListener("pointermove", pointerDragMove);
+  window.removeEventListener("pointerup", pointerDragEnd);
+  window.removeEventListener("pointercancel", pointerDragCancel);
 }
 async function step(index: number, direction: number) {
   await report(await props.store.step(index, direction));
@@ -504,25 +532,7 @@ function report(saved: boolean) {
   <section class="favorites-view" :aria-label="t('收藏库')">
     <div v-if="!enabled" class="empty empty--page"><Star :size="36" /><h2>{{ t("收藏库暂不可用") }}</h2></div>
     <template v-else>
-      <!-- A tablist rather than a row of buttons: the two panels are the same
-           page, and a reader should hear "tab 1 of 2, selected" rather than two
-           unrelated buttons.  The arrows move between them, so the strip is one
-           stop in the tab order. -->
-      <div class="page-tabs" role="tablist" :aria-label="t('收藏页分区')">
-        <button v-for="section in sections" :key="section.id" type="button" role="tab"
-          :id="`favorites-tab-${section.id}`" :data-tab-id="section.id"
-          :aria-selected="tab === section.id" :aria-controls="`favorites-panel-${section.id}`"
-          :tabindex="tab === section.id ? 0 : -1"
-          :class="{ 'page-tab--active': tab === section.id }"
-          :title="section.id === 'edit' && state.dirty ? t('编辑器里有未保存的修改') : undefined"
-          @click="tab = section.id"
-          @keydown="tabKeydown($event, FAVORITES_TABS, tab, (id) => { tab = id as FavoritesTab })">{{ section.label }}<span
-            v-if="section.id === 'edit' && state.dirty" class="page-tab-mark" aria-hidden="true"> *</span></button>
-      </div>
-
-      <!-- Outside the panels: an error can come from either one — a refused
-           group rename lands while the reader is on the library, and a refused
-           save while they are on the editor. -->
+      <!-- Outside the library and the dialog: an error can come from either. -->
       <div v-if="state.error" class="error-band" role="alert">
         <div>
           <strong>{{ state.error.message }}</strong>
@@ -530,7 +540,8 @@ function report(saved: boolean) {
         </div>
       </div>
 
-      <div v-if="tab === 'browse'" class="page-col" role="tabpanel" id="favorites-panel-browse" aria-labelledby="favorites-tab-browse">
+      <div class="page-col">
+        <div class="favorites-topbar">
         <div class="toolbar toolbar--inset favorites-toolbar">
           <label class="search"><Search :size="17" /><input ref="searchInput" :aria-label="t('搜索收藏')" :placeholder="t('搜索收藏')"
             :value="searchText" maxlength="512" :disabled="!props.enabled"
@@ -555,11 +566,42 @@ function report(saved: boolean) {
             <button class="icon-button" :aria-label="t('导入收藏')" :title="t('从 ClipSync 导出的 JSON 文件导入收藏')" :disabled="busy" @click="importNow"><Upload :size="18" /></button>
           </div>
         </div>
-        <!-- The export lands in Downloads (or the data folder when there is
-             none), and the path is the only thing that says where.  Reading it
-             off the screen and retyping it is not a thing anyone can do, so it
-             is one click to the clipboard — the same path, ready to paste into
-             a file dialog or a terminal. -->
+        <!-- The groups are a filter row now, not a column beside the list: the
+             list gets the card's full width, and the group the list is filtered
+             to is one click away on the same surface as its search. -->
+        <div class="favorites-groupbar" role="group" :aria-label="t('收藏分组')">
+          <span class="favorites-groupbar-label">{{ t("收藏分组") }}</span>
+          <div class="group-line" :class="{ active: !state.group }">
+            <button class="group-row" :class="{ active: !state.group }" :disabled="busy" @click="selectGroup('')">
+              <span class="group-name">{{ t("全部分组") }}</span><span class="group-count">{{ state.libraryTotal }}</span>
+            </button>
+          </div>
+          <!-- 重命名 and 删除 were on this row's right-click menu and nowhere
+               else, which is to say nowhere a reader would look for them.  The
+               menu keeps both — the row is still the thing they act on — and
+               the button beside it is the way in that can be seen. -->
+          <div v-for="group in state.groups" :key="group" class="group-line"
+            :class="{ active: state.group === group, 'group-drop': dragOverGroup === group }"
+            :data-favorite-group="group">
+            <button v-if="renaming !== group" class="group-row" :class="{ active: state.group === group }" :disabled="busy"
+              @click="selectGroup(group)" @contextmenu.prevent="groupMenu($event, group)">
+              <span class="group-name">{{ group }}</span>
+              <span class="group-count">{{ state.groupCounts[group] ?? 0 }}</span>
+            </button>
+            <input v-else :ref="setRenameInput" class="group-input" :aria-label="t('重命名分组 {name}', { name: group })"
+              :value="renameValue" maxlength="128" @input="renameValue = ($event.target as HTMLInputElement).value"
+              @keydown.enter="saveRename" @keydown.escape="cancelRename" @blur="saveRename" />
+            <button v-if="renaming !== group" class="group-more" type="button"
+              :aria-label="t('分组操作 {name}', { name: group })" :title="t('重命名或删除分组')"
+              :disabled="busy" @click="groupMenu($event, group)"><MoreHorizontal :size="15" /></button>
+          </div>
+          <input v-if="creating" ref="newGroupInput" class="group-input" :aria-label="t('新分组名称')"
+            :placeholder="t('分组名称')" :value="newGroupName" maxlength="128"
+            @input="newGroupName = ($event.target as HTMLInputElement).value"
+            @keydown.enter="createGroup" @keydown.escape="creating = false" @blur="createGroup" />
+          <button class="icon-button" :aria-label="t('新建分组')" :title="t('新建分组')" :disabled="busy || creating" @click="creating = true; newGroupInputShown()"><FolderPlus :size="16" /></button>
+        </div>
+        </div>
         <div v-if="exported" class="note export-line" role="status">
           <span>{{ t("已导出 {count} 条收藏 → {path}", { count: exported.count, path: exported.filepath }) }}</span>
           <button type="button" class="export-line__copy" :aria-label="exportCopied ? t('已复制路径') : t('复制导出路径')" @click="copyExportPath">
@@ -585,36 +627,6 @@ function report(saved: boolean) {
           <span>{{ importReport }}</span>
         </div>
         <div class="favorites-workspace card card--flush">
-          <aside class="favorites-groups" :aria-label="t('收藏分组')">
-            <div class="list-heading"><span>{{ t("收藏分组") }}</span>
-              <button class="icon-button" :aria-label="t('新建分组')" :title="t('新建分组')" :disabled="busy || creating" @click="creating = true; newGroupInputShown()"><FolderPlus :size="16" /></button></div>
-            <div class="group-line">
-              <button class="group-row" :class="{ active: !state.group }" :disabled="busy" @click="selectGroup('')">
-                <span class="group-name">{{ t("全部分组") }}</span><span class="group-count">{{ state.libraryTotal }}</span>
-              </button>
-            </div>
-            <!-- 重命名 and 删除 were on this row's right-click menu and nowhere
-                 else, which is to say nowhere a reader would look for them.  The
-                 menu keeps both — the row is still the thing they act on — and
-                 the button beside it is the way in that can be seen. -->
-            <div v-for="group in state.groups" :key="group" class="group-line">
-              <button v-if="renaming !== group" class="group-row" :class="{ active: state.group === group }" :disabled="busy"
-                @click="selectGroup(group)" @contextmenu.prevent="groupMenu($event, group)">
-                <span class="group-name">{{ group }}</span>
-                <span class="group-count">{{ state.groupCounts[group] ?? 0 }}</span>
-              </button>
-              <input v-else :ref="setRenameInput" class="group-input" :aria-label="t('重命名分组 {name}', { name: group })"
-                :value="renameValue" maxlength="128" @input="renameValue = ($event.target as HTMLInputElement).value"
-                @keydown.enter="saveRename" @keydown.escape="cancelRename" @blur="saveRename" />
-              <button v-if="renaming !== group" class="group-more" type="button"
-                :aria-label="t('分组操作 {name}', { name: group })" :title="t('重命名或删除分组')"
-                :disabled="busy" @click="groupMenu($event, group)"><MoreHorizontal :size="15" /></button>
-            </div>
-            <input v-if="creating" ref="newGroupInput" class="group-input" :aria-label="t('新分组名称')"
-              :placeholder="t('分组名称')" :value="newGroupName" maxlength="128"
-              @input="newGroupName = ($event.target as HTMLInputElement).value"
-              @keydown.enter="createGroup" @keydown.escape="creating = false" @blur="createGroup" />
-          </aside>
           <section class="favorites-list" :aria-label="t('收藏条目')" :aria-busy="state.loading">
             <!-- Loading and empty are different states that used to share this
                  one box; the loading half gets a sentence and no button, and
@@ -629,9 +641,9 @@ function report(saved: boolean) {
               :action="state.libraryTotal ? t('清除筛选') : t('新建收藏')" :disabled="busy"
               @action="state.libraryTotal ? clearFilters() : editHere(store.create)" />
             <article v-for="(item, index) in state.items" :key="item.id" class="favorite-row"
+              :data-favorite-id="item.id"
               :class="{ selected: state.selectedId === item.id, dragging: dragging === item.id, 'drag-over': dragOver === item.id,
                 picking: state.selecting, picked: state.selected.includes(item.id) }"
-              @dragover.prevent="dragOverRow(item)" @drop.prevent="drop(item)" @dragend="dragEnd"
               @contextmenu.prevent="favoriteMenu($event, item)"
               @click="state.selecting && props.store.toggleSelect(item.id)">
               <!-- In selection mode the handle gives its place to the tick, and
@@ -643,8 +655,8 @@ function report(saved: boolean) {
                   :aria-label="t('选择 {title}', { title: favoriteTitle(item) })"
                   @click.stop @change="props.store.toggleSelect(item.id)" />
               </label>
-              <span v-else class="drag-handle" :draggable="!busy" :aria-hidden="true"
-                @dragstart="dragStart($event, item)" @dragend="dragEnd"><GripVertical :size="15" /></span>
+              <span v-else class="drag-handle" :draggable="false" :aria-hidden="true"
+                @pointerdown="pointerDragStart($event, item)"><GripVertical :size="15" /></span>
               <img v-if="item.image" class="favorite-thumb" :src="item.image" alt="" loading="lazy" />
               <span v-else-if="isImageFavorite(item)" class="favorite-thumb favorite-thumb--empty" aria-hidden="true">🖼</span>
               <div class="favorite-summary"><span class="favorite-row-title">{{ favoriteTitle(item) }}</span><p v-if="!isImageFavorite(item)">{{ previewText(item.preview) }}</p>
@@ -673,12 +685,10 @@ function report(saved: boolean) {
         </div>
       </div>
 
-      <div v-else class="page-col" role="tabpanel" id="favorites-panel-edit" aria-labelledby="favorites-tab-edit">
-        <!-- `save()` rather than `save`: the handler's argument would otherwise
-             be the submit event, which is truthy, which is `force` — every
-             form submit would skip the duplicate check. -->
-        <form v-if="state.editorOpen" class="favorite-editor settings-section" :aria-label="t('收藏编辑器')" :aria-busy="state.detailLoading || state.pending" @submit.prevent="store.save()">
-          <div class="editor-heading card-head"><h2>{{ state.selectedId ? t('编辑收藏') : t('新建收藏') }}{{ state.dirty ? ' *' : '' }}</h2>
+      <dialog ref="editorDialog" class="modal favorite-editor-dialog"
+        aria-labelledby="favorite-editor-title" @cancel.prevent="closeEditor">
+        <form v-if="state.editorOpen" class="favorite-editor" :aria-label="t('收藏编辑器')" :aria-busy="state.detailLoading || state.pending" @submit.prevent="store.save()">
+          <div class="editor-heading card-head"><h2 id="favorite-editor-title">{{ state.selectedId ? t('编辑收藏') : t('新建收藏') }}{{ state.dirty ? ' *' : '' }}</h2>
             <button class="icon-button" type="button" :aria-label="t('关闭收藏编辑器')" :title="t('关闭编辑器')" :disabled="busy" @click="closeEditor"><X :size="18" /></button></div>
           <p v-if="state.detailLoading" role="status">{{ t("正在读取完整内容") }}</p>
           <p v-if="state.stale" role="status">{{ t("收藏已在其他位置更新。") }}</p>
@@ -723,13 +733,7 @@ function report(saved: boolean) {
             <button class="primary" type="submit" :disabled="!state.dirty"><Save :size="17" />{{ state.pending ? t('正在保存') : t('保存') }}</button>
           </fieldset>
         </form>
-        <div v-else class="empty">
-          <Pencil :size="30" />
-          <h2>{{ t("没有正在编辑的收藏") }}</h2>
-          <p class="note">{{ t("在收藏列表里点一条右边的铅笔来编辑它，或者在这里新建一条。") }}</p>
-          <button :disabled="busy" @click="editHere(store.create)"><Plus :size="18" />{{ t("新建收藏") }}</button>
-        </div>
-      </div>
+      </dialog>
     </template>
     <!-- Where the library goes.  A paired device is named here rather than
          assumed, and an offline one is kept on the list with its state so the

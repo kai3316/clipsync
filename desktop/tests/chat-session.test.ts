@@ -14,7 +14,7 @@ vi.mock("../src/api/bridge", () => ({
     // rail — is not in the list these cases count rows in.
     companionRemoteStatus: vi.fn().mockResolvedValue({ enabled: false, token_set: false }),
     openChatFile: vi.fn(), revealChatFile: vi.fn(), markChatRead: vi.fn(),
-    deleteChatMessage: vi.fn(),
+    deleteChatMessage: vi.fn(), closeChat: vi.fn(),
     setChatMuted: vi.fn(), inviteChat: vi.fn(), sendChatText: vi.fn(),
     sendChatTyping: vi.fn().mockResolvedValue({ ok: true }),
   },
@@ -44,6 +44,34 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); closeContextMenu(); });
 
 describe("a conversation that has ended", () => {
+  it("does not reopen the conversation the reader just closed", async () => {
+    // The poll opens the first conversation when none is selected, which is
+    // right on arrival and wrong right after the X: the pane came back a second
+    // and a half later.
+    const live = { ...session, status: "active", online: true };
+    vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [live] } as any);
+    vi.mocked(bridge.closeChat).mockResolvedValue({ ok: true } as any);
+    wrapper = mount(ChatView);
+    await flushPromises();
+    expect(wrapper.find(".chat-conversation").exists()).toBe(true);
+    await wrapper.get('[aria-label="关闭会话"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".chat-conversation").exists()).toBe(false);
+  });
+
+  it("dismisses a session that is already closed instead of reporting it unclosed", async () => {
+    // The X on a closed conversation has nothing left to close on the host:
+    // asking anyway came back false and showed "会话未关闭" for a pane whose
+    // own band already said the session was over.
+    vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [session] } as any);
+    wrapper = mount(ChatView);
+    await flushPromises();
+    await wrapper.get('[aria-label="关闭会话"]').trigger("click");
+    await flushPromises();
+    expect(bridge.closeChat).not.toHaveBeenCalled();
+    expect(wrapper.find(".chat-conversation").exists()).toBe(false);
+  });
+
   it("says why there is nothing to type into, and offers the way back in", async () => {
     // The composer is not rendered for a closed session, and it used to be
     // absent with no word about why: the reader was left with a transcript

@@ -12,6 +12,7 @@ vi.mock("../src/api/bridge", () => ({
     phoneChatSend: vi.fn(),
     phoneChatRead: vi.fn().mockResolvedValue({ ok: true }),
     companionRemoteStatus: vi.fn().mockResolvedValue({ enabled: true, token_set: true }),
+    companionStatus: vi.fn().mockResolvedValue({ enabled: true, running: false }),
   },
 }));
 
@@ -29,6 +30,7 @@ beforeEach(() => {
   } as any);
   vi.mocked(bridge.phoneChatSend).mockResolvedValue({ ok: true } as any);
   vi.mocked(bridge.companionRemoteStatus).mockResolvedValue({ enabled: true, token_set: true } as any);
+  vi.mocked(bridge.companionStatus).mockResolvedValue({ enabled: true, running: false } as any);
 });
 afterEach(() => { wrapper?.unmount(); });
 
@@ -50,6 +52,19 @@ describe("the phone conversation merged into nearby chat", () => {
     await flushPromises();
     expect(wrapper.find(".phone-chat-row").exists()).toBe(false);
     expect(bridge.phoneChatList).not.toHaveBeenCalled();
+  });
+
+  it("shows the phone conversation with the local service even when remote access is off", async () => {
+    // The phone's messages go through the companion's local HTTP store; the
+    // relay is only how it gets there from another network.  With the service
+    // running on the same Wi-Fi, hiding the contact lost every message the
+    // phone sent.
+    vi.mocked(bridge.companionRemoteStatus).mockResolvedValue({ enabled: false } as any);
+    vi.mocked(bridge.companionStatus).mockResolvedValue({ enabled: true, running: true } as any);
+    wrapper = mount(ChatView);
+    await flushPromises();
+    expect(wrapper.find(".phone-chat-row").exists()).toBe(true);
+    expect(bridge.phoneChatList).toHaveBeenCalled();
   });
 
   it("sends through phone_chat, not through the peer chat transport", async () => {

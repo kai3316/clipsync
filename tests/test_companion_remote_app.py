@@ -231,6 +231,29 @@ def test_the_remote_status_says_whether_the_companion_behind_it_is_running():
     assert app.companion_remote_status()["companion_running"] is True
 
 
+def test_a_stopped_companion_cannot_leave_remote_access_on(monkeypatch):
+    """A config written by an older build can hold "remote on" with the service off.
+
+    Nothing can serve remote access there, so startup puts the two back in
+    agreement and saves it instead of drawing an enabled switch over a tunnel
+    that is not there.
+    """
+    app = application()
+    app.companion = None
+    app.runtime = object()
+    app.config.web_enabled = False
+    app.config.companion_remote_enabled = True
+    saved = []
+    monkeypatch.setattr(
+        bootstrap, "save", lambda cfg, encryption: saved.append(cfg.companion_remote_enabled)
+    )
+
+    app._start_companion()
+
+    assert app.config.companion_remote_enabled is False
+    assert saved == [False]
+
+
 def test_stopping_the_companion_keeps_the_remote_tunnel_for_a_useful_answer():
     """The phone should reach the tunnel and be told what is wrong.
 

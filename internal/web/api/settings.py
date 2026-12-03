@@ -80,6 +80,11 @@ _SAFE_FIELDS = {
     "web_history_limit",
     "history_max_entries",
     "history_max_age_days",
+    # Scheduled backups (1.4.1): the switch, the cadence and the retention.
+    # Read live by the background service on each tick.
+    "auto_backup_enabled",
+    "auto_backup_interval_hours",
+    "auto_backup_keep",
     "file_receive_dir",
     "sync_debounce",
     "clipboard_poll_interval",
@@ -253,6 +258,11 @@ _MUTABLE_FIELDS = {
     "web_history_limit",
     "history_max_entries",
     "history_max_age_days",
+    # Scheduled backups (1.4.1): the switch, the cadence and the retention.
+    # Read live by the background service on each tick.
+    "auto_backup_enabled",
+    "auto_backup_interval_hours",
+    "auto_backup_keep",
     "file_receive_dir",
     "sync_debounce",
     "clipboard_poll_interval",
@@ -950,22 +960,41 @@ def import_data(body, cfg, history):
 # ---------------------------------------------------------------------------
 
 
-def create_backup_api(cfg, history):
-    """Create a full backup zip and return its path."""
+def create_backup_api(cfg, history, body=None):
+    """Create a full backup and return its path.
+
+    Request body may carry ``{"password": "..."}``; a non-empty password writes
+    the encrypted ``.csbak`` container instead of a plaintext zip.  The password
+    is used and forgotten, never stored.
+    """
+    password = ""
+    if body:
+        try:
+            raw = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {"ok": False, "error": "invalid json"}, 400
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "invalid json"}, 400
+        password = data.get("password", "")
+        if not isinstance(password, str) or len(password) > 1024:
+            return {"ok": False, "error": "invalid password"}, 400
     try:
         from internal.data.backup import create_backup
 
-        path = create_backup(cfg, history)
-        return {"ok": True, "backup_path": path}, 200
+        path = create_backup(cfg, history, password=password)
+        return {"ok": True, "backup_path": path, "encrypted": bool(password)}, 200
     except Exception as exc:
         logger.exception("Backup creation failed")
         return {"ok": False, "error": str(exc)}, 500
 
 
 def restore_backup_api(body, cfg, history):
-    """Restore from a backup zip file.
+    """Restore from a backup file.
 
-    Request body: {"backup_path": "/path/to/backup.zip"}
+    Request body: {"backup_path": "/path/to/backup.zip", "password": "..."}
     Creates a pre-restore backup of the current state first (a safety net so
     the user can undo a restore), then restores.  Returns a summary of
     restored items plus the pre-restore backup path.
@@ -983,6 +1012,9 @@ def restore_backup_api(body, cfg, history):
     backup_path = requested_path.strip()
     if not backup_path:
         return {"ok": False, "error": "missing backup_path"}, 400
+    password = data.get("password", "")
+    if not isinstance(password, str) or len(password) > 1024:
+        return {"ok": False, "error": "invalid password"}, 400
 
     from internal.config.config import _config_dir
     from internal.web.api.security import confine_path
@@ -1005,7 +1037,11 @@ def restore_backup_api(body, cfg, history):
         pre_restore_backup = None
 
     try:
-        from internal.data.backup import restore_backup
+        from internal.data.backup import (
+            BackupPasswordRequiredError,
+            BackupPasswordWrongError,
+            restore_backup,
+        )
 
         # Persistence is part of the restore transaction: backup.py stages the
         # Config, saves it before publishing it, and compensates history and
@@ -1016,6 +1052,7 @@ def restore_backup_api(body, cfg, history):
             cfg,
             history,
             persist_config=_persist_preserving_at_rest_private_key,
+            password=password,
         )
         if summary.get("errors"):
             failed = ", ".join(summary["errors"])
@@ -1032,6 +1069,18 @@ def restore_backup_api(body, cfg, history):
             "pre_restore_backup": pre_restore_backup,
             "needs_restart": True,
         }, 200
+    except BackupPasswordRequiredError:
+        return {
+            "ok": False,
+            "code": "BACKUP_PASSWORD_REQUIRED",
+            "error": "This backup is password protected",
+        }, 400
+    except BackupPasswordWrongError:
+        return {
+            "ok": False,
+            "code": "BACKUP_PASSWORD_WRONG",
+            "error": "The backup password is not correct",
+        }, 400
     except FileNotFoundError:
         return {"ok": False, "error": "backup file not found"}, 404
     except ValueError as exc:

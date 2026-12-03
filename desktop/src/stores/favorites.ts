@@ -160,6 +160,20 @@ export function createFavoritesStore(
     return ok;
   }
 
+  /** Move one row into another group, as a drag onto a group does.
+   *
+   * The row's own title, content and position ride along: this is the editor's
+   * save with one field changed, not a new favourite. */
+  async function moveToGroup(id: string, group: string): Promise<boolean> {
+    if (!available() || state.pending) return false;
+    const item = state.items.find((entry) => entry.id === id);
+    if (!item || item.group === group) return false;
+    return mutate(async () => {
+      const { favorite } = await bridge.favorite(id);
+      await bridge.updateFavorite(id, favorite.title, favorite.content, group, favorite.position);
+    });
+  }
+
   /** Move one row a step up or down, for a pointer that cannot drag. */
   function step(index: number, direction: number): Promise<boolean> {
     const item = state.items[index];
@@ -368,7 +382,7 @@ export function createFavoritesStore(
         if (available()) report(t("已复制收藏内容"));
       });
     },
-    reorder, step, createGroup, renameGroup, deleteGroup,
+    reorder, step, moveToGroup, createGroup, renameGroup, deleteGroup,
     async exportAll(format = "markdown") {
       // Export writes a file but changes no stored favourite, so it must not
       // go through mutate() — that would refresh the list for nothing.

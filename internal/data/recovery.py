@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -53,6 +55,25 @@ HISTORY_NAME = "clipboard_history.db"
 # resurrect the very rows a quarantine is supposed to set aside.
 HISTORY_COMPANIONS = ("clipboard_history.db-wal", "clipboard_history.db-shm")
 LEGACY_HISTORY_NAME = "clipboard_history.json"
+
+# A single repair pass renames a handful of files; the snapshot keeps the
+# originals too.  Five is enough to survive a few repair rounds (and the
+# `backups/` folder is the user's to clean), while an unbounded set would let a
+# repeatedly-failing install fill the data directory with copies.
+PRE_REPAIR_DIR_PREFIX = "pre-repair-"
+PRE_REPAIR_KEEP = 5
+# Everything the repair may move, plus the stores it deliberately leaves alone:
+# favourites are not part of a repair, but a snapshot taken *just before* one
+# should hold whatever the directory held then, including the plaintext
+# favourites store a user may later want.
+SNAPSHOT_FILES = (
+    CONFIG_NAME,
+    HISTORY_NAME,
+    *HISTORY_COMPANIONS,
+    LEGACY_HISTORY_NAME,
+    "favorites.db",
+    "favorites.json",
+)
 
 # Reasons, as stable codes: the caller turns them into a sentence in the user's
 # language rather than showing whatever text this module happens to hold.
@@ -309,6 +330,128 @@ def inspect(directory: Path | None = None) -> list[Finding]:
             Finding("history", REASON_HISTORY_IDENTITYLESS, _history_files(directory))
         )
     return findings
+
+
+def _prune_pre_repair_snapshots(backups: Path, keep: int = PRE_REPAIR_KEEP) -> None:
+    """Keep only the newest *keep* pre-repair directories.
+
+    These are the last-resort copies of a damaged directory.  Retention is
+    bounded because a machine that repairs itself repeatedly (a profile that
+    keeps corrupting its config) would otherwise fill the data directory with
+    copies; the newest few are the ones a user reaches for.  Best effort: a
+    failure to remove an old copy is not a reason to fail the repair.
+    """
+    candidates: list[tuple[float, Path]] = []
+    try:
+        children = list(backups.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if not child.is_dir() or not child.name.startswith(PRE_REPAIR_DIR_PREFIX):
+            continue
+        try:
+            candidates.append((child.stat().st_mtime, child))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _stamp, path in candidates[keep:]:
+        try:
+            shutil.rmtree(path)
+            logger.info("Pruned old pre-repair snapshot: %s", path.name)
+        except OSError as exc:
+            logger.warning("Could not prune pre-repair snapshot %s: %s", path.name, exc)
+
+
+def snapshot_before_repair(
+    directory: Path | None = None,
+    findings: list[Finding] | None = None,
+) -> dict:
+    """Copy the data directory's stores aside before a repair renames anything.
+
+    ``quarantine`` moves files rather than deleting them, but the moved copies
+    sit beside the live ones and are routinely cleaned up as junk — which is how
+    a repaired install ends up with no recoverable original at all.  This is a
+    byte-for-byte copy in ``backups/pre-repair-<stamp>/``: no compression (a
+    repair should be quick) and no interpretation of the files (the old
+    identity may be damaged, but the bytes are what a manual rescue needs).
+
+    Never raises: the repair is the way out of a broken install, and a full disk
+    must not leave the user with an app that will not start *and* refuses to
+    set the damage aside.  The returned dict reports what happened so the
+    window can say the snapshot failed instead of silently omitting it.
+    """
+    directory = directory or config_dir()
+    result: dict = {"path": None, "files": 0, "error": None}
+    backups = directory / "backups"
+    target: Path | None = None
+    try:
+        backups.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        target = backups / f"{PRE_REPAIR_DIR_PREFIX}{stamp}"
+        suffix = 1
+        while target.exists():
+            suffix += 1
+            target = backups / f"{PRE_REPAIR_DIR_PREFIX}{stamp}_{suffix}"
+        target.mkdir(parents=False, exist_ok=False)
+
+        copied: list[str] = []
+        failed: list[str] = []
+        for name in SNAPSHOT_FILES:
+            source = directory / name
+            if not source.is_file():
+                continue
+            try:
+                shutil.copy2(source, target / name)
+                with contextlib.suppress(OSError):
+                    os.chmod(target / name, 0o600)
+                copied.append(name)
+            except OSError as exc:
+                logger.warning("Pre-repair snapshot: could not copy %s: %s", name, exc)
+                failed.append(name)
+
+        if not copied:
+            # Nothing existed to preserve (or nothing could be copied): leave no
+            # empty folder that looks like a snapshot.
+            with contextlib.suppress(OSError):
+                shutil.rmtree(target)
+            if failed:
+                result["error"] = "could not copy the data files"
+            return result
+
+        manifest = {
+            "format": 1,
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "findings": [
+                {"artifact": finding.artifact, "reason": finding.reason}
+                for finding in (findings or [])
+            ],
+            "files": copied,
+        }
+        try:
+            (target / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.warning("Pre-repair snapshot: manifest could not be written: %s", exc)
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o700)
+
+        result["path"] = str(target)
+        result["files"] = len(copied)
+        if failed:
+            result["error"] = "some files could not be copied"
+        logger.info(
+            "Pre-repair snapshot written: %s (%d file(s))", target.name, len(copied)
+        )
+    except OSError as exc:
+        logger.warning("Pre-repair snapshot could not be created: %s", exc)
+        result["error"] = "snapshot could not be written"
+        if target is not None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(target)
+    finally:
+        _prune_pre_repair_snapshots(backups)
+    return result
 
 
 def quarantine(directory: Path | None = None) -> list[dict]:

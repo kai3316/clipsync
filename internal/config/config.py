@@ -203,10 +203,24 @@ class Config:
     private_key_pem: str = ""
     certificate_pem: str = ""
     # Advanced settings
-    history_max_entries: int = 500
+    history_max_entries: int = 2000
     # Age-based cleanup for unpinned history entries, in days (dual limit
     # together with history_max_entries).  0 disables age-based cleanup.
     history_max_age_days: float = 0.0
+    # ---- data safety: scheduled backups (1.4.1) ----
+    # Daily archive of config/history/favorites into the data directory's
+    # ``backups/`` folder.  On by default: the failure this exists for —
+    # a damaged identity with no archive to restore from — is exactly the one
+    # a user only discovers after it has happened.  Only automatic backups are
+    # pruned by ``auto_backup_keep``; manual ones are never deleted.
+    auto_backup_enabled: bool = True
+    # Shortest gap between automatic backups, in hours (1..168).  The service
+    # checks periodically and takes a backup when the newest automatic one is
+    # older than this, so a machine that is opened briefly still gets one.
+    auto_backup_interval_hours: int = 24
+    # How many automatic backups to keep.  Pre-repair snapshots and manual
+    # backups have their own, separate retention.
+    auto_backup_keep: int = 7
     file_receive_dir: str = ""
     sync_debounce: float = 0.3
     clipboard_poll_interval: float = 1.0
@@ -892,6 +906,14 @@ FIELD_RULES: dict[str, tuple] = {
     "history_max_entries": ("int", 10, 10000),
     # Retention window in days; 0 disables age-based pruning entirely.
     "history_max_age_days": ("float", 0, 36500),
+    # ---- data safety: scheduled backups (1.4.1) ----
+    "auto_backup_enabled": ("bool",),
+    # One day is the default; the floor is one hour (a test-sized interval that
+    # is still a real backup cadence) and the ceiling is a week.
+    "auto_backup_interval_hours": ("int", 1, 168),
+    # At least one automatic backup must survive; 50 is a typo guard, not a
+    # number anyone needs.
+    "auto_backup_keep": ("int", 1, 50),
     "sync_debounce": ("float", 0.05, 10.0),
     "clipboard_poll_interval": ("float", 0.1, 60.0),
     "max_reconnect_attempts": ("int", 0, 100),

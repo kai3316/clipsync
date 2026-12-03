@@ -609,7 +609,20 @@ onUnmounted(() => {
       <button :disabled="busy || !target" :title="!target ? t('先选择接收设备') : undefined" @click="chooseAndSend('folder')"><FolderUp :size="17" />{{ t("发送文件夹") }}</button>
       <button class="icon-button" :title="t('刷新')" :aria-label="t('刷新传输')" :disabled="busy" @click="refreshNow"><RefreshCw :size="18" /></button>
       <button :disabled="busy || speed.state === 'sending'" @click="speedTest">{{ t("速度测试") }}</button>
+      <!-- The reading belongs to the button that asked for it, on the same
+           line: as a line of its own it was one more strip between the send bar
+           and the cards, and the answer sat away from its question. -->
+      <div class="speed-test" role="status">
+        <span v-if="speed.state === 'sending'">{{ t("测速中 {sent}/{total}", { sent: speed.chunks_sent || 0, total: speed.total_chunks || 0 }) }}</span>
+        <!-- The reading and the word for it, the way the panel put both beside
+             each other.  The word is a chip rather than more text because it is a
+             verdict on the number, not another one. -->
+        <span v-else-if="speedReading && speedReading.mbps !== null">{{ t("速度 {mbps} MB/s", { mbps: speedReading.mbps }) }}<b class="speed-quality" :class="`speed-quality--${speedReading.tone}`">{{ speedReading.label }}</b></span>
+        <span v-else-if="speedReading" class="speed-failed">{{ t("速度测试失败") }}</span>
+        <span v-else>{{ t("点击测试局域网速度") }}</span>
+      </div>
     </div>
+    <div class="transfers-body">
     <!-- What the selected route costs.  An internet-paired device is a real
          target now — the sidecar cuts the chunks to a broker message and the
          receiver accepts them — but it is slower than the same file over the
@@ -646,15 +659,6 @@ onUnmounted(() => {
       <span class="packing-status-label">{{ packingLine }}</span>
     </div>
     <p v-else-if="bulkMessage" class="note bulk-status" role="status">{{ bulkMessage }}</p>
-    <div class="speed-test" role="status">
-      <span v-if="speed.state === 'sending'">{{ t("测速中 {sent}/{total}", { sent: speed.chunks_sent || 0, total: speed.total_chunks || 0 }) }}</span>
-      <!-- The reading and the word for it, the way the panel put both beside
-           each other.  The word is a chip rather than more text because it is a
-           verdict on the number, not another one. -->
-      <span v-else-if="speedReading && speedReading.mbps !== null">{{ t("速度 {mbps} MB/s", { mbps: speedReading.mbps }) }}<b class="speed-quality" :class="`speed-quality--${speedReading.tone}`">{{ speedReading.label }}</b></span>
-      <span v-else-if="speedReading" class="speed-failed">{{ t("速度测试失败") }}</span>
-      <span v-else>{{ t("点击测试局域网速度") }}</span>
-    </div>
     <p v-if="errorLine" role="alert" class="error-band"><span class="error-band-label">{{ errorLine.label }}</span>{{ errorLine.message }}</p>
     <!-- 全部取消 sits on the card it acts on, the way 清除传输历史 sits on the
          history card, rather than in the send bar — which is where the controls
@@ -765,6 +769,7 @@ onUnmounted(() => {
             : t("显示其余 {count} 条", { count: historyHeldBack }) }}
         </button>
       </div>
+    </div>
     </div>
     <!-- The legacy panel asked before clearing (`transfers.clear_title` /
          `transfers.clear_confirm`), and this is a record the user may still want,

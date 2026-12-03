@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Bell, BellOff, Check, ChevronDown, ChevronUp, Clock, Copy, MessageCircle, Paperclip, RefreshCw, Send, Smartphone, Trash2, X } from "@lucide/vue";
+import { Bell, BellOff, Check, ChevronDown, ChevronUp, Clock, Copy, MessageCircle, Paperclip, Plus, RefreshCw, Send, Smartphone, Trash2, X } from "@lucide/vue";
 import { bridge, type PhoneChatMessage } from "../api/bridge";
 import { t } from "../i18n";
 import { systemText } from "../i18n/chat";
@@ -87,9 +87,19 @@ let phoneChatInitialized = false;
 const remoteEnabled = ref(false);
 const remoteTokenSet = ref(false);
 const remoteAvailable = computed(() => remoteEnabled.value && remoteTokenSet.value);
+/** The phone conversation is served by the local companion's HTTP store; the
+ *  relay only carries it over the internet.  With the service running on the
+ *  same Wi-Fi the chat works with remote access off, so that is what decides
+ *  whether the fixed phone contact exists. */
+const companionRunning = ref(false);
+const phoneChatAvailable = computed(() => companionRunning.value || remoteAvailable.value);
 /** Whether nearby devices may send without asking — see `ChatSessionsPage`. */
 const openToAll = ref(true);
 const selectedId = ref("");
+/** Once the reader closes the pane, the poll must not open the same conversation
+ *  again on its next tick: it used to reappear a second and a half later.  Only
+ *  an explicit selection clears this. */
+let suppressAutoOpen = false;
 /** What is being typed, per conversation.
  *
  * One box for every conversation meant that a half-written message followed
@@ -153,7 +163,7 @@ async function scrollToEnd() {
  *  same id and both append the same batch — duplicate bubbles, duplicate keys. */
 let phonePollBusy = false;
 async function loadPhoneChat(notifyNew = false) {
-  if (!remoteAvailable.value || phonePollBusy) return;
+  if (!phoneChatAvailable.value || phonePollBusy) return;
   phonePollBusy = true;
   try {
     const firstLoad = !phoneChatInitialized;
@@ -200,7 +210,7 @@ async function loadPhoneChat(notifyNew = false) {
 }
 
 async function openPhoneConversation() {
-  if (!remoteAvailable.value || busy.value || phoneSending.value) return;
+  if (!phoneChatAvailable.value || busy.value || phoneSending.value) return;
   attachmentError.value = "";
   selectedId.value = PHONE_CHAT_ID;
   // A conversation opens at its end, whichever one was left behind — and the
@@ -325,8 +335,11 @@ function filePercent(entry: ChatEntry) {
 async function refresh(): Promise<boolean> {
   let ok = true;
   try {
-    const [deviceResult, result, remote] = await Promise.all([
-      bridge.chatDevices(), bridge.chatSessions(), bridge.companionRemoteStatus(),
+    const companionCall = typeof bridge.companionStatus === "function"
+      ? bridge.companionStatus().catch(() => null)
+      : Promise.resolve(null);
+    const [deviceResult, result, remote, companion] = await Promise.all([
+      bridge.chatDevices(), bridge.chatSessions(), bridge.companionRemoteStatus(), companionCall,
     ]);
     devices.value = deviceResult.devices || [];
     sessions.value = result.sessions || [];
@@ -344,12 +357,13 @@ async function refresh(): Promise<boolean> {
     }
     remoteEnabled.value = !!remote?.enabled;
     remoteTokenSet.value = !!remote?.token_set;
-    if (!remoteAvailable.value && selectedId.value === PHONE_CHAT_ID) selectedId.value = "";
+    companionRunning.value = !!companion?.running;
+    if (!phoneChatAvailable.value && selectedId.value === PHONE_CHAT_ID) selectedId.value = "";
     await loadPhoneChat(true);
     // A conversation opened by this read has just been read; the line below
     // would ask for the same page a second time, on the one poll the page is
     // least likely to have anything cached for — the cold start.
-    const opened = !selectedId.value && sessions.value.length > 0;
+    const opened = !selectedId.value && sessions.value.length > 0 && !suppressAutoOpen;
     if (opened && !(await select(sessions.value[0]))) ok = false;
     if (selectedId.value === PHONE_CHAT_ID) {
       if (ok) error.value = "";
@@ -579,8 +593,9 @@ async function loadEarlier() {
   await nextTick();
   list.scrollTop += list.scrollHeight - heightBefore;
 }
-async function select(session: ChatSession): Promise<boolean> {
+async function select(session: ChatSession, manual = false): Promise<boolean> {
   if (busy.value || phoneSending.value) return false;
+  if (manual) suppressAutoOpen = false;
   messages.value = [];
   // A conversation opens at its end, whichever one was left behind: the page
   // it starts on is a fresh one, not the one the last conversation had grown
@@ -689,6 +704,22 @@ const stream = computed<StreamRow[]>(() => {
   }
   return rows;
 });
+
+/** Whether an incoming message starts a run and should carry the avatar.
+ *
+ * A run is one sender talking without a break: the same peer, no day or unread
+ * rule between the messages, and less than five minutes apart.  Every bubble in
+ * a run repeating the same letter was a column of avatars saying one thing. */
+function showsMessageAvatar(index: number) {
+  const rows = stream.value;
+  const row = rows[index];
+  if (row?.kind !== "entry" || row.entry.outgoing || row.entry.kind === "system") return false;
+  const previous = rows[index - 1];
+  if (previous?.kind !== "entry") return true;
+  return previous.entry.outgoing !== row.entry.outgoing
+    || previous.entry.kind === "system"
+    || row.entry.ts - previous.entry.ts > 300;
+}
 
 /** Take the reader to the first message they had not seen.
  *
@@ -843,19 +874,70 @@ async function revealFile(entry: ChatEntry) {
  * entry names whichever row was right-clicked, and both land here. */
 async function close(session: ChatSession) {
   if (!session || busy.value) return;
+  // A session that already ended has nothing left to close on the host — the
+  // X is only dismissing the pane.  Calling close on it came back false and
+  // surfaced an "unclosed" error for a conversation that had already said so.
+  if (!["active", "inviting", "invited"].includes(session.status)) {
+    suppressAutoOpen = true;
+    selectedId.value = "";
+    return;
+  }
   busy.value = true;
   try {
     // The conversation is over, so what was being written to it is too: a
     // draft kept for a closed session would still be there if the peer is
     // ever talked to again, under a new session id, and would then come back
     // as text typed minutes or days ago.
-    if (!(await bridge.closeChat(session.session_id)).ok) throw new Error(t("会话未关闭"));
-    setChatDraft(session.session_id, "");
-    await refresh();
+    if (!(await bridge.closeChat(session.session_id)).ok) {
+      // A close can lose a race with the peer closing first.  Read the list
+      // before complaining: a session that is gone or already closed means
+      // the click did what it looked like it would, and the row is the answer.
+      await refresh();
+      const still = sessions.value.find((row) => row.session_id === session.session_id);
+      if (still && ["active", "inviting", "invited"].includes(still.status)) {
+        throw new Error(t("会话未关闭"));
+      }
+    } else {
+      setChatDraft(session.session_id, "");
+      await refresh();
+    }
+    if (selectedId.value === session.session_id) selectedId.value = "";
+    suppressAutoOpen = true;
   }
   catch (reason: any) { error.value = reason?.message || t("关闭会话失败"); }
   finally { busy.value = false; }
 }
+function dismissPhoneConversation() {
+  suppressAutoOpen = true;
+  selectedId.value = "";
+}
+function inviteDevice(device: Device) {
+  closeNewChatMenus();
+  void invite({ peer_id: device.id, peer_name: deviceLabel(device) } as ChatSession);
+}
+/** Close any open "start a chat" menu.  The native `<details>` stays open until
+ *  it is clicked again, so a menu opened over the transcript kept covering it. */
+function closeNewChatMenus(event?: Event) {
+  const target = event?.target;
+  document.querySelectorAll<HTMLDetailsElement>(".chat-new-chat[open]").forEach((details) => {
+    if (!(target instanceof Node) || !details.contains(target)) details.open = false;
+  });
+}
+function closeOtherNewChatMenus(event: MouseEvent) {
+  const own = (event.currentTarget as HTMLElement).closest("details");
+  document.querySelectorAll<HTMLDetailsElement>(".chat-new-chat[open]").forEach((details) => {
+    if (details !== own) details.open = false;
+  });
+}
+function closeAllNewChatMenus() {
+  document.querySelectorAll<HTMLDetailsElement>(".chat-new-chat[open]").forEach((details) => {
+    details.open = false;
+  });
+}
+function onNewChatKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape") closeAllNewChatMenus();
+}
+
 /** Why an attachment did not go, in words that say what to do about it.
  *
  * The one attachment refusal a reader can act on is a file past the app's cap,
@@ -888,6 +970,13 @@ let drainingDrops = false;
 /** The last path segment, for naming a file in an error band. */
 function baseName(path: string) {
   return path.split(/[\\/]/).pop() || path;
+}
+/** One character for a conversation's avatar: the first letter or character of
+ *  the name the row already shows.  Not a picture — this window has no avatar
+ *  source — but a stable mark that separates two conversations at a glance. */
+function avatarText(name: string) {
+  const first = Array.from((name || "").trim())[0];
+  return first ? first.toUpperCase() : "?";
 }
 /**
  * Send dropped files to the conversation on screen, one after another.
@@ -1036,11 +1125,15 @@ function wake() {
 }
 onMounted(() => {
   document.addEventListener("visibilitychange", wake);
+  document.addEventListener("pointerdown", closeNewChatMenus);
+  document.addEventListener("keydown", onNewChatKeydown);
   void refresh();
   timer = setInterval(() => { if (awake) void refresh(); }, 1500);
 });
 onUnmounted(() => {
   document.removeEventListener("visibilitychange", wake);
+  document.removeEventListener("pointerdown", closeNewChatMenus);
+  document.removeEventListener("keydown", onNewChatKeydown);
   if (timer) clearInterval(timer);
   if (typingTimer) clearTimeout(typingTimer);
 });
@@ -1054,17 +1147,18 @@ onUnmounted(() => {
     <!-- The conversations are what this page is for, so they come first; the
          devices that can start a new one are a compact section underneath, not
          the first thing between the reader and the messages. -->
-    <div class="chat-layout card card--flush">
-      <aside class="chat-sessions">
+    <div class="chat-layout">
+      <aside class="chat-sessions" v-if="sessions.length || phoneChatAvailable">
         <div class="chat-heading card-head">
           <h2>{{ t("会话") }}</h2>
           <button class="icon-button" :aria-label="t('刷新聊天')" :title="t('刷新聊天')" @click="refreshNow"><RefreshCw :size="17" /></button>
         </div>
-        <div v-if="remoteAvailable" class="chat-session phone-chat-row"
+        <div class="chat-session-strip">
+        <div v-if="phoneChatAvailable" class="chat-session phone-chat-row"
           :class="{ active: phoneSelected }" data-session-id="__phone__">
           <button type="button" class="chat-session__open"
             :aria-current="phoneSelected ? 'true' : undefined" :disabled="busy || phoneSending" @click="openPhoneConversation">
-            <Smartphone :size="17" />
+            <span class="chat-avatar chat-avatar--phone" aria-hidden="true"><Smartphone :size="15" /></span>
             <span><strong>{{ t("手机对话") }}</strong><small>{{ t("手机") }} · {{ phonePreview }}<template v-if="phoneLastTime"> · {{ phoneLastTime }}</template></small></span>
           </button>
           <b v-if="phoneUnread" class="badge badge--count">{{ phoneUnread }}</b>
@@ -1079,36 +1173,54 @@ onUnmounted(() => {
           :class="{ active: selectedId === session.session_id, 'chat-session--muted': muted.includes(session.peer_id) }"
           @keydown="sessionKeydown($event, session)" @contextmenu.prevent="sessionMenu($event, session)">
           <button type="button" class="chat-session__open" :aria-current="selectedId === session.session_id ? 'true' : undefined" :disabled="busy || phoneSending" @click="select(session)">
-            <MessageCircle :size="17" />
+            <span class="chat-avatar" aria-hidden="true">{{ avatarText(session.peer_name) }}</span>
             <span><strong>{{ session.peer_name }}</strong><small>{{ label(session) }} · {{ session.last_preview || t("暂无消息") }}<template v-if="session.last_activity_ts"> · {{ shortTime(session.last_activity_ts) }}</template></small></span>
           </button>
           <button class="icon-button" :aria-label="muted.includes(session.peer_id) ? t('取消静音') : t('静音')" :title="muted.includes(session.peer_id) ? t('取消静音') : t('静音')" @click.stop="toggleMute(session)"><BellOff v-if="muted.includes(session.peer_id)" :size="14" /><Bell v-else :size="14" /></button>
           <b v-if="session.unread" class="badge badge--count">{{ session.unread }}</b>
         </div>
-        <!-- A conversation starts from a device, and this column holds none:
-             the sentence alone said 暂无聊天会话 and left the way in to be
-             guessed at. -->
-        <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取会话…')" />
-        <EmptyState v-else-if="!sessions.length && !remoteAvailable" :icon="MessageCircle" size="inset"
-          :title="t('暂无聊天会话')"
-          :description="t('会话在设备之间建立：挑一台在线的机器，或在手机伴侣上发起。')"
-          :action="t('去设备页')" @action="emit('devices')" />
-
-        <h3 class="chat-section card-sub">{{ t("发起新对话") }}</h3>
-        <button class="chat-device" v-for="device in nearby" :key="`chat-${device.id}`"
-          :disabled="busy || phoneSending || !reachable(device)"
-          :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
-          @click="invite({ peer_id: device.id, peer_name: deviceLabel(device) } as ChatSession)">
-          <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
-          <small>{{ reachable(device) ? nearbyRoute(device) : t("离线") }}</small>
-        </button>
-        <p v-if="!nearby.length" class="note chat-nearby-empty">{{ t("附近没有可聊天的设备。") }}</p>
+        <!-- A conversation starts from a device; the toolbar's menu holds
+             those, and the empty state belongs in the pane below, not as a
+             placeholder wedged into the session strip. -->
+        </div>
+        <!-- The devices that can start a new conversation are a menu in the
+             toolbar: as a second list under the sessions they pushed the
+             messages down before the reader had even chosen a conversation. -->
+        <details class="chat-new-chat">
+          <summary @click="closeOtherNewChatMenus"><Plus :size="15" />{{ t("发起新对话") }}</summary>
+          <div class="chat-new-menu">
+            <button class="chat-device" v-for="device in nearby" :key="`chat-${device.id}`"
+              :disabled="busy || phoneSending || !reachable(device)"
+              :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
+              @click="inviteDevice(device)">
+              <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
+              <small>{{ reachable(device) ? nearbyRoute(device) : t("离线") }}</small>
+            </button>
+            <p v-if="!nearby.length" class="note chat-nearby-empty">{{ t("附近没有可聊天的设备。") }}</p>
+          </div>
+        </details>
       </aside>
 
       <div class="chat-conversation" v-if="selected">
-        <header class="chat-heading card-head">
-          <div><h2>{{ selected.peer_name }}</h2><small class="muted" :title="t('安全码是这台设备的身份摘要：两台设备上的码一致，才说明对面确实是它。')">{{ t("{label} · 安全码 {code}", { label: selected.peer_typing ? t('对方正在输入…') : label(selected), code: selected.fingerprint_short || t('该设备不支持核对') }) }}</small></div>
-          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy" @click="close(selected)"><X :size="18" /></button>
+        <header class="chat-heading card-head chat-peer-head">
+          <div class="chat-peer">
+            <span class="chat-avatar chat-avatar--lg" aria-hidden="true">{{ avatarText(selected.peer_name) }}</span>
+            <span class="chat-peer-copy">
+              <h2>{{ selected.peer_name }}</h2>
+              <small class="muted" :title="t('安全码是这台设备的身份摘要：两台设备上的码一致，才说明对面确实是它。')">
+                <span class="chat-presence" :class="{ 'chat-presence--online': selected.online }" aria-hidden="true"></span>
+                {{ t("{label} · 安全码 {code}", { label: selected.peer_typing ? t('对方正在输入…') : label(selected), code: selected.fingerprint_short || t('该设备不支持核对') }) }}
+              </small>
+            </span>
+          </div>
+          <div class="chat-head-actions">
+            <!-- The way up to the unread line.  It used to float over the top of
+                 the transcript and cover the bubble underneath it; the header is
+                 the one place the offer can live without sitting on a message. -->
+            <button v-if="firstUnreadId && !jumpedToUnread" type="button" class="chat-unread-jump icon-button"
+              :aria-label="t('跳到最早未读')" :title="t('跳到最早未读')" @click="jumpToUnread"><ChevronUp :size="16" /></button>
+            <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy" @click="close(selected)"><X :size="18" /></button>
+          </div>
         </header>
 
         <!-- A conversation that ended.  The composer is gone for these two and
@@ -1148,39 +1260,53 @@ onUnmounted(() => {
                list rather than anything spliced into the data, because
                `messages` is what paging, the arrival count and the scroll
                anchor all measure. -->
-          <template v-for="row in stream" :key="row.key">
+          <template v-for="(row, streamIndex) in stream" :key="row.key">
             <div v-if="row.kind === 'day'" class="chat-day" role="separator">{{ row.label }}</div>
             <div v-else-if="row.kind === 'unread'" class="chat-unread-line" role="separator"><span>{{ t("未读消息") }}</span></div>
             <article v-else class="chat-message" :data-entry-id="row.entry.entry_id"
-              :class="{ outgoing: row.entry.outgoing, system: row.entry.kind === 'system' }"
+              :class="{
+                outgoing: row.entry.outgoing,
+                system: row.entry.kind === 'system',
+                grouped: row.kind === 'entry' && !row.entry.outgoing && row.entry.kind !== 'system' && !showsMessageAvatar(streamIndex),
+              }"
               @contextmenu.prevent="messageMenu($event, row.entry)">
-              <span>{{ text(row.entry) }}</span>
-              <small v-if="row.entry.kind === 'file'" class="chat-file-meta">{{ fileMeta(row.entry) }}</small>
-              <!-- How far along a file is: the status word above says it is moving,
-                   the bar says how fast it is getting there.  Decorative — the
-                   word is the accessible form. -->
-              <div v-if="row.entry.kind === 'file' && row.entry.status === 'sending'" class="chat-file-progress" aria-hidden="true">
-                <i :style="{ width: filePercent(row.entry) }"></i>
+              <span v-if="showsMessageAvatar(streamIndex)" class="chat-avatar chat-message-avatar" aria-hidden="true">{{ avatarText(selected.peer_name) }}</span>
+              <div class="chat-bubble">
+                <span class="chat-text">{{ text(row.entry) }}</span>
+                <small v-if="row.entry.kind === 'file'" class="chat-file-meta">{{ fileMeta(row.entry) }}</small>
+                <!-- How far along a file is: the status word above says it is moving,
+                     the bar says how fast it is getting there.  Decorative — the
+                     word is the accessible form. -->
+                <div v-if="row.entry.kind === 'file' && row.entry.status === 'sending'" class="chat-file-progress" aria-hidden="true">
+                  <i :style="{ width: filePercent(row.entry) }"></i>
+                </div>
+                <!-- The bubble's own foot: the time, how a relayed message ended,
+                     and the actions on this message.  The copy button used to be
+                     a grid row of its own under the text, which made every bubble
+                     one icon taller and left the icon at the bubble's left edge;
+                     here it belongs to the line the eye already reads. -->
+                <div class="chat-meta">
+                  <!-- How a relayed message ended, stamped on the bubble it belongs
+                       to: the same delivered/failed/queued wording as the device's
+                       send list, so one message reads the same in both places. -->
+                  <span v-if="receiptGlyph(row.entry)" class="chat-delivery" :class="`chat-delivery--${receipt(row.entry)}`">
+                    <component :is="receiptGlyphs[receiptGlyph(row.entry)!]" :size="12" />{{ receiptText(row.entry) }}
+                  </span>
+                  <span v-if="row.entry.kind === 'text' && row.entry.outgoing && row.entry.status === 'failed'" class="chat-undelivered">{{ t("未送达") }}</span>
+                  <span class="chat-time">{{ shortTime(row.entry.ts) }}</span>
+                  <button v-if="messageCopyValue(row.entry).trim()" type="button" class="icon-button chat-copy"
+                    :aria-label="row.entry.kind === 'file' ? t('复制文件名') : t('复制消息')" :title="t('复制')"
+                    @click="copyText(messageCopyValue(row.entry))"><Copy :size="13" /></button>
+                  <button v-if="row.entry.kind === 'text' && row.entry.outgoing && row.entry.status === 'failed'" class="icon-button chat-resend" :aria-label="t('重发消息')" :title="t('重发消息')" @click="resend(row.entry)"><RefreshCw :size="13" /></button>
+                </div>
+                <div v-if="row.entry.kind === 'file' && row.entry.transfer_id" class="file-actions">
+                  <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="openFile(row.entry)">{{ t("打开") }}</button>
+                  <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="revealFile(row.entry)">{{ t("打开所在文件夹") }}</button>
+                  <button v-if="!openToAll && !row.entry.outgoing && ['pending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'accept')"><Check :size="14" />{{ t("接受") }}</button>
+                  <button v-if="!openToAll && !row.entry.outgoing && ['pending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'decline')"><X :size="14" />{{ t("拒绝") }}</button>
+                  <button v-if="row.entry.outgoing && ['pending','sending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'cancel')"><X :size="14" />{{ t("取消") }}</button>
+                </div>
               </div>
-              <small>{{ shortTime(row.entry.ts) }}</small>
-              <!-- How a relayed message ended, stamped on the bubble it belongs
-                   to: the same delivered/failed/queued wording as the device's
-                   send list, so one message reads the same in both places. -->
-              <span v-if="receiptGlyph(row.entry)" class="chat-delivery" :class="`chat-delivery--${receipt(row.entry)}`">
-                <component :is="receiptGlyphs[receiptGlyph(row.entry)!]" :size="12" />{{ receiptText(row.entry) }}
-              </span>
-              <button v-if="messageCopyValue(row.entry).trim()" type="button" class="icon-button"
-                :aria-label="row.entry.kind === 'file' ? t('复制文件名') : t('复制消息')" :title="t('复制')"
-                @click="copyText(messageCopyValue(row.entry))"><Copy :size="14" /></button>
-              <div v-if="row.entry.kind === 'file' && row.entry.transfer_id" class="file-actions">
-                <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="openFile(row.entry)">{{ t("打开") }}</button>
-                <button v-if="!row.entry.outgoing && ['done','completed','success'].includes(row.entry.status) && row.entry.saved_path" :disabled="busy" @click="revealFile(row.entry)">{{ t("打开所在文件夹") }}</button>
-                <button v-if="!openToAll && !row.entry.outgoing && ['pending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'accept')"><Check :size="14" />{{ t("接受") }}</button>
-                <button v-if="!openToAll && !row.entry.outgoing && ['pending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'decline')"><X :size="14" />{{ t("拒绝") }}</button>
-                <button v-if="row.entry.outgoing && ['pending','sending','await_accept'].includes(row.entry.status)" :disabled="busy" @click="fileAction(row.entry, 'cancel')"><X :size="14" />{{ t("取消") }}</button>
-              </div>
-              <span v-if="row.entry.kind === 'text' && row.entry.outgoing && row.entry.status === 'failed'" class="chat-undelivered">{{ t("未送达") }}</span>
-              <button v-if="row.entry.kind === 'text' && row.entry.outgoing && row.entry.status === 'failed'" class="icon-button" :aria-label="t('重发消息')" :title="t('重发消息')" @click="resend(row.entry)"><RefreshCw :size="14" /></button>
             </article>
           </template>
         </div>
@@ -1188,16 +1314,8 @@ onUnmounted(() => {
         <!-- The way to the backlog, offered rather than taken: a conversation
              that opens at its newest message keeps catching up quick, and one
              that scrolled itself into the middle of sixty unread would make it
-             slow.  Above the transcript, where the row it leads to is. -->
-        <button v-if="firstUnreadId && !jumpedToUnread" type="button" class="chat-unread-jump" @click="jumpToUnread">
-          <ChevronUp :size="14" />{{ t("跳到最早未读") }}
-        </button>
-
-        <!-- What the list did not do, said rather than left to be discovered:
-             a message landing while the reader is up in the history does not
-             move the transcript under them, so the only way to learn about it
-             is a line where the new rows went in.  It sits in the transcript's
-             own grid cell, over the bottom of it, so nothing reflows. -->
+             slow.  Above the composer, in its own grid row, where it cannot
+             cover the last bubble. -->
         <button v-if="unseen" type="button" class="chat-unseen" @click="jumpToNewest">
           <ChevronDown :size="14" />{{ t("{count} 条新消息", { count: unseen }) }}
         </button>
@@ -1217,21 +1335,28 @@ onUnmounted(() => {
         </form>
       </div>
       <div class="chat-conversation" v-else-if="phoneSelected">
-        <header class="chat-heading card-head">
-          <div><h2>{{ t("手机 Companion") }}</h2><small class="muted">{{ t("远程访问 · 与手机直接聊天") }}</small></div>
-          <!-- The peer header closes its conversation; the phone one is a fixed
-               contact, so this only steps back to the empty pane instead of
-               ending anything.  Same place, same control, no surprise. -->
-          <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy || phoneSending"
-            @click="selectedId = ''"><X :size="18" /></button>
+        <header class="chat-heading card-head chat-peer-head">
+          <div class="chat-peer">
+            <span class="chat-avatar chat-avatar--lg chat-avatar--phone" aria-hidden="true"><Smartphone :size="18" /></span>
+            <span class="chat-peer-copy"><h2>{{ t("手机 Companion") }}</h2><small class="muted">{{ t("远程访问 · 与手机直接聊天") }}</small></span>
+          </div>
+          <div class="chat-head-actions">
+            <!-- The peer header closes its conversation; the phone one is a fixed
+                 contact, so this only steps back to the empty pane instead of
+                 ending anything.  Same place, same control, no surprise. -->
+            <button class="icon-button" :aria-label="t('关闭会话')" :title="t('关闭会话')" :disabled="busy || phoneSending"
+              @click="dismissPhoneConversation"><X :size="18" /></button>
+          </div>
         </header>
         <div ref="messageList" class="chat-messages" aria-live="polite" @scroll.passive="trackScroll">
           <EmptyState v-if="initialLoading" size="inset" loading :title="t('正在读取消息…')" />
           <div v-else-if="!phoneMessages.length" class="empty"><MessageCircle :size="28" /><p class="note">{{ t("暂无消息") }}</p></div>
           <article v-for="message in phoneMessages" :key="message.id" class="chat-message"
             :class="{ outgoing: message.sender === 'desktop' }">
-            <span>{{ message.text }}</span>
-            <small>{{ shortTime(message.ts) }}</small>
+            <div class="chat-bubble">
+              <span class="chat-text">{{ message.text }}</span>
+              <div class="chat-meta"><span class="chat-time">{{ shortTime(message.ts) }}</span></div>
+            </div>
           </article>
         </div>
         <button v-if="unseen" type="button" class="chat-unseen" @click="jumpToNewest">
@@ -1246,10 +1371,31 @@ onUnmounted(() => {
            page's first sight.  It names the device list rather than assuming
            the reader has found it. -->
       <EmptyState v-else-if="initialLoading" size="page" loading :title="t('正在读取聊天…')" />
+      <div v-else-if="!sessions.length && !phoneChatAvailable" class="empty chat-empty chat-welcome">
+        <MessageCircle :size="42" />
+        <h2>{{ t("暂无聊天会话") }}</h2>
+        <p class="note">{{ t("会话在设备之间建立：挑一台在线的机器，或在手机伴侣上发起。") }}</p>
+        <div class="chat-welcome-actions">
+          <details class="chat-new-chat chat-new-chat--welcome">
+            <summary @click="closeOtherNewChatMenus"><Plus :size="16" />{{ t("发起新对话") }}</summary>
+            <div class="chat-new-menu">
+              <button class="chat-device" v-for="device in nearby" :key="`welcome-chat-${device.id}`"
+                :disabled="busy || phoneSending || !reachable(device)"
+                :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
+                @click="inviteDevice(device)">
+                <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
+                <small>{{ reachable(device) ? nearbyRoute(device) : t("离线") }}</small>
+              </button>
+              <p v-if="!nearby.length" class="note chat-nearby-empty">{{ t("附近没有可聊天的设备。") }}</p>
+            </div>
+          </details>
+          <button type="button" @click="emit('devices')">{{ t("去设备页") }}</button>
+        </div>
+      </div>
       <div v-else class="empty chat-empty">
         <MessageCircle :size="42" />
         <h2>{{ t("选择一个会话") }}</h2>
-        <p class="note">{{ t("或者点左边的设备，开始一段新对话。") }}</p>
+        <p class="note">{{ t("点上面的会话切换，或点「发起新对话」找一台设备。") }}</p>
       </div>
     </div>
     <!-- Deleting a message is deleting *this machine's copy* of it, and the
@@ -1451,4 +1597,280 @@ onUnmounted(() => {
      conversations they were meant to introduce. */
   .chat-sessions { border-right: 0; border-bottom: 1px solid var(--line); max-height: 46vh; }
 }
+
+/* ---- The chat surface, redrawn as a modern conversation --------------------
+   The transcript is the page's own surface; each message is a rounded bubble
+   with a quiet foot line carrying its time, its delivery word and the actions
+   on it.  The copy button used to be a grid row of its own under the text, which
+   made the bubble taller and left the icon at its left edge. */
+.chat-sessions { padding: 10px 8px; }
+.chat-session { border-bottom: 0; border-radius: 10px; margin: 1px 0; padding: 0 6px 0 0; transition: background 0.12s ease; }
+.chat-session:hover:not(.active) { background: var(--surface); }
+.chat-session.active { background: var(--accent-soft); }
+.chat-session__open { padding: 9px 8px; gap: 10px; border-radius: 10px; }
+.chat-avatar {
+  flex: 0 0 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  user-select: none;
+}
+.chat-session .chat-avatar { flex: 0 0 28px; }
+.chat-avatar--phone { color: var(--muted); }
+.chat-avatar--lg { flex-basis: 36px; width: 36px; height: 36px; font-size: 15px; border-color: var(--accent-line); background: var(--accent-soft); }
+.chat-peer { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chat-peer-copy { display: grid; gap: 2px; min-width: 0; }
+.chat-peer-copy h2 { margin: 0; }
+.chat-presence { display: inline-block; width: 7px; height: 7px; margin-right: 3px; border-radius: 50%; background: var(--muted); vertical-align: 1px; }
+.chat-presence--online { background: var(--accent-solid); box-shadow: 0 0 0 2px var(--accent-soft); }
+.chat-conversation > .chat-heading.chat-peer-head { padding: 12px 16px; }
+.chat-messages { padding: 18px 20px; gap: 5px; background: var(--page); }
+.chat-message {
+  align-self: flex-start;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(86%, 620px);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  overflow-wrap: anywhere;
+}
+.chat-message.outgoing { align-self: flex-end; flex-direction: row-reverse; }
+.chat-message.system { align-self: center; max-width: 100%; }
+.chat-message-avatar { width: 26px; height: 26px; flex-basis: 26px; margin-bottom: 2px; font-size: 11px; }
+.chat-bubble {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 12px 6px;
+  border: 1px solid var(--line);
+  border-radius: 16px 16px 16px 6px;
+  background: var(--surface);
+}
+.chat-message.outgoing .chat-bubble { background: var(--accent-soft); border-color: var(--accent-line); border-radius: 16px 16px 6px 16px; }
+.chat-message.system .chat-bubble { padding: 3px 8px; border: 0; border-radius: 999px; background: none; }
+.chat-text { margin: 0; white-space: pre-wrap; line-height: 1.55; font-size: 13px; }
+.chat-file-meta { text-align: left; color: var(--muted); font-size: 11px; }
+.chat-meta { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-height: 16px; }
+.chat-time { font-size: 10.5px; line-height: 1; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chat-delivery { justify-self: auto; font-size: 10.5px; line-height: 1; }
+.chat-copy, .chat-resend {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.35;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+.chat-message:hover .chat-copy, .chat-message:hover .chat-resend,
+.chat-message:focus-within .chat-copy, .chat-message:focus-within .chat-resend { opacity: 1; }
+.chat-copy:hover, .chat-resend:hover { color: var(--accent-text); background: var(--page); }
+@media (hover: none) { .chat-copy, .chat-resend { opacity: 1; } }
+.chat-undelivered { font-size: 10.5px; line-height: 1; }
+.file-actions { margin-top: 2px; }
+.chat-composer { padding: 12px 16px; gap: 8px; align-items: flex-end; }
+.chat-composer textarea { border-radius: 12px; background: var(--surface); min-height: 42px; padding: 10px 12px; }
+.chat-composer button.primary, .chat-composer .icon-button {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.chat-composer .icon-button { border: 1px solid var(--line); background: var(--surface); }
+.chat-layout { min-height: 0; }
+.chat-message.grouped { margin-left: 34px; }
+.chat-session strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The unread jump lives in the conversation header now, as a chip button: over
+   the transcript it covered the top bubble's corner. */
+.chat-conversation > .chat-heading .chat-unread-jump {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.chat-conversation > .chat-heading .chat-unread-jump:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); }
+/* The new-messages pill is a row above the composer, not an overlay on the last
+   bubble: it takes its own grid track. */
+.chat-conversation { grid-template-rows: auto auto minmax(0, 1fr) auto auto auto; }
+.chat-conversation > .chat-unseen { grid-row: 4; grid-column: 1; align-self: center; justify-self: center; margin: 6px 0 0; }
+.chat-conversation > .chat-offline { grid-row: 5; }
+.chat-conversation > .chat-composer { grid-row: 6; }
+/* The chat page is a top toolbar over one full-width conversation, not a
+   session rail beside it.  The sessions are pills in the bar; the conversation
+   card below takes the rest of the page. */
+.chat-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 14px var(--page-gutter) 16px;
+}
+.chat-sessions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  max-height: none;
+  overflow: visible;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.chat-sessions > .chat-heading { flex: 0 0 auto; padding: 0 6px 0 0; border: 0; display: flex; align-items: center; gap: 6px; }
+.chat-sessions > .chat-heading h2 { margin: 0; padding: 0; border: 0; font-size: 12px; font-weight: 600; color: var(--muted); }
+.chat-sessions > .chat-heading .icon-button { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
+.chat-session {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 0 4px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+.chat-session:hover:not(.active) { background: var(--card-bg); }
+.chat-session.active { background: var(--accent-soft); border-color: var(--accent-line); }
+.chat-session__open { padding: 5px 8px; gap: 7px; border-radius: 999px; }
+.chat-session__open .chat-avatar { flex-basis: 24px; width: 24px; height: 24px; font-size: 11px; }
+.chat-session__open small { display: none; }
+.chat-session > .icon-button { width: 24px; min-width: 24px; height: 24px; min-height: 24px; }
+.chat-section { flex: 0 0 100%; margin: 2px 0 0; padding: 8px 0 0; border-top: 1px dashed var(--line); font-size: 12px; }
+.chat-device {
+  display: inline-flex;
+  width: auto;
+  gap: 6px;
+  margin: 0 6px 4px 0;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+.chat-device small { color: var(--muted); }
+.chat-nearby-empty { flex: 0 0 100%; padding: 2px 0 0; }
+.chat-sessions > .empty { flex: 0 0 100%; }
+.chat-conversation {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+.chat-empty { flex: 1 1 auto; }
+/* The reading and its verdict are two tokens, not one: the badge sat flush
+   against "42.5 MB/s". */
+.speed-test .speed-quality { margin-left: 6px; }
+/* The companion page's toolbar: service state and power on one line, then the
+   switch between the same-network page and the relay page. */
+.companion-page { display: flex; flex-direction: column; gap: 12px; }
+.companion-toolbar {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.companion-toolbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.companion-toolbar-title { display: grid; gap: 2px; min-width: 0; }
+.companion-toolbar-title strong { font-size: 14px; }
+.companion-toolbar-title .note { margin: 0; }
+.companion-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.companion-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding-top: 9px; border-top: 1px dashed var(--line); }
+.companion-tabs button {
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.companion-tabs button:hover:not(:disabled) { background: var(--surface); color: inherit; }
+.companion-tabs button.active { background: var(--accent-soft); color: var(--accent-text); }
+.companion-tab-mark { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent-solid); vertical-align: 1px; }
+.companion-grid { padding-top: 0; }
+.companion-grid > .companion-card--local, .companion-grid > .companion-card--remote { order: 0; }
+/* The discovery diagnostics are a dialog now: a summary strip, then one row per
+   check with its own verdict, instead of a card wedged into the device page. */
+.discovery-dialog { display: grid; gap: 10px; }
+.discovery-dialog-summary { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 2px; }
+.discovery-dialog-chip { padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; }
+.discovery-dialog-chip--ok { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-line); }
+.discovery-dialog-chip--warn { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); }
+.discovery-dialog-chip--fail { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
+.discovery-dialog-list { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; }
+.discovery-dialog-list li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.discovery-dialog-mark { font-weight: 700; line-height: 1.4; }
+.discovery-dialog-copy { display: grid; gap: 3px; min-width: 0; }
+.discovery-dialog-copy strong { font-size: 13px; }
+.discovery-dialog-copy p { margin: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.discovery-dialog-verdict { font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; white-space: nowrap; color: var(--muted); }
+.discovery-dialog-row--ok .discovery-dialog-mark { color: var(--accent-text); }
+.discovery-dialog-row--warn .discovery-dialog-mark { color: var(--warn-text); }
+.discovery-dialog-row--fail .discovery-dialog-mark { color: var(--danger-text); }
+.discovery-dialog-row--ok .discovery-dialog-verdict { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
+.discovery-dialog-row--warn .discovery-dialog-verdict { color: var(--warn-text); border-color: var(--warn-line); background: var(--warn-soft); }
+.discovery-dialog-row--fail .discovery-dialog-verdict { color: var(--danger-text); border-color: var(--danger-line); background: var(--danger-soft); }
+/* The favourites editor is a dialog with the page's form in it, not a tab that
+   took the library's width away. */
+.favorite-editor-dialog { width: min(760px, calc(100vw - 36px)); max-height: calc(100vh - 32px); padding: 24px 26px; }
+.favorite-editor-dialog .favorite-editor { max-width: none; margin: 0; }
+.chat-session-strip { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; overflow-x: auto; }
+.chat-session-strip .chat-heading { flex: 0 0 auto; }
+.chat-session-strip .chat-session { flex: 0 0 auto; }
+.chat-session-strip > .empty { flex: 1 0 260px; }
+.chat-new-chat { position: relative; flex: 0 0 auto; }
+.chat-new-chat summary { list-style: none; display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border: 1px dashed var(--accent-line); border-radius: 999px; color: var(--accent-text); font-size: 12px; cursor: pointer; }
+.chat-new-chat summary::-webkit-details-marker { display: none; }
+.chat-new-chat[open] summary { background: var(--accent-soft); }
+.chat-new-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: 250px; display: grid; gap: 2px; padding: 6px; background: var(--card-bg); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow-soft); }
+.chat-new-menu .chat-device { width: 100%; display: flex; gap: 7px; margin: 0; padding: 7px 8px; border: 0; border-radius: 8px; background: none; text-align: left; }
+.chat-new-menu .chat-device:hover:not(:disabled) { background: var(--surface); }
+.chat-new-menu .chat-nearby-empty { padding: 6px 8px; }
+.chat-sessions { flex-wrap: nowrap; align-items: center; }
+.chat-session-strip { padding-bottom: 1px; }
+.chat-session-strip { flex-wrap: wrap; overflow: visible; }
+.chat-session__open > span { min-width: 0; }
+.chat-session__open strong { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-head-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; }
+.chat-peer-head { flex-wrap: wrap; row-gap: 6px; }
+.chat-welcome-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; }
+.chat-new-chat--welcome summary { border: 1px solid var(--accent-solid); background: var(--accent-solid); color: var(--on-accent); border-radius: var(--radius); padding: 7px 13px; font-size: 13px; }
+.chat-new-chat--welcome .chat-new-menu { left: 50%; right: auto; transform: translateX(-50%); }
+.chat-session-strip { flex-wrap: wrap; align-content: flex-start; overflow: visible; overflow-y: auto; max-height: 84px; padding-right: 2px; scrollbar-width: thin; }
+.chat-sessions > .chat-heading { flex: 0 0 auto; }
+.chat-new-menu { max-height: min(55vh, 360px); overflow-y: auto; }
+.chat-new-chat--welcome .chat-new-menu { position: fixed; left: 50%; top: 50%; right: auto; transform: translate(-50%, -50%); width: min(320px, calc(100vw - 32px)); max-height: min(60vh, 420px); z-index: 60; }
 </style>

@@ -1734,10 +1734,15 @@ describe("history rendering", () => {
       await flushPromises();
       await app.get('[aria-label="AI 配置"]').trigger("click");
       await flushPromises();
-      const paths = app.get(".ai-tool-paths").text();
+      const codex = app.findAll(".ai-page .setting--check")
+        .find(row => row.text().includes("Codex"))!;
+      const paths = codex.attributes("title") || "";
       expect(paths).toContain("~/.codex/config.toml");
       // A directory reads as one, so a whole folder is not taken for a file.
       expect(paths).toContain("~/.codex/rules/");
+      // The paths are what would be synced, not what the reader decides here:
+      // they stay in the tooltip rather than as a second column on every row.
+      expect(codex.text()).not.toContain("~/.codex/config.toml");
       expect(app.text()).toContain("配置不会自动同步");
       // The walk's answer is on the next tab, and a save is what walks, so
       // until one has happened there is nothing to go and look at.
@@ -3057,6 +3062,11 @@ describe("history rendering", () => {
     try {
       await flushPromises();
       const rows = app.findAll(".history-row");
+      // jsdom has no layout: declare the first row's paragraph as cut off by the
+      // three-line clamp, which is the condition a text card exists for.
+      const clipped = rows[0].get(".history-content p").element as HTMLElement;
+      Object.defineProperty(clipped, "scrollHeight", { configurable: true, value: 96 });
+      Object.defineProperty(clipped, "clientHeight", { configurable: true, value: 48 });
       // The card follows the pointer until it is asked to stay: leaving the row
       // closes it.
       await rows[0].trigger("mouseenter");
@@ -3088,7 +3098,7 @@ describe("history rendering", () => {
       })]));
     }
   });
-  it("asks the sidecar once per row, and not at all for a row whose text is the card", async () => {
+  it("opens no card for a row whose text already shows in full, and reads the sidecar only when a card adds something", async () => {
     vi.clearAllMocks();
     vi.mocked(bridge.history).mockResolvedValue({ session_id: "s", seq: 0, offset: 0, total: 2, items: [
       historyRow({ id: "text-1", preview: "just a note" }),
@@ -3103,15 +3113,15 @@ describe("history rendering", () => {
       await flushPromises();
       vi.useFakeTimers();
       const rows = app.findAll(".history-row");
-      // A text row's card is the row's own preview, so it opens with no read at
-      // all — and opens at once, because there is nothing to wait for.
+      // The short clip is fully visible in its own row (jsdom reports no layout
+      // overflow), so a floating copy of it would only cover the rows below.
       await rows[0].trigger("mouseenter");
-      expect(app.get(".history-preview").text()).toBe("just a note");
+      expect(app.find(".history-preview").exists()).toBe(false);
       expect(bridge.previewHistoryEntry).not.toHaveBeenCalled();
+      await rows[0].trigger("mouseleave");
 
       // The pointer crosses a row on its way down the list: leaving before the
       // delay is up means the read never happens.
-      await rows[0].trigger("mouseleave");
       await rows[1].trigger("mouseenter");
       await rows[1].trigger("mouseleave");
       await vi.advanceTimersByTimeAsync(400);
@@ -3180,7 +3190,10 @@ describe("history rendering", () => {
     // user-facing history toolbar.
     await app.get('[aria-label="设置"]').trigger("click");
     await flushPromises();
-    await app.findAll("button").find(button => button.text() === "安全")!.trigger("click");
+    // 安全 lives in the 数据 group now.
+    await app.findAll(".settings-groups button").find(button => button.text() === "数据")!.trigger("click");
+    await flushPromises();
+    await app.findAll(".settings-sections button").find(button => button.text() === "安全")!.trigger("click");
     await flushPromises();
     await app.findAll("button").find(button => button.text() === "清空全部历史")!.trigger("click");
     await flushPromises();
@@ -3814,22 +3827,29 @@ describe("history rendering", () => {
       // release number.
       expect(app.get(".device-row").text()).not.toContain("版本 1.0.7");
       const studioRow = app.findAll(".device-row").find(row => row.text().includes("Studio"))!;
+      // The row keeps the hint, not the action: an update line with its own
+      // button made the one mismatched row taller than every neighbour.
+      expect(studioRow.text()).toContain("版本不一致");
+      expect(buttons(app, "发送更新")).toHaveLength(0);
       await studioRow.trigger("contextmenu");
       await flushPromises();
       expect(app.findAll(".context-menu-item").map(item => item.text()))
         .toContain("版本 1.0.7");
-      const offers = buttons(app, "发送更新");
-      expect(offers).toHaveLength(1);
-      await offers[0].trigger("click");
+      const sendEntry = app.findAll(".context-menu-item")
+        .find(item => item.text().includes("发送更新"))!;
+      await sendEntry.trigger("click");
       await flushPromises();
       expect(bridge.offerDeviceUpdate).toHaveBeenCalledExactlyOnceWith("t");
       expect(app.text()).toContain("已把更新发送给 Studio");
-      // And the other way round, off the same list: the device that is behind
-      // asks, and says so while it waits for the blob -- which it is not asked
-      // to install afterwards: a staged archive is applied by the app itself.
-      const fetches = buttons(app, "获取更新");
-      expect(fetches).toHaveLength(1);
-      await fetches[0].trigger("click");
+      // And the other way round, off the same row's menu: the device that is
+      // behind asks, and says so while it waits for the blob -- which it is not
+      // asked to install afterwards: a staged archive is applied by the app.
+      const newerRow = app.findAll(".device-row").find(row => row.text().includes("Newer"))!;
+      await newerRow.trigger("contextmenu");
+      await flushPromises();
+      const fetchEntry = app.findAll(".context-menu-item")
+        .find(item => item.text().includes("获取更新"))!;
+      await fetchEntry.trigger("click");
       await flushPromises();
       expect(bridge.fetchDeviceUpdate).toHaveBeenCalledExactlyOnceWith("n");
       expect(app.text()).toContain("已向 Newer 索取安装包，收到后会自动安装并重启");
@@ -3934,7 +3954,12 @@ describe("history rendering", () => {
       await flushPromises();
       await app.get('[aria-label="设备"]').trigger("click");
       await flushPromises();
-      await button(app, "发送更新").trigger("click");
+      // The action lives in the row's menu now; the row keeps the hint.
+      await app.findAll(".device-row").find(row => row.text().includes("Studio"))!
+        .trigger("contextmenu");
+      await flushPromises();
+      await app.findAll(".context-menu-item")
+        .find(item => item.text().includes("发送更新"))!.trigger("click");
       await flushPromises();
       // The sidecar's own sentence, which it localized: the row shows the
       // reason rather than an English fallback of this file's own making.
@@ -4957,15 +4982,22 @@ describe("the history toolbar's paste-panel entry", () => {
   });
 });
 
-describe("the update button on a device row", () => {
+describe("the update action on a device row", () => {
   /** The two devices the update cases need: one ahead of us, one behind. */
   async function devicesPage(app: VueWrapper) {
     await flushPromises();
     await app.get('[aria-label="设备"]').trigger("click");
     await flushPromises();
   }
+  /** The row's menu entries, after opening it on the device with *name*. */
+  async function rowEntries(app: VueWrapper, name: string) {
+    await app.findAll(".device-row").find(row => row.text().includes(name))!
+      .trigger("contextmenu");
+    await flushPromises();
+    return app.findAll(".context-menu-item");
+  }
 
-  it("says the request is on its way before the peer answers", async () => {
+  it("says the request is on its way before the peer answers, from the row's menu", async () => {
     // The ask is answered by the other machine, so the row must not wait for it to say anything.
     // A `deferred` rather than a resolved mock: with a resolved one the note is replaced in the
     // same tick and the interim message is never observable, which is how this went unnoticed.
@@ -4983,8 +5015,8 @@ describe("the update button on a device row", () => {
     const app = mount(App);
     try {
       await devicesPage(app);
-      const fetch = button(app, "获取更新");
-      await fetch.trigger("click");
+      await (await rowEntries(app, "Newer"))
+        .find(item => item.text().includes("获取更新"))!.trigger("click");
       await flushPromises();
 
       // Before the peer has answered.  `flushPromises` drains the microtasks that are ready; the
@@ -5002,16 +5034,11 @@ describe("the update button on a device row", () => {
     }
   });
 
-  it("is not disabled by a background refresh", async () => {
+  it("keeps the menu's update entries out of a background refresh's way", async () => {
     // `busy` is `state.pending || state.refreshing || !ready`, and a refresh runs on every sidecar
-    // event -- so binding this button to it made the whole row flicker while anything was
-    // happening.  What the button must respect is its own request and whether the device answers.
-    //
-    // The store is held *busy* for the assertion, not merely left alone: with `busy` false the old
-    // binding would pass this test, and the point is that a control must not change state because
-    // something unrelated is happening.  `state.pending` is one of the three things `busy` is made
-    // of, and any store action sets it -- `pushText` is used because it needs nothing from the
-    // device list and holds the flag open until its command answers.
+    // event.  The update entries used to be two buttons bound to it, so the row flickered while
+    // anything was happening.  What the entry must respect is its own request and whether the
+    // device answers — not an unrelated push of text.
     let releaseBusy: (value: { ok: boolean; len: number; sent: boolean }) => void = () => {};
     vi.mocked(bridge.pushText).mockReturnValue(
       new Promise<{ ok: boolean; len: number; sent: boolean }>((resolve) => {
@@ -5030,10 +5057,15 @@ describe("the update button on a device row", () => {
     const app = mount(App);
     try {
       await devicesPage(app);
-      const fetch = button(app, "获取更新");
-      const send = button(app, "发送更新");
-      expect(fetch.attributes("disabled")).toBeUndefined();
-      expect(send.attributes("disabled")).toBeUndefined();
+      const enabled = (entries: ReturnType<typeof rowEntries> extends Promise<infer T> ? T : never,
+        label: string) => {
+        const entry = entries.find(node => node.text().includes(label))!;
+        expect(entry.attributes("aria-disabled")).toBeUndefined();
+      };
+      enabled(await rowEntries(app, "Newer"), "获取更新");
+      closeContextMenu();
+      enabled(await rowEntries(app, "Older"), "发送更新");
+      closeContextMenu();
 
       // Something else entirely is in flight, which is what `busy` reports.
       await app.get('[aria-label="推送文本"]').trigger("click");
@@ -5048,24 +5080,25 @@ describe("the update button on a device row", () => {
       await confirm!.trigger("click");
       await flushPromises();
 
-      // Nothing about either button changed, which is the whole claim: a control must not change
+      // Nothing about either entry changed, which is the whole claim: a control must not change
       // state because something unrelated is happening.
-      expect(fetch.attributes("disabled")).toBeUndefined();
-      expect(send.attributes("disabled")).toBeUndefined();
+      enabled(await rowEntries(app, "Newer"), "获取更新");
+      closeContextMenu();
+      enabled(await rowEntries(app, "Older"), "发送更新");
 
       releaseBusy({ ok: true, len: 1, sent: false });
       await flushPromises();
     } finally {
       app.unmount();
+      vi.mocked(bridge.pushText).mockReset().mockResolvedValue({ ok: true, len: 0, sent: false });
     }
   });
 
-  it("says which way the two builds differ in a sentence, and offers one button", async () => {
-    // The row carried two icons for this -- an up arrow and a down arrow, side
-    // by side, on the same row -- and which one applied to whom was the arrow's
-    // job to say.  It said nothing: both travel an installer over the same link
-    // in the same shape of blob.  The direction is in the words now, and the row
-    // offers the one action that direction has.  See U111.
+  it("says which way the two builds differ in a sentence, and keeps the action in the menu", async () => {
+    // The row used to carry one button per direction, then two icons, and the
+    // sentence was in neither of them.  The sentence is the row's hint now; what
+    // to do about it is an entry in the row's menu, with the version entry it
+    // belongs to.  A row that advertises no version gets neither.
     vi.mocked(bridge.devices).mockResolvedValue({ items: [
       { id: "t", name: "Older", paired: true, connection_state: "online",
         pairing_status: "", pairing_code: null, sas: null,
@@ -5088,11 +5121,17 @@ describe("the update button on a device row", () => {
         .toContain("版本不一致：该设备是 1.0.7，比本机旧");
       expect(newer.get(".device-version-note").text())
         .toContain("版本不一致：该设备是 1.1.0，比本机新");
-      // One line, one entry on it: the other direction is not drawn beside it.
-      expect(older.findAll(".device-version-note button")).toHaveLength(1);
-      expect(older.get(".device-version-note button").text()).toContain("发送更新");
-      expect(newer.get(".device-version-note button").text()).toContain("获取更新");
-      expect(newer.findAll(".device-version-note button")).toHaveLength(1);
+      // Hint only: the row does not grow an action of its own.
+      expect(older.findAll(".device-version-note button")).toHaveLength(0);
+      expect(newer.findAll(".device-version-note button")).toHaveLength(0);
+      // The action is in the row's menu, next to the version it applies to.
+      const olderEntries = await rowEntries(app, "Older");
+      expect(olderEntries.map(entry => entry.text()).some(text => text.includes("版本 1.0.7"))).toBe(true);
+      expect(olderEntries.map(entry => entry.text()).some(text => text.includes("发送更新"))).toBe(true);
+      closeContextMenu();
+      const newerEntries = await rowEntries(app, "Newer");
+      expect(newerEntries.map(entry => entry.text()).some(text => text.includes("获取更新"))).toBe(true);
+      closeContextMenu();
 
       // And the row's own two verbs are words rather than two more grey
       // squares: the link and the conversation are what a device row is for.
@@ -6070,6 +6109,11 @@ describe("backup and restore", () => {
       await flushPromises();
       await app.findAll("button").find(entry => entry.text() === "创建备份")!.trigger("click");
       await flushPromises();
+      // Creating is behind a dialog now: the archive is optionally sealed with
+      // a password, and that choice has to be made before the call starts.
+      await app.get('[aria-labelledby="create-backup-title"]').findAll("button")
+        .find(entry => entry.text() === "创建备份")!.trigger("click");
+      await flushPromises();
 
       const line = app.get(".backup-progress");
       expect(line.text()).toContain("正在创建备份");
@@ -6159,6 +6203,129 @@ describe("backup and restore", () => {
       app.unmount();
       setLocale("zh-CN");
     }
+  });
+
+  it("lets an archive be sealed with a password, and says so afterwards", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.createBackup).mockResolvedValue(
+      { backup_path: "C:/b/sealed.csbak", encrypted: true } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      await app.findAll("button").find(button => button.text() === "创建备份")!.trigger("click");
+      await flushPromises();
+      const dialog = app.get('[aria-labelledby="create-backup-title"]');
+      await dialog.get('input[type="checkbox"]').setValue(true);
+      const passwords = dialog.findAll('input[type="password"]');
+      await passwords[0].setValue("correct horse");
+      await passwords[1].setValue("correct horse");
+      await dialog.findAll("button").find(button => button.text() === "创建备份")!.trigger("click");
+      await flushPromises();
+      expect(bridge.createBackup).toHaveBeenCalledWith("correct horse");
+      expect(app.text()).toContain("已创建加密备份：C:/b/sealed.csbak");
+    } finally { app.unmount(); setLocale("zh-CN"); }
+  });
+
+  it("refuses a password whose two copies do not match", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      await app.findAll("button").find(button => button.text() === "创建备份")!.trigger("click");
+      await flushPromises();
+      const dialog = app.get('[aria-labelledby="create-backup-title"]');
+      await dialog.get('input[type="checkbox"]').setValue(true);
+      const passwords = dialog.findAll('input[type="password"]');
+      await passwords[0].setValue("one");
+      await passwords[1].setValue("two");
+      await flushPromises();
+      expect(dialog.text()).toContain("两次输入的密码不一致");
+      const confirm = dialog.findAll("button").find(button => button.text() === "创建备份")!;
+      expect(confirm.attributes("disabled")).toBeDefined();
+      expect(bridge.createBackup).not.toHaveBeenCalled();
+    } finally { app.unmount(); setLocale("zh-CN"); }
+  });
+
+  it("asks for the password a listed sealed archive needs", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.listBackups).mockResolvedValue({
+      backups: [{ path: "C:/b/one.csbak", filename: "one.csbak", encrypted: true }],
+    } as any);
+    vi.mocked(bridge.restoreBackup).mockResolvedValue(
+      { config: true, history: 4, favorites: 1 } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      await app.get('[aria-label="刷新备份"]').trigger("click");
+      await flushPromises();
+      expect(app.text()).toContain("已加密");
+      await app.get('[aria-label="恢复备份 one.csbak"]').trigger("click");
+      await flushPromises();
+      const dialog = app.get('[aria-labelledby="restore-title"]');
+      const field = dialog.get('input[type="password"]');
+      await field.setValue("s3cret");
+      await dialog.findAll("button").find(button => button.text() === "确认恢复")!.trigger("click");
+      await flushPromises();
+      expect(bridge.restoreBackup).toHaveBeenCalledWith("C:/b/one.csbak", "s3cret");
+    } finally { app.unmount(); setLocale("zh-CN"); }
+  });
+
+  it("keeps the restore dialog open when the password is wrong", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.listBackups).mockResolvedValue({
+      backups: [{ path: "C:/b/one.csbak", filename: "one.csbak", encrypted: true }],
+    } as any);
+    vi.mocked(bridge.restoreBackup).mockRejectedValueOnce(
+      { code: "BACKUP_PASSWORD_WRONG", message: "wrong", retryable: false } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      await app.get('[aria-label="刷新备份"]').trigger("click");
+      await flushPromises();
+      await app.get('[aria-label="恢复备份 one.csbak"]').trigger("click");
+      await flushPromises();
+      const dialog = app.get('[aria-labelledby="restore-title"]');
+      await dialog.get('input[type="password"]').setValue("guess");
+      await dialog.findAll("button").find(button => button.text() === "确认恢复")!.trigger("click");
+      await flushPromises();
+      // The dialog is still there with the field and the explanation; a closed
+      // dialog would make the reader find the same archive again.
+      expect(app.get('[aria-labelledby="restore-title"]').text()).toContain("备份密码不正确，请重试");
+    } finally { app.unmount(); setLocale("zh-CN"); }
+  });
+
+  it("marks scheduled archives and sealed archives in the list", async () => {
+    setLocale("zh-CN");
+    vi.clearAllMocks();
+    vi.mocked(bridge.listBackups).mockResolvedValue({
+      backups: [
+        { path: "C:/b/auto.csbak", filename: "auto.csbak", date: "2026-12-02 09:00", size: 1024, kind: "auto", encrypted: true },
+        { path: "C:/b/one.zip", filename: "one.zip", date: "2026-12-01 09:00", size: 2048, kind: "manual", encrypted: false },
+      ],
+    } as any);
+    const app = mountOn("settings");
+    try {
+      await flushPromises();
+      await app.get('[aria-label="刷新备份"]').trigger("click");
+      await flushPromises();
+      const rows = app.findAll(".backup-list li");
+      expect(rows[0].text()).toContain("自动");
+      expect(rows[0].text()).toContain("已加密");
+      expect(rows[1].text()).toContain("手动");
+      expect(rows[1].text()).not.toContain("已加密");
+    } finally { app.unmount(); setLocale("zh-CN"); }
   });
 
   it("asks where to save before writing the export file", async () => {
@@ -6340,7 +6507,7 @@ describe("the paste and recording card", () => {
       await app.get('[aria-label="设置"]').trigger("click");
       await flushPromises();
       // The card lives in 通用, after 剪贴板历史.
-      await app.findAll(".settings-nav-group button")
+      await app.findAll(".settings-sections button")
         .find(chip => chip.text() === t("粘贴与录制"))!.trigger("click");
       await flushPromises();
       expect(app.findAll(".settings-section")
@@ -6430,7 +6597,7 @@ describe("the file card", () => {
   async function openFilesCard(app: ReturnType<typeof mount>) {
     await app.get('[aria-label="设置"]').trigger("click");
     await flushPromises();
-    await app.findAll(".settings-nav-group button")
+    await app.findAll(".settings-sections button")
       .find(chip => chip.text() === t("文件"))!.trigger("click");
     await flushPromises();
   }
@@ -6738,54 +6905,64 @@ describe("dialog chrome", () => {
   });
 });
 
-describe("the settings rail", () => {
-  /** The strip's chips, in the order they are drawn. */
-  const chips = (app: VueWrapper) => app.findAll(".settings-nav-group button");
+describe("the settings navigation", () => {
+  /** The two navigation rows. */
+  const groups = (app: VueWrapper) => app.findAll(".settings-groups button");
+  const chips = (app: VueWrapper) => app.findAll(".settings-sections button");
   /** The cards on screen, by the id the page gave them. */
   const shown = (app: VueWrapper) => app.findAll(".settings-section")
     .filter(card => (card.element as HTMLElement).style.display !== "none")
     .map(card => card.attributes("id"));
-  /** The cluster a name heads, found by the words inside it. */
-  const cluster = (app: VueWrapper, word: string) =>
-    app.findAll(".settings-nav-group").find(node => node.text().includes(word))!;
+  const group = (app: VueWrapper, label: string) => groups(app).find(node => node.text() === label)!;
+  const chip = (app: VueWrapper, label: string) => chips(app)
+    .find(node => node.text().split(" · ")[0] === label);
+  /** Open a card by name, whichever group it lives in. */
+  const openCard = async (app: VueWrapper, label: string) => {
+    for (const button of groups(app)) {
+      await button.trigger("click");
+      await flushPromises();
+      const target = chip(app, label);
+      if (!target) continue;
+      await target.trigger("click");
+      await flushPromises();
+      return;
+    }
+    throw new Error(`no settings card named ${label}`);
+  };
 
-  it("puts every card one click from the strip, with the group names as labels", async () => {
-    // Ten cards behind two rows of controls: four groups, then the open
-    // group's cards under them.  Every card but a group's first was two clicks
-    // away, and the group names were a second name for a place the cards
-    // already named — 系统 held 软件更新 and 诊断与维护, and neither of those
-    // words is 系统.  One row of chips is the whole of the page's navigation
-    // now, and a group is a word beside the chips it introduces.  See U37.
+  it("puts the groups one row above their cards, and every card one click from a group", async () => {
+    // The rail was fourteen rows under four headings: taller than the page at
+    // the window's minimum height, so reaching a card meant scrolling the rail
+    // first.  A group is now a control of its own, and the row under it only
+    // carries that group's cards — five at most, one row at any width.
     const app = mount(App);
     try {
       await flushPromises();
       await app.get('[aria-label="设置"]').trigger("click");
       await flushPromises();
-      expect(chips(app).map(chip => chip.text())).toEqual([
-        "常规", "快捷键", "剪贴板历史", "粘贴与录制", "文件", "同步", "局域网发现", "网络与高级", "翻译",
-        "安全", "数据备份", "软件更新", "诊断与维护", "关于",
+      expect(groups(app).map(node => node.text())).toEqual(["通用", "连接", "数据", "系统"]);
+      // The first group's cards fill the second row; nothing from another group
+      // is in it.
+      expect(chips(app).map(node => node.text())).toEqual([
+        "常规", "快捷键", "剪贴板历史", "粘贴与录制", "文件",
       ]);
-      // One click from the strip to the last card, which used to be a group
-      // tab and then a chip.
-      await chips(app)[12].trigger("click");
+      await group(app, "系统").trigger("click");
+      await flushPromises();
+      expect(chips(app).map(node => node.text())).toEqual(["软件更新", "诊断与维护", "关于"]);
+      // One click from the second row to the card.
+      await chip(app, "诊断与维护")!.trigger("click");
       expect(shown(app)).toEqual(["settings-diagnostics"]);
-      // The four names are over their runs of chips and are not controls: no
-      // chip carries a group's name, and nothing at that level opens anything.
-      const labels = app.findAll(".settings-nav-label");
-      expect(labels.map(label => label.text())).toEqual(["通用", "连接", "数据", "系统"]);
-      expect(labels.map(label => label.element.tagName)).toEqual(["P", "P", "P", "P"]);
-      expect(chips(app).some(chip => labels.map(l => l.text()).includes(chip.text()))).toBe(false);
-      // Each name is the accessible name of the cluster it heads, and the
-      // visible copy is hidden from the tree so the group is named once.
-      const groups = app.findAll('.settings-nav [role="group"]');
-      expect(groups.map(group => group.attributes("aria-label"))).toEqual(["通用", "连接", "数据", "系统"]);
-      expect(groups[0].get(".settings-nav-label").attributes("aria-hidden")).toBe("true");
+      // The rows are named for a screen reader, and the open group says so.
+      expect(app.get(".settings-groups").attributes("aria-label")).toBe("设置分组");
+      expect(app.get(".settings-sections").attributes("aria-label")).toBe("设置分区");
+      expect(group(app, "系统").attributes("aria-pressed")).toBe("true");
+      expect(group(app, "通用").attributes("aria-pressed")).toBe("false");
     } finally {
       app.unmount();
     }
   });
 
-  it("draws the About card from the settings rail, with the version and the three links", async () => {
+  it("draws the About card from the settings navigation, with the version and the three links", async () => {
     // The About body used to be a native-menu-only dialog: no visible control
     // opened it, so the version and the chord sheet were reachable only by
     // knowing they existed.  The card is the way in; the menu still opens the
@@ -6797,8 +6974,7 @@ describe("the settings rail", () => {
       await flushPromises();
       await app.get('[aria-label="设置"]').trigger("click");
       await flushPromises();
-      const about = chips(app).find(chip => chip.text() === "关于")!;
-      await about.trigger("click");
+      await openCard(app, "关于");
       expect(shown(app)).toEqual(["settings-about"]);
       const card = app.get("#settings-about");
       // The version is the running build's, and the licence is a line of text
@@ -6826,12 +7002,11 @@ describe("the settings rail", () => {
     }
   });
 
-  it("dims the chips a query misses, and the names over them", async () => {
-    // The counts stayed where they were — a chip still says how many places in
-    // its card hold the query, and the line under the box still counts cards.
-    // What changed is the level the dimming happens at: a group is no longer a
-    // control that can be dimmed, so the name dims with the chips it introduces
-    // and a bright name over dimmed chips is never left behind.  See U37.
+  it("dims the cards a query misses, and the groups over them", async () => {
+    // While a query is up the second row shows every card in the page, because
+    // a match that needed the query dropped to reach would be a match the
+    // search hid.  Each chip still says how many places in its card hold the
+    // query, and a group dims only when nothing in it matches.
     const app = mount(App);
     try {
       await flushPromises();
@@ -6843,49 +7018,58 @@ describe("the settings rail", () => {
       // than anyone does.
       await new Promise(resolve => setTimeout(resolve, 200));
       await flushPromises();
-      // 中继 is named by two cards now — the sync card's own limits and the
-      // file card's relay-paste limit — so two chips hold it, one in each of
-      // two groups.
-      const matched = chips(app).filter(chip => chip.classes("has-match"))
-        .map(chip => chip.text().split(" · ")[0]);
-      const dimmed = chips(app).filter(chip => chip.classes("dimmed")).map(chip => chip.text());
+      // 中继 is named by two cards — the sync card's own limits and the file
+      // card's relay-paste limit — one in each of two groups.
+      expect(chips(app)).toHaveLength(14);
+      const matched = chips(app).filter(node => node.classes("has-match"))
+        .map(node => node.text().split(" · ")[0]);
+      const dimmed = chips(app).filter(node => node.classes("dimmed")).map(node => node.text());
       expect(matched).toEqual(["文件", "同步"]);
       // Nothing is left neutral while a query is up: every chip either holds
       // the query or is reported as not holding it.
       expect(matched.length + dimmed.length).toBe(chips(app).length);
       expect(dimmed).toContain("剪贴板历史");
-      // A group's name dims only when nothing in it matches.
-      expect(cluster(app, "通用").get(".settings-nav-label").classes("dimmed")).toBe(false);
-      expect(cluster(app, "连接").get(".settings-nav-label").classes("dimmed")).toBe(false);
-      expect(cluster(app, "数据").get(".settings-nav-label").classes("dimmed")).toBe(true);
-      // And with the query dropped, every name is bright again.
+      // A group dims only when nothing in it matches.
+      expect(group(app, "通用").classes("dimmed")).toBe(false);
+      expect(group(app, "连接").classes("dimmed")).toBe(false);
+      expect(group(app, "数据").classes("dimmed")).toBe(true);
+      expect(group(app, "系统").classes("dimmed")).toBe(true);
+      // And with the query dropped, the row is the open group's cards again and
+      // every group is bright.
       await app.get(".settings-search-clear").trigger("click");
       await flushPromises();
-      expect(app.findAll(".settings-nav-label.dimmed")).toHaveLength(0);
+      expect(app.findAll(".settings-groups button.dimmed")).toHaveLength(0);
+      expect(app.findAll(".settings-sections button.dimmed")).toHaveLength(0);
+      expect(chips(app)).toHaveLength(5);
     } finally {
       app.unmount();
     }
   });
 
-  it("keeps the unsaved-edit dot on the chip, now that every chip is on screen", async () => {
-    // The dot moved down a level with the chips.  It sat on the group tab as
-    // well as on the card because a card inside a closed group was a card the
-    // reader could not see; with all ten on screen the dot on the card is the
-    // whole answer, and the group's copy could only ever say "somewhere in
-    // here".  See U37.
+  it("keeps the unsaved-edit dot on the card, and on the group that hides it", async () => {
+    // The group tab carries the dot while its cards are closed: without it,
+    // switching groups would make a pending change on the card just left look
+    // saved.  The card's own dot is the precise answer once the group is open.
     const app = mount(App);
     try {
       await flushPromises();
       await app.get('[aria-label="设置"]').trigger("click");
       await flushPromises();
-      expect(app.findAll(".settings-nav .settings-edited")).toHaveLength(0);
+      expect(app.findAll(".settings-sections .settings-edited")).toHaveLength(0);
+      expect(app.findAll(".settings-groups .settings-edited")).toHaveLength(0);
       await app.get("#settings-general input").setValue("Desktop");
       await flushPromises();
-      const chip = (name: string) => chips(app).find(node => node.text() === name)!;
-      expect(chip("常规").find(".settings-edited").exists()).toBe(true);
-      // One dot, on the card whose field changed.
-      expect(app.findAll(".settings-nav .settings-edited")).toHaveLength(1);
-      expect(chip("诊断与维护").find(".settings-edited").exists()).toBe(false);
+      expect(chip(app, "常规")!.find(".settings-edited").exists()).toBe(true);
+      expect(group(app, "通用").find(".settings-edited").exists()).toBe(true);
+      // One dot per row, on the card whose field changed and on its group.
+      expect(app.findAll(".settings-sections .settings-edited")).toHaveLength(1);
+      expect(app.findAll(".settings-groups .settings-edited")).toHaveLength(1);
+      // Open another group: its chips hold no edit, but the group that does is
+      // still marked on the row above.
+      await group(app, "系统").trigger("click");
+      await flushPromises();
+      expect(app.findAll(".settings-sections .settings-edited")).toHaveLength(0);
+      expect(group(app, "通用").find(".settings-edited").exists()).toBe(true);
     } finally {
       app.unmount();
       vi.mocked(bridge.settings).mockResolvedValue({ settings: { device_name: "Local" } } as any);

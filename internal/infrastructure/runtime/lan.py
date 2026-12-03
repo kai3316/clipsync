@@ -243,6 +243,28 @@ _CONNECT_FAILURE_REASONS = frozenset(
 # fault to report, not a loop to run.
 _CAPTURE_CHECK_DELAY = 3.0
 
+# Presence notices are coalesced rather than reported the moment the transport
+# says a link is up or down.  A sleeping Mac is accepted and then dropped by the
+# LAN heartbeat on a half-minute cycle (``LAN_HEARTBEAT_INTERVAL`` +
+# ``LAN_HEARTBEAT_TIMEOUT``), and the transport's reconnect ladder brings it
+# back seconds later; every one of those edges used to become a 已连接/已断开
+# notice.  These three windows are what turn that stream into the transitions a
+# reader can actually act on.  They are module constants rather than tunables
+# because the values are part of the behaviour the sidecar tests pin, and a test
+# drives them (with ``LanRuntime._presence_clock``) instead of sleeping through
+# them.
+#
+# A link is only announced as connected after it has stayed up this long.
+PRESENCE_CONNECT_DELAY = 20.0
+# Once announced, a link is only announced as disconnected after it has stayed
+# down this long.  A peer that reconnects inside the window was never gone from
+# the reader's point of view, so the pending notice is cancelled outright.
+PRESENCE_DISCONNECT_GRACE = 60.0
+# The floor between two notices for one peer, whatever the transitions were.
+# The windows above coalesce one flap; this is the guard against a peer that
+# keeps crossing them.
+PRESENCE_NOTICE_MIN_INTERVAL = 300.0
+
 
 def _short_fingerprint(certificate_pem):
     """Short fingerprint of a pinned certificate; '' when absent or malformed."""
@@ -629,10 +651,13 @@ class LanRuntime:
         self._persist_dirty = False
         # When a progress event was last published (see _progress_ready).
         self._progress_at = 0.0
-        # Presence and pairing transitions the legacy host detected by polling:
-        # the last connected set, and per peer the pending code plus whether it
-        # was already announced (``(code, first_seen, announced)``).
-        self._connected_seen = set()
+        # Presence and pairing transitions the legacy host detected by polling.
+        # ``_presence_notices`` is the per-peer debounce state the connected/
+        # disconnected notices are decided from (see
+        # ``_presence_notice_events``); ``_pairing_seen`` is per peer the pending
+        # code plus whether it was already announced
+        # (``(code, first_seen, announced)``).
+        self._presence_notices = {}
         self._pairing_seen = {}
         # A peer whose presented certificate no longer matches its pin is
         # rejected, and the certificate it presented is held here until the user
@@ -4785,6 +4810,13 @@ class LanRuntime:
                     "LAN runtime teardown: the state loop did not stop within the budget"
                 )
                 ok = False
+        # Presence notices are clocked by the state loop stopped above; nothing
+        # may fire once the loop is gone, and a notice half-way through its
+        # window is not news for a runtime that will not wake again.  Drop the
+        # pending state rather than carrying a stopped runtime's debounce with
+        # it (`_publish` is also gated on the state, this makes it explicit).
+        with self._lock:
+            self._presence_notices.clear()
         with self._idle:
             # A straggling background task holds ownership: say so rather than
             # let the caller report a bare timeout.
@@ -6403,6 +6435,15 @@ class LanRuntime:
         invite on the same connection — chatting with an unpaired device must
         not look like a pairing request — can suppress them, exactly like the
         legacy debounce.
+
+        The connected/disconnected notices are debounced by
+        :meth:`_presence_notice_events`: the transport's own heartbeat and
+        reconnect ladder flap a sleeping peer on a half-minute cycle, and that
+        is transport behaviour to keep, not a thing to tell the reader about
+        every time.  The peers whose link came up on this pass are returned by
+        that method separately, because the enroll offer and delivery retry
+        below are not notices and have to keep running with
+        ``config.notify_device_connect`` off.
         """
         # Only a live conversation suppresses the notice: a closed session
         # must not silence this device's pairing notices forever.
@@ -6412,27 +6453,16 @@ class LanRuntime:
             if session["status"] == "active"
         }
         now = time.monotonic()
-        events = []
-        arrived = set()
         with self._lock:
             # A peer carrying an ending notice is on this link for the notice's
             # sake: the runtime dials it itself so the retry has somewhere to
             # land.  Both fronts render `device.connected` as a "connected"
             # notice, and saying that a second after the user broke the pairing
             # would contradict the thing they just did.  The transition is still
-            # recorded below, so it is not announced a tick later instead.
+            # recorded by the debounce state, so it is not announced a tick
+            # later instead.
             ending = {pid for pid, (kind, _) in self._deferred.items() if kind in ENDING_MSG_TYPES}
-            for pid in sorted(connected - self._connected_seen):
-                arrived.add(pid)
-                if pid not in ending:
-                    events.append(
-                        ("device.connected", {"device_id": pid, "name": names.get(pid) or pid[:12]})
-                    )
-            for pid in sorted(self._connected_seen - connected):
-                events.append(
-                    ("device.disconnected", {"device_id": pid, "name": names.get(pid) or pid[:12]})
-                )
-            self._connected_seen = set(connected)
+            events, arrived = self._presence_notice_events(connected, names, ending)
             for pid, entry in pending.items():
                 code, name = entry[1], entry[2]
                 seen = self._pairing_seen.get(pid)
@@ -6476,6 +6506,149 @@ class LanRuntime:
         for pid in sorted(arrived):
             self.delivery.retry_peer(pid)
             self.internet_pairing.offer_enroll(pid)
+
+    def _presence_clock(self):
+        """The monotonic clock the presence-notice windows are measured on.
+
+        A seam rather than configuration: the three windows are tens of seconds
+        and a test drives them to their edges instead of sleeping through them.
+        Read under ``_lock``, with the debounce state it advances.
+        """
+        return time.monotonic()
+
+    def _presence_notice_events(self, connected, names, ending):
+        """The debounced connected/disconnected notices due on this pass.
+
+        Called with ``_lock`` held, from :meth:`_publish_presence`.  One state
+        machine per peer is what separates a real transition from the transport's
+        flap: a sleeping Mac is accepted and dropped by the LAN heartbeat on a
+        half-minute cycle, so the up edge alone is not news.
+
+          * a link that comes up is held for ``PRESENCE_CONNECT_DELAY`` before
+            it is announced;
+          * once announced, a link that goes down is held for
+            ``PRESENCE_DISCONNECT_GRACE``; a peer that is back inside that
+            window cancels the pending disconnect, and because it was never
+            announced as gone, no connected notice is due for the way back
+            either — the whole flap is silent;
+          * two notices for one peer never land closer than
+            ``PRESENCE_NOTICE_MIN_INTERVAL``, and a suppressed one is logged;
+          * with ``config.notify_device_connect`` off no notice is published at
+            all.  The transition is still consumed, so turning the setting back
+            on does not replay the connections that happened while it was off.
+
+        Returns ``(events, arrived)``: the ``(name, payload)`` rows to publish,
+        and the peers whose link came up since the previous pass.  ``arrived``
+        is deliberately independent of the notice setting and of the windows:
+        the enroll offer and the delivery retry below are not notices, and
+        gating them would have made the setting turn off the network too.
+        """
+        notify = bool(getattr(self.config, "notify_device_connect", True))
+        now = self._presence_clock()
+        state = self._presence_notices
+        events = []
+        arrived = set()
+        # Advance the observed transitions first: what is announced below is
+        # decided from this pass's connectivity, never from the previous one.
+        for pid in connected:
+            entry = state.get(pid)
+            if entry is None:
+                # The first sighting of this peer.  It keeps a state entry even
+                # when no notice is ever published, so a reconnect has a pending
+                # disconnect to cancel and the minimum interval survives the peer
+                # going quiet.
+                state[pid] = {
+                    "up": True,
+                    "up_since": now,
+                    "down_since": None,
+                    "announced": False,
+                    "last_notice": 0.0,
+                }
+                arrived.add(pid)
+            elif not entry["up"]:
+                entry["up"] = True
+                entry["up_since"] = now
+                # Back before ``PRESENCE_DISCONNECT_GRACE``: the reader was
+                # never told this peer left, so the pending notice is dropped
+                # here rather than published and then contradicted.
+                entry["down_since"] = None
+                arrived.add(pid)
+        for pid, entry in state.items():
+            if entry["up"] and pid not in connected:
+                entry["up"] = False
+                entry["up_since"] = None
+                entry["down_since"] = now
+        for pid in sorted(connected):
+            entry = state[pid]
+            if entry["announced"] or entry["up_since"] is None:
+                continue
+            if now - entry["up_since"] < PRESENCE_CONNECT_DELAY:
+                continue
+            # The edge is consumed whether or not it is announced: an
+            # ending-notice link and the suppressed cases below must not be
+            # retried on the next tick, or the retry is the stream again.
+            entry["announced"] = True
+            if pid in ending:
+                continue
+            if not notify:
+                continue
+            if not self._presence_notice_due(entry, now, pid, "connected"):
+                continue
+            entry["last_notice"] = now
+            events.append(
+                ("device.connected", {"device_id": pid, "name": names.get(pid) or pid[:12]})
+            )
+        for pid in sorted(state):
+            entry = state[pid]
+            if entry["up"] or not entry["announced"]:
+                # The reader was never told this peer was here, so there is
+                # nothing to take back; the pruning loop below removes it.
+                continue
+            if entry["down_since"] is None:
+                continue
+            if now - entry["down_since"] < PRESENCE_DISCONNECT_GRACE:
+                continue
+            entry["announced"] = False
+            if not notify:
+                continue
+            if not self._presence_notice_due(entry, now, pid, "disconnected"):
+                continue
+            entry["last_notice"] = now
+            events.append(
+                ("device.disconnected", {"device_id": pid, "name": names.get(pid) or pid[:12]})
+            )
+        # A peer that is down, has nothing left to announce, and whose last
+        # notice is old enough for the minimum interval to have run out has no
+        # state left worth keeping.  A peer that is still up keeps its entry so
+        # a flap cancels the disconnect instead of starting a new announcement;
+        # the interval is part of the condition so a peer that just went quiet
+        # does not forget the notice the reader was told about.
+        for pid in list(state):
+            entry = state[pid]
+            if entry["up"] or entry["announced"]:
+                continue
+            if (
+                entry["down_since"] is not None
+                and now - entry["down_since"] < PRESENCE_DISCONNECT_GRACE
+            ):
+                continue
+            if entry["last_notice"] and now - entry["last_notice"] < PRESENCE_NOTICE_MIN_INTERVAL:
+                continue
+            state.pop(pid, None)
+        return events, arrived
+
+    @staticmethod
+    def _presence_notice_due(entry, now, pid, kind):
+        """Whether one presence notice may go out now, logging a suppression."""
+        if entry["last_notice"] and now - entry["last_notice"] < PRESENCE_NOTICE_MIN_INTERVAL:
+            logger.info(
+                "Presence notice for %s (%s) suppressed: %.0fs since the last one",
+                pid[:12],
+                kind,
+                now - entry["last_notice"],
+            )
+            return False
+        return True
 
     def _nameable_device(self, pid):
         """True when *pid* names a device this machine has actually seen.

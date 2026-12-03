@@ -981,8 +981,10 @@ pub(crate) async fn recover() -> Result<Value, BridgeError> {
         .map_err(|error| launch_failed(&program, &error))?;
     let output = child.stdout.take().ok_or_else(BridgeError::unavailable)?;
     // The frame arrives before the process does any other work, so this bound
-    // only covers moving files aside and opening the history database.
-    let frame = tokio::time::timeout(Duration::from_secs(30), async {
+    // covers copying the data files aside and moving the damaged ones.  A large
+    // history database can take a while to copy; the window has already shown
+    // its pending state, and a timeout here would abandon the pass halfway.
+    let frame = tokio::time::timeout(Duration::from_secs(180), async {
         read_frame(&mut BufReader::new(output)).await
     })
     .await
@@ -1002,7 +1004,10 @@ pub(crate) async fn recover() -> Result<Value, BridgeError> {
     let value = protocol::decode(&frame)?;
     protocol::validate(&value, None)?;
     match value["type"].as_str() {
-        Some("recovered") => Ok(value["items"].clone()),
+        Some("recovered") => Ok(json!({
+            "items": value["items"].clone(),
+            "snapshot": value["snapshot"].clone(),
+        })),
         Some("fatal") => Err(Bridge::remote_error(&value["error"])),
         _ => Err(protocol::invalid()),
     }

@@ -80,6 +80,24 @@ fn text(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.is_empty())
 }
 
+/// The pre-repair snapshot report carried by a `recovered` frame.
+///
+/// `path` and `error` are nullable on purpose: a repair with nothing to copy
+/// (or one whose copy failed) still reports the shape, so the host never has to
+/// guess between "no snapshot was taken" and "the sidecar is too old to say".
+fn recovery_snapshot(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.len() == 3
+        && object.contains_key("path")
+        && object.contains_key("files")
+        && object.contains_key("error")
+        && (value["path"].is_null() || text(&value["path"]))
+        && value["files"].as_u64().is_some()
+        && (value["error"].is_null() || text(&value["error"]))
+}
+
 fn error(value: &Value) -> bool {
     fields(value, &["code", "message", "retryable"])
         && text(&value["code"])
@@ -104,7 +122,10 @@ pub fn validate(value: &Value, session: Option<&str>) -> Result<(), BridgeError>
             // The one-shot recovery pass. It has no session by construction —
             // the running sidecar is exactly what could not start — so a frame
             // claiming to be one is rejected once a session exists.
-            session.is_none() && fields(value, &["type", "items"]) && value["items"].is_array()
+            session.is_none()
+                && fields(value, &["type", "items", "snapshot"])
+                && value["items"].is_array()
+                && recovery_snapshot(&value["snapshot"])
         }
         Some("response") => {
             session.is_some()
@@ -220,16 +241,33 @@ mod tests {
     #[test]
     fn accepts_a_recovery_report_only_without_a_session() {
         let session = "e1f13c26-1caf-4b03-876c-17d921bd7d49";
+        let snapshot = json!({"path": "C:/data/backups/pre-repair-1", "files": 3, "error": null});
         let recovered = json!({"type":"recovered","items":[
             {"artifact":"config","reason":"unreadable","files":["config.json.corrupt-1"]}
-        ]});
+        ],"snapshot": snapshot});
         assert!(validate(&recovered, None).is_ok());
-        assert!(validate(&json!({"type":"recovered","items":[]}), None).is_ok());
+        assert!(validate(
+            &json!({"type":"recovered","items":[],"snapshot":{"path":null,"files":0,"error":null}}),
+            None
+        )
+        .is_ok());
+        // A failed snapshot is still a report, not a second error frame.
+        assert!(validate(
+            &json!({"type":"recovered","items":[],"snapshot":{"path":null,"files":0,"error":"snapshot could not be written"}}),
+            None
+        )
+        .is_ok());
         // A recovery report can only come from the one-shot pass, and never
         // with the extra field an error frame would need.
         assert!(validate(&recovered, Some(session)).is_err());
+        assert!(validate(&json!({"type":"recovered","items":[]}), None).is_err());
         assert!(validate(&json!({"type":"recovered"}), None).is_err());
         assert!(validate(&json!({"type":"recovered","items":{}}), None).is_err());
+        assert!(validate(
+            &json!({"type":"recovered","items":[],"snapshot":{"path":null,"files":"0","error":null}}),
+            None
+        )
+        .is_err());
         assert!(validate(
             &json!({"type":"recovered","items":[],"error":{"code":"X","message":"x","retryable":false}}),
             None

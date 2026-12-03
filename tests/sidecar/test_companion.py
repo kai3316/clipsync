@@ -238,6 +238,29 @@ def test_web_panel_factory_reset_and_restart_reach_the_host(
     assert events[-1]["data"] == {"reason": "restart"}
 
 
+def test_stopping_the_companion_turns_remote_access_off(controlled_companion, monkeypatch):
+    """A stopped companion cannot serve remote access; the switch goes with it.
+
+    The tunnel used to outlive a manual stop to answer 503, and the remote switch
+    stayed on, so the card read "远程访问已开启" over a service that was not
+    running.  Stopping the service is now one act that also turns the remote
+    access off, and persists that.
+    """
+    app, rpc = controlled_companion
+    rpc.call("companion.configure", {"enabled": True, "port": free_port()})
+    app.config.companion_remote_enabled = True
+    app.config.companion_remote_token = "remote-token-for-stop"
+    synced = []
+    monkeypatch.setattr(app, "_sync_companion_tunnel", lambda: synced.append(True))
+
+    stopped = rpc.call("companion.configure", {"enabled": False})
+
+    assert stopped["running"] is False
+    assert app.config.companion_remote_enabled is False
+    assert load().companion_remote_enabled is False
+    assert synced == [True]
+
+
 def test_web_panel_remote_access_toggle_moves_the_listener(controlled_companion):
     app, rpc = controlled_companion
     base, token = started_companion(rpc)

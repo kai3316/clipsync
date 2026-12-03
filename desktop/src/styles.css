@@ -304,6 +304,12 @@ header p { margin-top: 7px; font-size: 12px; }
    joined the row.  With the cluster kept together, a narrow window wraps the
    whole group under the search instead of splitting it. */
 .favorites-toolbar > .search { flex: 1 1 240px; width: auto; min-width: 140px; }
+/* The toolbar pins under the favourites tabs, the way the history and transfer
+   toolbars pin to the top: the search and the actions are the way through a
+   long list, and scrolling to the bottom used to leave only the tabs.  The
+   tabs' own height is the offset — 50px at every width two tabs fit on one
+   row, which is why the number is a variable rather than a guess per breakpoint. */
+.favorites-toolbar { --favorites-tabs-height: 50px; position: sticky; top: var(--favorites-tabs-height); z-index: 5; background: var(--page); padding: 8px 0; }
 .favorites-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
 .favorites-toolbar-actions > button { flex-shrink: 0; }
 /* A `<select>` in a toolbar takes the row's control height and what the row has
@@ -750,37 +756,22 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
   color: var(--accent-text);
   background: var(--accent-soft);
 }
-/* The version line, and the one button the row's two update entries became.
-   It sits where the probe's report sits and is trimmed the same way: one
-   sentence, one action, no box of its own.  `wrap` so the button falls under
-   the sentence in a narrow column rather than squeezing it into three words a
-   line — the sentence is the part that has to be read. */
+/* The version line: one sentence, no action.  The row used to grow here with a
+   third line carrying 发送更新/获取更新, which made the one row with a version
+   note taller than every neighbour for an action that also lives in the row's
+   menu; the action moved there, with the version entry it belongs to. */
 .device-version-note {
-  /* Icon, sentence, action — three tracks, so the button keeps the right edge
-     whether the sentence is one line or four.  The flex version let the button
-     wrap under the text when a peer advertised a much older version, which is
-     exactly the row the note exists for. */
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
   padding: 0;
   margin-top: -6px;
   line-height: 1.4;
 }
-/* The sentence takes the room the button does not need; it is the reason the
-   line exists and the button is what one does about it. */
-.device-version-note > span { min-width: 0; }
+/* The sentence takes the room the row leaves; it is the reason the line exists. */
+.device-version-note > span { flex: 0 1 auto; min-width: 0; }
 .device-version-note__icon { flex-shrink: 0; color: var(--muted); }
-.device-version-note > button {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: var(--control);
-  padding: 0 12px;
-  font-size: 13px;
-}
 /* Last in the row's actions and drawn as the one destructive entry there: the
    trash sat between 发送更新 and the row's repair entries in the same grey at the
    same size, which is how a device gets removed while its neighbour is being
@@ -884,31 +875,18 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
    when they decide they wanted the other one.  It is the only pinned row on
    these pages — the device toolbar used to pin itself to the same offset, and
    two opaque strips at `top: 0` would sit on each other. */
-.page-tabs, .settings-nav { position: sticky; top: 0; z-index: 4; background: var(--page); border-bottom: 1px solid var(--line); }
-.page-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 14px 0 0; }
-/* The settings page's strip is one run of chips.  It used to stack two rows —
-   the four groups, then the open group's cards — which made a card one click
-   deep and made the group a place to be rather than a name to read.  Running
-   them together puts all ten cards in front of the reader at once; the run
-   wraps, so the strip is still two lines at this width, but no line is a
-   question the next one answers.  See U37. */
-.settings-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 30px; padding: 9px 0 8px; }
+.page-tabs { position: sticky; top: 0; z-index: 4; background: var(--page); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 14px 0 0; }
 /* Two rules are undone from the sidebar's `nav button`: those buttons fill the
    rail and sit flush left, and a strip of tabs reads as buttons that are only
    as wide as their words. */
-.page-tabs button, .settings-nav button { width: auto; min-height: 0; border: 0; background: none; color: var(--muted); }
-/* With one row there is nothing left to tell apart, so the strip keeps the
-   chips and only the page tabs keep the underline. */
-.page-tabs button { padding: 7px 11px 9px; border-bottom: 2px solid transparent; border-radius: 0; font-size: 13px; }
-.page-tabs button:hover:not(:disabled), .settings-nav button:hover:not(:disabled) { color: inherit; background: none; }
+.page-tabs button { width: auto; min-height: 0; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); padding: 7px 11px 9px; font-size: 13px; }
+.page-tabs button:hover:not(:disabled) { color: inherit; background: none; }
 /* The third rule undone from the sidebar's `nav button`: its *active* state
    fills the row with `--accent-soft`, which is the right look for a page tab
-   only in the form of the underline below.  The bare `background: none` on line
-   335 covers the resting tabs and loses to it here, because `nav button.active`
-   is a class deeper than `nav button`; declaring it again on the active
-   selector settles it, since this one out-ranks both.  The settings chips are
-   chips (`.settings-nav-group button.active`), so the fill it asks for is the
-   one they already have. */
+   only in the form of the underline below.  The bare `background: none` on the
+   resting rule covers the resting tabs and loses to it here, because
+   `nav button.active` is a class deeper than `nav button`; declaring it again
+   on the active selector settles it, since this one out-ranks both. */
 .page-tabs button.page-tab--active { color: var(--accent-text); background: none; border-bottom-color: var(--accent-solid); }
 /* A tab whose panel holds something the reader has not dealt with yet: the
    favorites editor carries the same `*` its own heading does, because a draft
@@ -923,6 +901,11 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
 /* A page that is a card layout and nothing else takes the page gutter itself:
    the settings page's own wrapper carries it, and this is the same gutter. */
 .ai-page { margin: 0 var(--page-gutter); }
+/* The AI page's cards have no label/control row above their lists, so a block
+   there starts at the card's edge.  `.setting-block` indents by the settings
+   name column for a card that does have such rows; on this page that indent was
+   the ~190px of empty space to the left of every filter box and list status. */
+.ai-page .setting-block { margin-inline-start: 0; }
 .cert-list { display: grid; gap: 10px; margin: 0 0 24px; padding: 0; list-style: none; }
 .cert-list li { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
 .cert-list strong { overflow-wrap: anywhere; }
@@ -1333,67 +1316,112 @@ button.danger-outline:hover:not(:disabled),
    for 530px of content -- and the save bar was the plainest case of it: a 111px button
    alone in a 1060px bar, 87% empty.  At 715 the field column is 525px, which is the 340px
    field, its hint, and nothing that is only ever blank. */
-/* The settings page is a rail and a card, not a strip of eleven chips over one
-   card.  The old strip wrapped into two rows at the window's ordinary width and
-   read as two tables of contents stacked on top of each other; the rail keeps
-   the groups visible while the card beside it shows exactly one section. */
+/* The settings page is one full-width column: a two-row navigation above the
+   card, not a rail beside it.  The rail held fourteen entries under four
+   headings; at the window's minimum height it was taller than the page, so
+   reaching a card meant scrolling the rail before scrolling the card.  The
+   navigation is its own block now, and the card gets the whole width — which is
+   also what keeps a 340px select and its label from squeezing each other at the
+   sizes this window actually allows. */
 .settings-layout {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
-  gap: 0 24px;
-  padding: 22px 0 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 20px 0 0;
   align-items: start;
 }
-/* Search and navigation are one rail column.  Keeping them in a wrapper stops
- * a tall card on the right from forcing the first grid row to grow and pushing
- * the navigation down with a blank strip under the search box. */
-.settings-rail { grid-column: 1; min-width: 0; align-self: start; }
-.settings-search { display: grid; gap: 6px; padding: 0 0 14px; }
-.settings-nav {
+/* The navigation is one rounded surface rather than bare rows on the page
+   background.  It docks under the page title with page-coloured space above it,
+   so a scrolled card cannot run into the title bar, and its border keeps it
+   distinct from the card below. */
+.settings-toolbar {
   position: sticky;
   top: 0;
-  display: grid;
-  gap: 18px;
-  align-content: start;
-  align-self: start;
-  padding: 0;
+  z-index: 5;
+  padding: 12px 0;
+  background: var(--page);
 }
-/* A group is a run of sections under one small heading, not a row of pills:
-   the heading says what the section names have in common, and each section is
-   a full-width row that can be scanned down the rail. */
-.settings-nav-group { display: grid; gap: 2px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--line); }
-.settings-nav-group:first-child { padding-top: 0; border-top: 0; }
-.settings-nav-label { margin: 0 0 5px 9px; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); }
-.settings-nav-label.dimmed { opacity: 0.5; }
-.settings-nav-group button { width: 100%; justify-content: flex-start; text-align: left; padding: 7px 9px; border: 1px solid transparent; border-radius: 8px; }
-.settings-nav-group button:hover:not(:disabled) { border-color: var(--line); background: var(--surface); }
-.settings-nav-group button.active { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text); }
-.settings-form { grid-column: 2; }
-/* The search.  It sits above the strip because it is about all eleven cards,
-   and it is not part of the strip: a reader with a query in mind should not
-   have to guess which section holds it.  The strip dims the cards the query
-   does not reach and counts the ones it does; the ones it reaches are the
-   cards the page shows while the query is up.  It scrolls away while the strip
-   stays, because the strip is the way back to a card and the box is a way to
-   find one. */
-.settings-search { display: grid; gap: 6px; padding: 0 0 12px; }
+.settings-navcard {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-soft);
+}
+/* The group row and the search share one line: groups at the left, search at
+   the right.  Three stacked rows put more navigation above the card than the
+   card itself had content; two is the minimum that still names a group and the
+   card in it. */
+.settings-navline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.settings-search { flex: 0 1 320px; min-width: 200px; margin-left: auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 8px; padding: 0; }
 .settings-search input { width: 100%; }
 .settings-search-clear { justify-self: start; }
-.settings-search-status { margin: 0; font-size: 12px; color: var(--muted); }
-.settings-nav button.has-match { color: var(--accent-text); }
-.settings-nav button.dimmed { opacity: 0.5; }
+.settings-search-status { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--muted); }
+/* The four groups.  A segmented row rather than labels over the chips: the top
+   row chooses the group, the second row the card in it, and both are visible at
+   once without either growing past the window. */
+.settings-groups { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 1 auto; }
+.settings-groups button,
+.settings-sections button {
+  width: auto;
+  min-height: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  padding: 6px 11px;
+  justify-content: flex-start;
+  text-align: left;
+}
+.settings-groups button:hover:not(:disabled),
+.settings-sections button:hover:not(:disabled) { border-color: var(--line); background: var(--surface); color: inherit; }
+.settings-groups button { font-weight: 600; }
+.settings-groups button.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.settings-sections-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding-top: 9px; border-top: 1px dashed var(--line); }
+.settings-sections { display: flex; flex-wrap: wrap; flex: 1 1 320px; gap: 4px; min-width: 0; }
+.settings-sections button.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.settings-sections button.has-match { color: var(--accent-text); }
+.settings-groups button.dimmed,
+.settings-sections button.dimmed { opacity: 0.5; }
 .settings-match-count { color: var(--accent-text); }
 
 /* A card the reader has typed into and not saved.  The page shows one card, so
    the Save bar can say something is pending without being able to say where;
    this says where, beside the card's own name.  It is a dot rather than a
    colour on the entry, because the entry's colour already means which card is
-   on screen. */
-.settings-nav button .settings-edited { margin-left: 6px; flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-solid); }
+   on screen.  The group row carries the same dot while the card is in another
+   group, since that is the only place it can be seen from there. */
+.settings-groups .settings-edited,
+.settings-sections .settings-edited {
+  display: inline-block;
+  margin-left: 6px;
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  vertical-align: middle;
+}
 /* What the query found inside a card.  The mark goes on the element whose own
    text matched, so a row's name lights up rather than the whole row. */
 .settings-hit { color: var(--accent-text); }
-.settings-form { display: grid; gap: 16px; min-width: 0; max-width: 900px; }
+/* The form is the page's one column: the sticky navigation surface, then the
+   open card.  The top gap is the breathing room under the page title; the
+   bottom padding is the space below the last card. */
+.settings-form { display: grid; gap: 16px; min-width: 0; padding-bottom: 24px; }
 /* Phone Companion: two jobs in one card — the same-network service and the
    relay for a phone that is elsewhere.  They used to be one column of controls
    with no seam between starting a port, clearing a token and turning on a
@@ -1590,20 +1618,20 @@ button.danger-outline:hover:not(:disabled),
 /* A 36px control holding one 13px line leaves 9px above that line: the label's
    first line sits on the same line as the control's. */
 .setting-name { grid-column: 1; padding-top: 9px; line-height: 1.45; }
-.setting-control { grid-column: 2; min-width: 0; display: grid; gap: 5px; align-content: start; }
+.setting-control { grid-column: 2; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; align-content: start; }
 /* The hint under a field used to be `.setting-hint`, which was `.note` written
    out a second time — the same three declarations, under a name that said which
    page it was on.  There is one quiet line in this window and it is `.note`;
    what the settings page adds to it is its own top margin, which is
    `.setting-note`. */
-/* A checkbox has no name of its own, so its box goes in the column the controls
-   above it start in and the text follows the box: one vertical line of controls
-   down the card, whatever kind they are.  The template keeps both columns —
-   "one column, and the control says `grid-column: 2`" is a row that summons an
-   implicit second track, which is what pushed every checkbox in this page to the
-   far right edge of its card. */
-.setting--check { align-items: center; min-height: 40px; padding: 4px 0; }
-.setting--check .setting-control { display: flex; align-items: center; justify-content: flex-start; gap: 9px; }
+/* A checkbox has no name of its own, so it starts at the card's left edge and
+   the text follows it: one run of rows down the card, whichever kind they are.
+   It used to keep the two-column grid and leave the name column empty, which put
+   every box at the control column — a 217px indent at the window's minimum
+   width, reading as a row that belongs to the setting above it. */
+.setting--check { align-items: start; min-height: 36px; padding: 4px 0; }
+.setting--check .setting-control { grid-column: 1; display: flex; align-items: flex-start; gap: 9px; }
+.setting--check .setting-control > input[type="checkbox"] { flex: none; margin-top: 2px; }
 /* A row that is only buttons.  It starts where the controls start, not where the
    names do: a button is an answer to the setting above it. */
 .setting-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 0; margin-inline-start: calc(var(--setting-name) + var(--setting-gap)); }
@@ -1984,7 +2012,10 @@ button.danger-outline:hover:not(:disabled),
 .settings-panel fieldset + .setting { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 9px; }
 /* The save bar rides the bottom of the scrolling area: the form is long enough
    that a button at the end of it is a button nobody scrolls to find. */
-.settings-save { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; justify-self: start; max-width: 100%; padding: 13px 22px; background: var(--page); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-soft); }
+/* The save actions live in the navigation surface, on the card row's far end:
+   what one does with the page is always visible, and the card's last row is
+   never covered by a floating bar. */
+.settings-save { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; flex: 0 1 auto; max-width: 100%; }
 /* What the bar has to say about the form: that something is pending, or that
    nothing is.  It sits after the button, so the bar reads "save — and by the
    way, there is something to save". */
@@ -2189,7 +2220,7 @@ button.danger-outline:hover:not(:disabled),
 /* The names are one line however many were dropped: the count is already said,
    and the row's height is the answer's, not the list's. */
 .staged-drop-names { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.speed-test { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.speed-test { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); min-width: 0; }
 /* The panel's word for how good the measurement is.  Its three colours are the
    panel's three readings — a fast link is the accent's own green, a middling one
    the warning amber, a slow one the failure red — which is also why this is the
@@ -2474,6 +2505,29 @@ button.danger-outline:hover:not(:disabled),
 .overview-skeleton-strip { min-height: 40px; }
 .overview-skeleton-card { min-height: 150px; background: var(--surface); border-style: dashed; }
 
+@media (max-height: 740px) {
+  /* A short window must not turn the window's own navigation into a scroll
+     area: the sidebar is the map of the application, and losing the top of it
+     (or its device footer) to a scrollbar is losing the map.  Everything in it
+     gets 23px shorter per row and the paddings around them tighten; at the
+     1024×600 minimum the whole column fits without scrolling.  `overflow-y`
+     stays `auto` as a fallback for a font that is taller than this build's. */
+  .sidebar { padding: 14px 12px 10px; }
+  .sidebar--collapsed { padding: 12px 6px 10px; }
+  .sidebar-top { padding-bottom: 10px; }
+  .sidebar--collapsed .sidebar-top { padding-bottom: 10px; }
+  nav { gap: 3px; }
+  nav button { min-height: 34px; padding: 5px 10px; }
+  .nav-group { gap: 3px; }
+  .nav-group + .nav-group { margin-top: 5px; }
+  .nav-group-label { padding: 2px 10px 0; font-size: 10px; }
+  .nav-group:first-of-type > .nav-group-label { padding-top: 4px; }
+  .sidebar-settings { margin-top: 6px; padding-top: 6px; }
+  .sidebar-footer { padding-top: 10px; gap: 6px; }
+  .local-device { font-size: 12px; }
+  .local-device svg { width: 15px; height: 15px; }
+}
+
 @media (max-width: 1000px) {
   /* The gutter is the one number a narrow window moves, and everything placed by
      it moves with it: the page header, the toolbar, the lists and their filter
@@ -2493,12 +2547,12 @@ button.danger-outline:hover:not(:disabled),
   nav button { padding: 10px; justify-content: center; }
   /* Below this width the settings rail becomes a strip above the card: a
      190px rail and a usable form do not both fit. */
-  .settings-layout { grid-template-columns: minmax(0, 1fr); }
-  .settings-search, .settings-nav, .settings-form { grid-column: 1; grid-row: auto; }
-  .settings-nav { position: static; display: flex; flex-wrap: wrap; gap: 8px 18px; }
-  .settings-nav-group { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-  .settings-nav-label { margin-left: 2px; }
-  .settings-nav-group button { width: auto; }
+  /* The settings navigation is one column at every width now; below this the
+     toolbar keeps the card's own indent so the two rows line up with the fields
+     under them, and the search takes the full width. */
+  .settings-toolbar { padding-inline: 16px; }
+  .settings-navline { flex-direction: column; align-items: stretch; }
+  .settings-search { flex: 1 1 auto; min-width: 0; max-width: none; margin-left: 0; grid-template-columns: minmax(0, 1fr); }
   header { padding: 24px var(--page-gutter) 20px; flex-wrap: wrap; }
   .toolbar { padding: 18px var(--page-gutter); }
   /* Three tracks rather than two, and the checkbox takes the first on its own
@@ -2540,8 +2594,6 @@ button.danger-outline:hover:not(:disabled),
      settings they switch between start on one line; it stays stuck, because it
      is the only way between the cards and a narrow window has the least room to
      scroll back in. */
-  .settings-nav { padding-left: 16px; padding-right: 16px; }
-  .settings-search { padding: 0 16px 12px; }
   .settings-section { padding: 0 16px 14px; }
   .setting { grid-template-columns: minmax(0, 1fr); gap: 6px; min-height: 0; padding: 7px 0; }
   /* Folded to one column, both children have to be told so: the row's own
@@ -2555,7 +2607,7 @@ button.danger-outline:hover:not(:disabled),
   /* Folded to one column: there is no second column left to line up with, and
      zeroing the two widths zeroes every indent derived from them. */
   .settings-section { --setting-name: 0px; --setting-gap: 0px; }
-  .settings-save { padding: 13px 16px; }
+  .settings-save { flex: 1 1 100%; justify-content: flex-start; }
   /* Narrow: the name takes a line of its own and the progress bar the second, so
      a long filename is not squeezed by the controls beside it.  The row needs
      four columns rather than three, and that is arithmetic rather than taste:
@@ -2899,3 +2951,350 @@ button.danger-outline:hover:not(:disabled),
   .onboarding-finish-group { justify-items: stretch; }
   .onboarding-finish-group .onboarding-finish { width: 100%; }
 }
+
+/* Pages whose top bars must not cover the list: the page frame is fixed and
+   only the region below the bars scrolls.  `.content` used to scroll the whole
+   page, which made the card under a sticky toolbar look cut off at the top --
+   on the library the card's border disappeared behind the bar, and on transfers
+   the active card surfaced as a fragment under it. */
+.content--fixed { overflow: hidden; }
+.content--fixed > .favorites-view,
+.content--fixed > .transfers-view { flex: 1 1 auto; min-height: 0; }
+.content--fixed .favorites-view { margin-bottom: 0; }
+.content--fixed .favorites-view > .page-tabs { position: static; flex: 0 0 auto; }
+.content--fixed .favorites-view > .page-col {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  margin: 16px 0 0;
+  overflow: hidden;
+}
+.content--fixed #favorites-panel-edit { overflow-y: auto; padding-bottom: 16px; }
+.content--fixed .favorites-toolbar { position: static; flex: 0 0 auto; }
+.content--fixed .favorites-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  grid-template-rows: minmax(0, 1fr);
+}
+.content--fixed .favorites-groups { align-self: start; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
+.content--fixed .favorites-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.content--fixed .transfers-view { padding-bottom: 0; }
+.content--fixed .transfers-view > .toolbar { position: static; flex: 0 0 auto; }
+.content--fixed .transfers-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  padding: 8px var(--page-gutter) 16px;
+  overscroll-behavior: contain;
+}
+.content--fixed .transfers-body > * { margin: 0; }
+@media (max-width: 1000px) {
+  .content--fixed .favorites-workspace { grid-template-rows: auto minmax(0, 1fr); }
+}
+
+/* History, devices and AI also get a fixed bar and one scrolling region below
+   it.  Their toolbars were sticky over a whole-page scroller, so rows slid under
+   them; here the frame is fixed and the rows scroll inside it, the way the send
+   bar and the transfer cards now do. */
+.content--fixed > .history-frame { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.content--fixed .history-frame > .toolbar { position: static; flex: 0 0 auto; }
+.content--fixed .history-frame > .history-filters { flex: 0 0 auto; }
+.content--fixed .history-frame > .history-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.content--fixed .history-frame > .pagination { flex: 0 0 auto; }
+.content--fixed > .device-list { display: flex; flex-direction: column; min-height: 0; padding-bottom: 0; }
+.content--fixed .device-toolbar { position: static; flex: 0 0 auto; }
+.content--fixed .device-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 20px; }
+.content--fixed > .ai-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.content--fixed .ai-page > .page-tabs { position: static; flex: 0 0 auto; }
+.content--fixed .ai-page > .page-col { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 16px 0 16px; }
+
+/* The settings card was denser than the navigation above it: rows at 44px, a
+   legend 2px under its rule, and only 16px at the card's foot.  The page has the
+   room, so the rows and the groups get real space between them. */
+.settings-panel .settings-section { padding: 0 24px 22px; }
+.settings-panel .settings-section > h2 { padding: 22px 0 14px; }
+.settings-panel .setting { padding: 10px 0; min-height: 48px; }
+.settings-panel .setting-name { padding-top: 11px; }
+.settings-panel fieldset { margin-top: 20px; }
+.settings-panel fieldset > legend { padding: 20px 0 4px; }
+.settings-panel fieldset + .setting { margin-top: 16px; padding-top: 12px; }
+.settings-panel .setting-note { margin: 10px 0 2px; }
+.settings-panel .settings-section p { line-height: 1.7; }
+.settings-form { gap: 20px; }
+@media (max-width: 1000px) {
+  .settings-panel .settings-section { padding: 0 16px 16px; }
+}
+/* A fixed bar needs an edge where the scrolling region begins, or the first
+   clipped row reads as part of the bar. */
+.content--fixed .history-frame > .toolbar,
+.content--fixed .device-toolbar,
+.content--fixed .transfers-view > .toolbar { border-bottom: 1px solid var(--line); }
+/* A checkbox row has no name column, so its control spans the card.  Left at
+   `grid-column: 1` it kept the empty 168px name track and every label, example
+   and inline hint wrapped inside that width while the rest of the card stayed
+   blank -- 身份证号's example broke after "如" with 500px free to its right. */
+.setting--check .setting-control { grid-column: 1 / -1; }
+.setting--check .setting-control > span { flex: 1 1 auto; min-width: 0; }
+/* The AI tool list is the one checkbox row with a second column: its paths sit
+   beside the tool name, so its control must stay in the first column. */
+.ai-page .setting--check .setting-control { grid-column: 1; }
+/* The example after a category and the "takes effect now" hint belong on the
+   label's line: they are short, and a line of their own was one more thing to
+   read before the next box. */
+.filter-example, .setting-inline-note { display: inline; margin: 0 0 0 8px; font-size: 11px; }
+/* The clip's kind is a badge on the metadata line now, so the gap before that
+   line is one gap rather than the old preview-to-kind and kind-to-badges pair. */
+.history-content p { margin-bottom: 4px; }
+.history-meta { margin-top: 4px; }
+.history-pinned { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-line); }
+/* History's top is one card with two rows: find a clip, then filter and select.
+   It used to be three strips — search, chips, and a selection row inside the
+   scrolling list — with three rules and three paddings before the first record. */
+.history-toolbar {
+  flex: 0 0 auto;
+  margin: 14px var(--page-gutter) 0;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.history-toolbar .toolbar {
+  position: static;
+  margin: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+}
+.history-toolbar-main .search { flex: 1 1 auto; min-width: 0; }
+.history-toolbar-main .search input { width: 100%; }
+.history-toolbar .chip--sort { margin-left: 0; flex: none; }
+.history-toolbar .history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 0;
+  padding: 9px 0 0;
+  border-top: 1px dashed var(--line);
+}
+.history-filter-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.history-bulk-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-left: auto; }
+.history-selected-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.history-toolbar .batch-actions { gap: 4px; }
+.history-list { margin: 12px var(--page-gutter) 0; }
+.content--fixed .history-frame > .history-toolbar { flex: 0 0 auto; }
+@media (max-width: 1000px) {
+  .history-toolbar-main { flex-wrap: wrap; }
+  .history-toolbar-main .search { flex-basis: 100%; }
+  .history-bulk-tools { margin-left: 0; }
+}
+.history-toolbar .chip { padding: 5px 9px; }
+.history-toolbar .history-filter-chips { flex: 1 1 auto; min-width: 0; }
+.history-toolbar .history-bulk-tools { flex: 0 0 auto; }
+.history-toolbar .batch-actions .icon-button { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+/* The same toolbar-card shape the history page now wears, on every page with a
+   top bar.  A rounded surface separates the bar from the content it controls,
+   instead of another full-width strip ruled off from it. */
+.content--fixed .transfers-view > .toolbar,
+.content--fixed .device-toolbar,
+.content--fixed .favorites-toolbar,
+.content--fixed .ai-page > .page-tabs,
+.content--fixed .favorites-view > .page-tabs {
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  position: static;
+}
+.content--fixed .transfers-view > .toolbar { margin: 14px var(--page-gutter) 8px; padding: 10px 12px; }
+.content--fixed .device-toolbar { margin: 14px 0 8px; padding: 10px 12px; }
+.content--fixed .favorites-toolbar { margin: 0 0 4px; padding: 8px 10px; }
+.content--fixed .ai-page > .page-tabs { margin: 14px 0 0; padding: 6px; }
+.content--fixed .favorites-view > .page-tabs { margin: 14px 0 10px; padding: 6px; }
+.content--fixed .favorites-view > .page-col { margin-top: 10px; }
+.content--fixed .page-tabs { border-bottom: 0; }
+.content--fixed .page-tabs button { border-bottom: 0; border-radius: 8px; padding: 7px 12px; }
+.content--fixed .page-tabs button.page-tab--active { background: var(--accent-soft); color: var(--accent-text); }
+/* The favourites toolbar and the groups share one card, the way the history
+   page's search and filters do.  The groups were a 200px sidebar inside the
+   workspace card; as a row of pills above the list they leave the list the full
+   width of its card. */
+.favorites-topbar {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.content--fixed .favorites-toolbar { background: none; border: 0; padding: 0; margin: 0; }
+.favorites-topbar .favorites-toolbar { position: static; }
+.favorites-groupbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.favorites-groupbar-label { margin-right: 2px; font-size: 12px; color: var(--muted); }
+.favorites-groupbar .group-line { flex: 0 0 auto; }
+.favorites-groupbar .group-row { width: auto; gap: 8px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; }
+.favorites-groupbar .group-row:hover:not(:disabled) { background: var(--surface); }
+.favorites-groupbar .group-row.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); }
+.favorites-groupbar .group-more { flex: 0 0 26px; width: 26px; height: 26px; border-radius: 999px; }
+.favorites-groupbar .group-input { width: 160px; }
+.favorites-workspace { grid-template-columns: minmax(0, 1fr); }
+/* One centered column for the AI page, with the same gap under the title that
+   the settings page has.  The four tool rows are now only their names; their
+   paths are in the tooltip instead of a second column of tildes. */
+.ai-page {
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0 var(--page-gutter);
+  box-sizing: border-box;
+}
+.content--fixed .ai-page > .page-tabs { margin: 18px 0 0; }
+.content--fixed .ai-page > .page-col { margin: 16px 0 16px; }
+.ai-page .setting--check .setting-control { grid-column: 1 / -1; }
+.ai-page .setting--check { padding: 9px 0; min-height: 42px; }
+.ai-tool-paths { display: none; }
+/* The scrolling body keeps the page gutter in its own padding; the old `> *`
+   margin gave it the gutter a second time, so the cards sat 36px inside the
+   send bar's card on each side. */
+.content--fixed .transfers-view > .transfers-body { margin: 0; }
+/* The reading and its verdict are two tokens, not one. */
+.speed-test .speed-quality { margin-left: 6px; }
+/* The companion page's toolbar: service state and power on one line, then the
+   switch between the same-network page and the relay page. */
+.companion-page { display: flex; flex-direction: column; gap: 12px; }
+.companion-toolbar {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  background: var(--card-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+.companion-toolbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.companion-toolbar-title { display: grid; gap: 2px; min-width: 0; }
+.companion-toolbar-title strong { font-size: 14px; }
+.companion-toolbar-title .note { margin: 0; }
+.companion-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.companion-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding-top: 9px; border-top: 1px dashed var(--line); }
+.companion-tabs button {
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.companion-tabs button:hover:not(:disabled) { background: var(--surface); color: inherit; }
+.companion-tabs button.active { background: var(--accent-soft); color: var(--accent-text); }
+.companion-tab-mark { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent-solid); vertical-align: 1px; }
+.companion-grid { padding-top: 0; }
+.companion-grid > .companion-card--local, .companion-grid > .companion-card--remote { order: 0; }
+/* The discovery diagnostics are a dialog now: a summary strip, then one row per
+   check with its own verdict, instead of a card wedged into the device page. */
+.discovery-dialog { display: grid; gap: 10px; }
+.discovery-dialog-summary { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0; }
+.discovery-dialog-chip { padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; }
+.discovery-dialog-chip--ok { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-line); }
+.discovery-dialog-chip--warn { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); }
+.discovery-dialog-chip--fail { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
+.modal .discovery-dialog-list { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; }
+.modal .discovery-dialog-list li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.discovery-dialog-mark { font-weight: 700; line-height: 1.4; }
+.discovery-dialog-copy { display: grid; gap: 3px; min-width: 0; }
+.discovery-dialog-copy strong { font-size: 13px; }
+.discovery-dialog-copy p { margin: 0; overflow-wrap: anywhere; line-height: 1.55; }
+.discovery-dialog-verdict { font-size: 11px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; white-space: nowrap; color: var(--muted); }
+.discovery-dialog-row--ok .discovery-dialog-mark { color: var(--accent-text); }
+.discovery-dialog-row--warn .discovery-dialog-mark { color: var(--warn-text); }
+.discovery-dialog-row--fail .discovery-dialog-mark { color: var(--danger-text); }
+.discovery-dialog-row--ok .discovery-dialog-verdict { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
+.discovery-dialog-row--warn .discovery-dialog-verdict { color: var(--warn-text); border-color: var(--warn-line); background: var(--warn-soft); }
+.discovery-dialog-row--fail .discovery-dialog-verdict { color: var(--danger-text); border-color: var(--danger-line); background: var(--danger-soft); }
+/* The favourites editor is a dialog with the page's form in it. */
+.favorite-editor-dialog { width: min(760px, calc(100vw - 36px)); max-height: calc(100vh - 32px); padding: 24px 26px; }
+.favorite-editor-dialog .favorite-editor { max-width: none; margin: 0; }
+/* A group and its 更多 button are one pill: the button was a detached circle
+   beside the bordered name, which read as two controls with a gap between them. */
+.favorites-groupbar .group-line {
+  gap: 0;
+  padding: 0 2px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.favorites-groupbar .group-line.active { border-color: var(--accent-line); background: var(--accent-soft); }
+.favorites-groupbar .group-line .group-row { border: 0; border-radius: 0; background: none; padding: 5px 8px 5px 11px; }
+.favorites-groupbar .group-line.active .group-row { background: none; color: var(--accent-text); }
+.favorites-groupbar .group-line .group-more { width: 24px; height: 24px; flex-basis: 24px; margin-right: 2px; border-radius: 999px; color: var(--muted); }
+.favorites-groupbar .group-line .group-more:hover:not(:disabled) { background: var(--card-bg); color: inherit; }
+.favorites-groupbar .group-line .group-row:hover:not(:disabled) { background: var(--card-bg); }
+/* The discovery dialog's report scrolls before the dialog grows the height of
+   the window, and its action row is not flush against the last check. */
+.discovery-dialog-list { max-height: min(46vh, 380px); overflow-y: auto; padding-right: 2px; }
+.discovery-dialog + .modal-actions { margin-top: 16px; }
+/* The companion panel was a card inside a card: the outer section drew the same
+   border and background as the card it held, so the two edges showed through
+   each other.  The inner card is the surface now. */
+.companion-page .companion-panel { background: none; border: 0; border-radius: 0; padding: 0; }
+/* ── One spacing rhythm across the pages ──────────────────────────────────
+   Every fixed page puts its toolbar 14px under the title bar, leaves 12px to
+   the content region, and uses the same 12px between stacked cards.  The
+   values had drifted: 8px on the devices page, 10 on favourites, 16 between
+   transfer cards and 20 in settings. */
+.content--fixed .transfers-view > .toolbar { margin: 14px var(--page-gutter) 12px; }
+.content--fixed .transfers-body { padding: 0 var(--page-gutter) 16px; gap: 12px; }
+.content--fixed .device-toolbar { margin: 14px 0 12px; }
+.content--fixed .favorites-view > .page-col { margin: 14px 0 0; gap: 12px; }
+.content--fixed .ai-page > .page-tabs { margin: 14px 0 0; }
+.content--fixed .ai-page > .page-col { margin: 12px 0 16px; }
+.history-list { margin: 12px var(--page-gutter) 0; }
+.chat-layout { margin: 14px var(--page-gutter) 16px; gap: 12px; }
+.companion-page { gap: 12px; }
+.companion-toolbar { margin: 14px 0 0; }
+/* The companion content is one card with a page's padding, not a smaller
+   card nested inside another one. */
+.companion-page .companion-panel { padding-bottom: 0; }
+.companion-card { padding: 18px 22px 20px; column-gap: 20px; }
+/* The grip owns the reorder gesture now; widen its hit area without moving the
+   row's text.  The HTML5 `draggable` attribute is deliberately false: Tauri's
+   native drop target keeps the webview from receiving those events on Windows. */
+.drag-handle { padding: 6px; margin: -6px 0 -6px -6px; touch-action: none; user-select: none; }
+/* A group is a drop target while a favourite is being dragged: the row can be
+   filed into it without opening the editor. */
+.favorites-groupbar .group-line.group-drop { border-color: var(--accent-solid); box-shadow: 0 0 0 2px var(--accent-soft); }
+/* The welcome CTA sits in the middle of the page, so its picker is a centred
+   popover: anchored under the button it ran off the bottom once the device list
+   was long.  The toolbar's own menu stays anchored under its button. */
+.chat-new-chat--welcome .chat-new-menu {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  right: auto;
+  transform: translate(-50%, -50%);
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(60vh, 420px);
+  z-index: 60;
+}
+/* One status line for the two link facts: the version disagreement and the
+   answer to the last update offer.  Two paragraphs made the one device that had
+   both visibly taller than every neighbour for two short sentences. */
+.device-version-note .device-note-sep { color: var(--line-strong); }
+.device-version-note .device-update-note { color: var(--muted); }

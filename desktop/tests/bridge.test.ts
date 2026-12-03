@@ -207,6 +207,8 @@ describe("browser isolation", () => {
     await bridge.quickPasteChoose("h1", true);
     await bridge.quickPasteClose();
     await bridge.quickPasteClose(true);
+    await bridge.quickPasteSetPinned(true);
+    await bridge.quickPasteResize(true);
     await bridge.quickPasteSettings();
     expect(vi.mocked(invoke).mock.calls).toEqual([
       // No delay means the host's own (~90 ms) wait; a caller that names one
@@ -226,6 +228,8 @@ describe("browser isolation", () => {
       // window back.
       ["quick_paste_close", { restoreMain: false }],
       ["quick_paste_close", { restoreMain: true }],
+      ["quick_paste_set_pinned", { pinned: true }],
+      ["quick_paste_resize", { compact: true }],
       ["quick_paste_settings", undefined],
     ]);
   });

@@ -236,6 +236,12 @@ _NUMERIC_SETTINGS_TYPES: dict[str, object] = {
     "max_file_mb": int,
     "confirm_large_file_mb": int,
     "relay_paste_max_mb": int,
+    # Scheduled backups.  The settings form submits its whole state, so these
+    # three travelled on every save and the two numbers were missing from this
+    # table: one click of 保存设置 was refused with a bare VALIDATION_ERROR
+    # whatever had been changed.
+    "auto_backup_interval_hours": int,
+    "auto_backup_keep": int,
 }
 
 
@@ -913,6 +919,7 @@ class Dispatcher:
                 ),
                 "auto_start": (bool, lambda _: True),
                 "auto_update_check": (bool, lambda _: True),
+                "auto_backup_enabled": (bool, lambda _: True),
                 "sound_enabled": (bool, lambda _: True),
                 "ui_animation_enabled": (bool, lambda _: True),
                 "source_tracking_enabled": (bool, lambda _: True),
@@ -1251,11 +1258,23 @@ class Dispatcher:
             validate_params(params, {})
             return self.app.backups()
         if method == "backups.create":
-            validate_params(params, {})
-            return self.app.create_backup()
+            validate_params(
+                params,
+                {"password": (str, lambda v: len(v) <= 1024)},
+            )
+            return self.app.create_backup(params.get("password", ""))
         if method == "backups.restore":
-            validate_params(params, {"path": (str, lambda v: 0 < len(v) <= 4096)}, ("path",))
-            return self.app.restore_backup(params["path"])
+            validate_params(
+                params,
+                {
+                    "path": (str, lambda v: 0 < len(v) <= 4096),
+                    "password": (str, lambda v: len(v) <= 1024),
+                },
+                ("path",),
+            )
+            return self.app.restore_backup(
+                params["path"], params.get("password", "")
+            )
         if method == "history.export":
             validate_params(
                 params,

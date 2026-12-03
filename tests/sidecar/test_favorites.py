@@ -212,7 +212,7 @@ def test_failed_migration_can_retry_without_completion_marker(repository, source
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("version", [2, 999, -1])
+@pytest.mark.parametrize("version", [3, 999, -1])
 def test_unknown_database_version_rejected_without_changes(repository, version):
     with sqlite3.connect(repository.db_path) as conn:
         conn.execute(f"PRAGMA user_version={version}")
@@ -226,6 +226,23 @@ def test_unknown_database_version_rejected_without_changes(repository, version):
         assert (
             conn.execute("SELECT name FROM sqlite_master WHERE name='favorites'").fetchone() is None
         )
+
+
+def test_encrypted_database_without_a_key_is_refused_not_shown_as_base64(repository):
+    """Version 2 says "rows are ciphertext"; no manager means no readable list.
+
+    Returning the stored base64 would look like corruption and could be copied
+    out as if it were the user's text.  The use case reports damaged data so the
+    window can ask for the identity/password instead.
+    """
+    from internal.infrastructure.persistence.favorites import set_encryption_manager
+
+    set_encryption_manager(None)
+    with sqlite3.connect(repository.db_path) as conn:
+        conn.execute("PRAGMA user_version=2")
+    with pytest.raises(ApplicationError) as error:
+        FavoritesUseCase(repository).list()
+    assert error.value.code == "DATA_INVALID"
 
 
 def test_batch_add_keeps_full_text_and_selection_order(repository):

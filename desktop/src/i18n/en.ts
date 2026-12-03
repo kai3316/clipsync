@@ -382,9 +382,13 @@ export const EN: Record<string, string> = {
   "工具": "Tools",
   "同一网络": "Same network",
   "手机通过浏览器访问这台电脑。": "Reach this computer from a phone browser.",
+  "手机伴侣": "Phone companion",
+  "手机伴侣分区": "Phone companion sections",
   "手机与电脑同一 Wi-Fi 时扫码打开。": "On the same Wi-Fi, scan the code to open it.",
   "跨网络经中继访问；端到端加密，会经第三方 MQTT。":
     "On another network, use the relay. End-to-end encrypted, through a third-party MQTT server.",
+  "远程访问依赖手机伴侣服务：关闭服务时，远程访问也会一起关闭。":
+    "Remote access depends on the phone companion service: turning the service off turns remote access off with it.",
   "手机访问地址": "Phone access address",
   "手机服务端口": "Phone service port",
   "手机服务未启动": "Phone service is not running",
@@ -554,6 +558,7 @@ export const EN: Record<string, string> = {
   "没有匹配的记录": "No matching records",
   "多个关键词用空格分隔，需同时包含；也可以只留一个词再试。": "Spaces separate terms and every one has to match — or try leaving just one word.",
   "桌面窗口连接后显示本地记录": "Local records appear once the desktop window connects",
+  "全选": "Select all",
   "全选当前页": "Select all on this page",
   "复制记录": "Copy record",
   // The right-click menu.  Its wording is the legacy menu's own, catalog key
@@ -758,11 +763,11 @@ export const EN: Record<string, string> = {
   "不可达": "Unreachable",
   "（只能浏览）": " (browse only)",
   "该设备版本过旧，只能浏览，不能作为迁移来源": "That device runs an older version; its files can be browsed but not migrated from",
+  "点上面的会话切换，或点「发起新对话」找一台设备。":
+    "Switch chats above, or use Start a new chat to find a device.",
   "选择一个会话": "Choose a conversation",
   "正在读取聊天…": "Loading conversations…",
-  "或者点左边的设备，开始一段新对话。": "Or pick a device on the left to start a new one.",
   "暂无聊天会话": "No conversations",
-  "正在读取会话…": "Loading sessions…",
   // The three empty states that used to say 暂无 and stop: each now names what
   // the page is for and offers the one action that fills it.
   "去设备页": "Go to devices",
@@ -919,12 +924,6 @@ export const EN: Record<string, string> = {
   "收藏库暂不可用": "Favorites are unavailable",
   "收藏条目": "Favorites",
   // The page's two tabs: the library, and the editor opened out of it.
-  "收藏列表": "Favorites",
-  "编辑器": "Editor",
-  "收藏页分区": "Favorites sections",
-  "编辑器里有未保存的修改": "The editor has unsaved changes",
-  "没有正在编辑的收藏": "Nothing is open in the editor",
-  "在收藏列表里点一条右边的铅笔来编辑它，或者在这里新建一条。": "Pick a favorite's pencil in the list to edit it, or start a new one here.",
   "新建": "New",
   "新建收藏": "New favorite",
   "编辑": "Edit",
@@ -1037,6 +1036,7 @@ export const EN: Record<string, string> = {
   "数据": "Data",
   "系统": "System",
   "设置分区": "Settings sections",
+  "设置分组": "Settings groups",
   "主题": "Theme",
   "跟随系统": "System",
   "浅色": "Light",
@@ -1161,6 +1161,43 @@ export const EN: Record<string, string> = {
     "This changes your current data. Do not quit the app while it runs.",
   "打开数据文件夹": "Open data folder",
   "打开备份文件夹": "Open backup folder",
+  // Backup passwords and the scheduled backup card (1.4.1).  A password is per
+  // archive: it is forwarded to the sidecar, never written to the config, so
+  // every string here has to say that a forgotten password means a lost archive.
+  "备份密码": "Backup password",
+  "这个备份已加密，请输入密码": "This backup is encrypted; enter its password.",
+  "备份密码不正确，请重试": "That backup password is not correct. Try again.",
+  "这个备份已加密。忘记密码将无法恢复；密码不会被保存。":
+    "This backup is encrypted. Without the password it cannot be restored, and the password is not stored anywhere.",
+  "备份包含设置、剪贴板历史和收藏夹，保存在数据文件夹的 backups 目录。":
+    "A backup contains your settings, clipboard history and favorites, and is saved in the data folder's backups directory.",
+  "为这个备份设置密码": "Set a password for this backup",
+  "加密后文件为 .csbak，恢复时必须输入密码；忘记密码将无法恢复。":
+    "With a password the file is a .csbak and restoring it requires that password; a forgotten password cannot be recovered.",
+  "确认备份密码": "Confirm backup password",
+  "密码较短，建议至少 8 个字符；密码不会被保存，忘记后无法找回。":
+    "That password is short; at least 8 characters is recommended. It is not stored, so it cannot be recovered.",
+  "请输入备份密码": "Enter a backup password",
+  "备份密码过长": "That backup password is too long",
+  "两次输入的密码不一致": "The two passwords do not match",
+  "已创建加密备份：{path}（恢复时需要这个密码）":
+    "Encrypted backup created: {path} (the password is needed to restore it)",
+  "自动备份": "Automatic backups",
+  "按下面的间隔自动创建，保存在备份文件夹里；改完按「保存设置」生效":
+    "Created automatically at the interval below, in the backup folder; press Save settings to apply a change.",
+  "备份间隔（小时）": "Backup interval (hours)",
+  "两次自动备份之间至少间隔多少小时（1–168）":
+    "Minimum hours between automatic backups (1–168)",
+  "保留份数": "Copies to keep",
+  "只保留最新这些份自动备份；手动备份永远不会被自动删除（1–50）":
+    "Keep only this many of the newest automatic backups; manual backups are never deleted automatically (1–50).",
+  "开启应用加密密码后，自动备份也会用该密码加密（恢复时需要它）；没有设置密码时，自动备份是普通的备份文件。":
+    "With an app encryption password set, automatic backups are encrypted with it too (and need it to restore); without one they are ordinary backup files.",
+  "最近一次自动备份：{date}": "Last automatic backup: {date}",
+  "还没有自动备份": "No automatic backup yet",
+  "自动": "Automatic",
+  "手动": "Manual",
+  "已加密": "Encrypted",
   "导入历史": "Import history",
   "导出 CSV": "Export CSV",
   "导出 JSON": "Export JSON",
@@ -1203,6 +1240,9 @@ export const EN: Record<string, string> = {
   "只有读取其他应用数据或受保护目录时才需要完全磁盘访问；普通剪贴板同步和手动选择文件不需要。":
     "Full Disk Access is only needed to read other apps' data or protected folders; normal clipboard sync and files chosen with the picker do not need it.",
   "暂时无法获取诊断信息": "Diagnostics are unavailable right now",
+  "正常 {count}": "{count} passed",
+  "检测中 {count}": "{count} still checking",
+  "需要处理 {count}": "{count} need attention",
   "总体状态：": "Overall status:",
   "修复防火墙": "Fix firewall",
   "已请求修复防火墙规则": "Requested the firewall rule repair",
@@ -1882,11 +1922,14 @@ export const EN: Record<string, string> = {
     "The device identity is regenerated, so every other device has to be paired again.",
   "用旧身份加密的剪贴板历史将无法再解密。":
     "Clipboard history encrypted with the old identity can no longer be decrypted.",
-  "移走的文件留在同一个数据目录里，文件名后缀是 .corrupt- 加时间戳。修复前建议先打开数据文件夹，把整个目录复制一份留档。":
-    "The moved files stay in the same data folder with a .corrupt-<timestamp> suffix. Before repairing, open the data folder and copy the whole directory as a backup.",
+  "修复前会自动把当前数据文件复制到备份文件夹（pre-repair- 开头的目录），再把这些文件改名移走（文件名后缀是 .corrupt- 加时间戳）。两者都不会删除任何文件。":
+    "Before repairing, the current data files are copied to the backup folder (a pre-repair directory), then renamed aside with a .corrupt-<timestamp> suffix. Neither step deletes anything.",
   "已将 {count} 个损坏的文件移到一旁（保留在原数据目录，不会删除）。":
     "Moved {count} damaged file(s) aside — they are kept in the data folder, not deleted.",
-  "先打开数据文件夹留一份": "Open the data folder and take a copy first",
+  "修复前的完整数据已自动保存到备份文件夹（pre-repair- 快照）。":
+    "The complete pre-repair data was saved to the backup folder (a pre-repair snapshot).",
+  "修复前快照未能保存，建议现在打开数据文件夹手动复制一份。":
+    "The pre-repair snapshot could not be saved; open the data folder and copy it by hand now.",
   "正在修复": "Repairing",
   "确认修复": "Repair now",
   "本机文件未加密": "Files on this machine are not encrypted",
@@ -2049,6 +2092,12 @@ export const EN: Record<string, string> = {
   // the 粘贴面板 ("paste panel"): the old 快速粘贴 name described the shortcut,
   // not the surface, and the panel is also opened by tray and button.
   "粘贴面板": "Paste panel",
+  "固定面板（点击其他位置不关闭）": "Pin panel (clicking elsewhere will not close it)",
+  "取消固定面板": "Unpin panel",
+  "固定（点击其他位置不关闭）": "Pin (clicking elsewhere will not close it)",
+  "取消固定": "Unpin",
+  "小窗模式": "Compact window",
+  "标准窗口": "Full-size window",
   "粘贴面板（{shortcut}）": "Paste panel ({shortcut})",
   "搜索剪贴板历史": "Search clipboard history",
   "搜索剪贴板历史…": "Search clipboard history…",

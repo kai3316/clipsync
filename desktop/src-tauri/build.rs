@@ -151,6 +151,8 @@ fn main() {
             "quick_paste_favorites",
             "quick_paste_choose_favorite",
             "quick_paste_close",
+            "quick_paste_set_pinned",
+            "quick_paste_resize",
             "quick_paste_settings",
             "prepare_paste_entry",
             "cancel_paste_entry",

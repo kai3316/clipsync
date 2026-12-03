@@ -5,6 +5,24 @@ import { bridge } from "../src/api/bridge";
 import type { HistoryItem, HistoryPage, SidecarEvent, TransfersPage } from "../src/api/types";
 import { setLocale, t } from "../src/i18n";
 
+/** The overlay remembers the compact shape in localStorage; this environment's
+ *  jsdom may expose no storage, so give it one rather than skipping the memory
+ *  the feature is defined by. */
+if (!window.localStorage) {
+  const store = new Map<string, string>();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+      setItem: (key: string, value: string) => { store.set(key, String(value)); },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => { store.clear(); },
+      key: (index: number) => [...store.keys()][index] ?? null,
+      get length() { return store.size; },
+    },
+  });
+}
+
 // The overlay's own commands, the two on-demand paste verbs, the transfer list
 // its progress panel reads, and the forwarded sidecar events.
 vi.mock("../src/api/bridge", () => ({
@@ -13,6 +31,8 @@ vi.mock("../src/api/bridge", () => ({
     quickPasteList: vi.fn(),
     quickPasteChoose: vi.fn(),
     quickPasteClose: vi.fn(),
+    quickPasteSetPinned: vi.fn(),
+    quickPasteResize: vi.fn(),
     quickPasteChooseFavorite: vi.fn(),
     quickPasteFavorites: vi.fn(),
     preparePasteEntry: vi.fn(),
@@ -100,7 +120,12 @@ describe("quick paste overlay", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     setLocale("zh-CN");
+    window.localStorage.clear();
     sidecarHandler = undefined;
+    vi.mocked(bridge.quickPasteSetPinned).mockImplementation(async (pinned: boolean) => ({ pinned }));
+    vi.mocked(bridge.quickPasteResize).mockImplementation(async (compact: boolean) => ({
+      compact, width: compact ? 480 : 760, height: compact ? 340 : 520,
+    }));
     vi.mocked(bridge.quickPasteChoose).mockResolvedValue({ ok: true });
     vi.mocked(bridge.quickPasteClose).mockResolvedValue({ ok: true });
     vi.mocked(bridge.preparePasteEntry).mockResolvedValue({ requested: true });
@@ -117,7 +142,10 @@ describe("quick paste overlay", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    window.localStorage.clear();
     vi.mocked(bridge.quickPasteSettings).mockReset();
+    vi.mocked(bridge.quickPasteSetPinned).mockReset();
+    vi.mocked(bridge.quickPasteResize).mockReset();
     vi.mocked(bridge.quickPasteList).mockReset();
     vi.mocked(bridge.quickPasteChoose).mockReset();
     vi.mocked(bridge.quickPasteClose).mockReset();
@@ -1127,5 +1155,80 @@ describe("on-demand paste of a remote file", () => {
       expect(bridge.quickPasteChoose).toHaveBeenCalledTimes(2);
       expect(bridge.preparePasteEntry).toHaveBeenCalledTimes(1);
     } finally { wrapper.unmount(); }
+  });
+});
+
+
+/** The panel's own strip: pin it open, shrink it, and keep the list state a pin
+ *  exists to protect. */
+describe("the panel's own strip", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setLocale("zh-CN");
+    window.localStorage.clear();
+    vi.mocked(bridge.quickPasteSettings).mockResolvedValue({
+      language: "zh-CN", auto_paste_enabled: true,
+    } as never);
+    vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([hit()]));
+    vi.mocked(bridge.quickPasteClose).mockResolvedValue({ ok: true });
+    vi.mocked(bridge.quickPasteSetPinned).mockImplementation(async (pinned: boolean) => ({ pinned }));
+    vi.mocked(bridge.quickPasteResize).mockImplementation(async (compact: boolean) => ({
+      compact, width: compact ? 480 : 760, height: compact ? 340 : 520,
+    }));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    window.localStorage.clear();
+    vi.mocked(bridge.quickPasteSettings).mockReset();
+    vi.mocked(bridge.quickPasteList).mockReset();
+    vi.mocked(bridge.quickPasteClose).mockReset();
+    vi.mocked(bridge.quickPasteSetPinned).mockReset();
+    vi.mocked(bridge.quickPasteResize).mockReset();
+  });
+
+  async function mountStrip() {
+    const wrapper = mount(QuickPaste);
+    await flushPromises();
+    await flushPromises();
+    return wrapper;
+  }
+
+  it("keeps a pinned panel open through the blur that dismisses it", async () => {
+    const app = await mountStrip();
+    await app.get('[aria-label="固定面板（点击其他位置不关闭）"]').trigger("click");
+    await flushPromises();
+    expect(bridge.quickPasteSetPinned).toHaveBeenCalledWith(true);
+    expect(app.find(".quick-paste-bar__button--on").exists()).toBe(true);
+
+    window.dispatchEvent(new Event("blur"));
+    await flushPromises();
+    expect(bridge.quickPasteClose).not.toHaveBeenCalled();
+
+    // Unpin: the same click away is the dismissal it always was.
+    await app.get('[aria-label="取消固定面板"]').trigger("click");
+    await flushPromises();
+    expect(bridge.quickPasteSetPinned).toHaveBeenLastCalledWith(false);
+    window.dispatchEvent(new Event("blur"));
+    await flushPromises();
+    expect(bridge.quickPasteClose).toHaveBeenCalled();
+    app.unmount();
+  });
+
+  it("switches to the compact shape and remembers it for the next opening", async () => {
+    const app = await mountStrip();
+    await app.get('[aria-label="小窗模式"]').trigger("click");
+    await flushPromises();
+    expect(bridge.quickPasteResize).toHaveBeenCalledWith(true);
+    expect(app.get(".quick-paste").classes()).toContain("quick-paste--compact");
+    expect(window.localStorage.getItem("clipsync.quick-paste.compact")).toBe("1");
+    app.unmount();
+
+    // The host window is reused, so the remembered shape has to be re-applied to
+    // it on the next mount rather than shown at the wrong size.
+    vi.mocked(bridge.quickPasteResize).mockClear();
+    const again = await mountStrip();
+    await flushPromises();
+    expect(bridge.quickPasteResize).toHaveBeenCalledWith(true);
+    again.unmount();
   });
 });

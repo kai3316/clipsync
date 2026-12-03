@@ -779,6 +779,27 @@ def test_filter_categories_preserve_explicit_empty_selection(app):
     assert app.config.filter_enabled_categories == []
 
 
+def test_scheduled_backup_settings_are_accepted_with_the_rest_of_the_form(app):
+    """The settings window saves every control it shows in one call.
+
+    The two numbers and the switch live in that form, so a key missing from the
+    settings RPC's table refuses the whole save with a VALIDATION_ERROR that
+    names none of the fields involved.
+    """
+    rpc = Dispatcher(app)
+    values = {
+        "auto_backup_enabled": False,
+        "auto_backup_interval_hours": 72,
+        "auto_backup_keep": 12,
+    }
+    assert rpc.call("settings.update", values)["ok"] is True
+    saved = rpc.call("settings.get", {})["settings"]
+    assert {key: saved[key] for key in values} == values
+    assert app.config.auto_backup_enabled is False
+    assert app.config.auto_backup_interval_hours == 72
+    assert app.config.auto_backup_keep == 12
+
+
 def test_app_filter_settings_round_trip_and_matching(app):
     from internal.clipboard.source_tracker import is_app_allowed
 

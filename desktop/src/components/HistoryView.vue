@@ -103,17 +103,16 @@ function pasteRemoteLabel(item: HistoryItem): string {
 /** The search box, so Ctrl+F has something to focus and Esc something to empty. */
 const searchInput = ref<HTMLInputElement | null>(null);
 
-/** The line under the preview: what kind of clip it is, and whether it is kept.
+/** The clip's kind as a badge, or an empty string when the preview above
+ * already says it.  An image has no text of its own, so the sidecar's "[Image]"
+ * previews as 图片 — the same word the badge would give one line above it.
  *
- * The kind is left out when the line above already says it.  An image has no
- * text of its own, so the sidecar's "[Image]" previews as 图片 — the same word
- * the kind gives, on the line directly above this one.  Nothing is lost by
- * staying quiet there: the word is still on screen, and the reader is already
- * looking at it.
- */
-function typeLine(item: HistoryItem) {
+ * The kind used to be a line of its own between the preview and the metadata.
+ * It is one more fact about the row, not a sentence, and it belongs on the
+ * badges' line with the source app, the route and the paste count. */
+function typeBadge(item: HistoryItem) {
   const label = item.remote_kind === "dir" ? t("文件夹") : typeLabel(item);
-  return [label === previewLabel(item) ? "" : label, item.pinned ? t("已置顶") : ""].filter(Boolean).join(" · ");
+  return label === previewLabel(item) ? "" : label;
 }
 
 /** The page's rows, cut into the days they arrived on.
@@ -385,12 +384,39 @@ function textCard(item: HistoryItem) {
     : null;
 }
 
-function showPreview(item: HistoryItem) {
+/** Whether a row's own text is cut off by the three-line clamp.
+ *
+ *  The card exists for the clip the row cannot show in full: its paragraph is
+ *  clamped to three lines (styles.css), so a short note that already reads
+ *  completely has nothing for a floating copy of itself to add — it only covers
+ *  the rows below.  Measured rather than guessed from length: the clamp is a
+ *  layout fact, and the same text is full at one window width and cut at another.
+ *  A long unbroken line is caught by the horizontal half of the same test.
+ */
+function textIsClipped(row: Element | null): boolean {
+  const paragraph = row?.querySelector<HTMLElement>(".history-content p");
+  if (!paragraph) return false;
+  return paragraph.scrollHeight > paragraph.clientHeight + 1 ||
+    paragraph.scrollWidth > paragraph.clientWidth + 1;
+}
+
+/** The row a gesture is about, when the caller has no event: the keyboard
+ *  cursor is the one path that pins without a pointer, and its row says which
+ *  one it is. */
+function rowElementFrom(event?: Event): Element | null {
+  const target = event?.currentTarget;
+  if (target instanceof Element) return target;
+  return document.querySelector(".history-row[aria-current='true']");
+}
+
+function showPreview(item: HistoryItem, event?: Event) {
   // A pinned card owns this space: the reader asked for that one to stay, so a
   // pointer passing over another row must not swap the card under them.
   if (previewPinned.value && previewPinned.value !== item.id) return;
   if (!previewable(item)) {
-    previewCard.value = textCard(item);
+    // Only a row that hides part of its text earns a card; a paragraph that
+    // already shows in full leaves the space to the rows underneath it.
+    previewCard.value = textIsClipped(rowElementFrom(event)) ? textCard(item) : null;
     return;
   }
   // The row's own text is held back rather than shown while the read is in
@@ -467,11 +493,11 @@ watch(() => store.visibleHistory.value.map(item => item.id).join("|"), () => {
  * is left alone rather than pinning an empty box, and double clicking it copies
  * nothing either: the gesture has to mean one thing.
  */
-function togglePreviewPin(item: HistoryItem) {
+function togglePreviewPin(item: HistoryItem, event?: Event) {
   if (previewPinned.value === item.id) { previewPinned.value = ""; previewCard.value = null; return; }
-  if (!previewable(item) && !textCard(item)) return;
+  if (!previewable(item) && !(textCard(item) && textIsClipped(rowElementFrom(event)))) return;
   previewPinned.value = item.id;
-  showPreview(item);
+  showPreview(item, event);
 }
 
 /** A card file's size, in the window's own units.
@@ -744,7 +770,7 @@ function historyRowClick(item: HistoryItem, event: MouseEvent) {
 function historyRowPin(item: HistoryItem, event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   if (target?.closest("button, label, input, select, textarea, a, dialog")) return;
-  togglePreviewPin(item);
+  togglePreviewPin(item, event);
 }
 /** Turn a page, then put the reader at the top of the new one.
  *
@@ -818,7 +844,13 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
 </script>
 
 <template>
-  <div class="toolbar">
+  <!-- One toolbar card, two rows: finding a clip (search, sort, refresh, the
+       paste panel) above the filters and the selection tools.  It used to be
+       three stacked strips — search, filter chips, then a selection row inside
+       the scrolling list — so the top of the page was three rules and three
+       paddings before the first record. -->
+  <div class="history-toolbar">
+  <div class="toolbar history-toolbar-main">
     <!-- Not `busy`: that also covers `refreshing`, which is true for a
          moment after every action and every clip a peer pushes — so
          the box greyed out under the reader's cursor mid-word.  Not a
@@ -838,8 +870,15 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
          already dense, and the overview carries the visible hint. -->
     <button class="icon-button icon-button--labelled" :aria-label="t('粘贴面板')" :title="pastePanelTitle"
       :disabled="!ready || quickPasteBusy" @click="openQuickPasteWindow"><ClipboardPaste :size="17" /><span class="icon-button-label">{{ t("粘贴面板") }}</span></button>
+    <!-- The sort belongs beside the search it orders, not with the type chips:
+         it is about the reading order of the results, not about which kind they
+         are. -->
+    <button class="chip chip--sort" :title="t('切换历史排序（最新 / 最旧）')" :disabled="!ready || state.pending" @click="store.toggleSort">
+      {{ state.sort === "newest" ? "↓ " : "↑ " }}{{ state.sort === "newest" ? t("最新优先") : t("最旧优先") }}
+    </button>
   </div>
-  <div v-if="state.hasHistory" class="history-filters" role="group" :aria-label="t('按类型筛选历史记录')">
+  <div v-if="state.hasHistory" class="history-filters">
+    <div class="history-filter-chips" role="group" :aria-label="t('按类型筛选历史记录')">
     <!-- The same line as the search box above: a filter is a read, and
          `historyBusy` covers `loading` — so the chip a reader reached
          for right after typing a search was disabled by that search's
@@ -852,46 +891,38 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
       @click="store.setKind(chip.id)">
       <span v-if="chip.icon" aria-hidden="true">{{ chip.icon }}</span>{{ chip.label }}<span class="chip-count">{{ kindCount(chip.id) }}</span>
     </button>
-    <button class="chip chip--sort" :title="t('切换历史排序（最新 / 最旧）')" :disabled="!ready || state.pending" @click="store.toggleSort">
-      {{ state.sort === "newest" ? "↓ " : "↑ " }}{{ state.sort === "newest" ? t("最新优先") : t("最旧优先") }}
-    </button>
-  </div>
-  <section class="history-list" ref="historyListEl" :aria-label="t('历史记录')" :aria-busy="state.loading">
-    <div class="list-heading">
+    </div>
+    <div class="history-bulk-tools">
       <label class="select-visible"><input type="checkbox" :aria-label="t('全选当前页')"
         :checked="allSelected" :indeterminate="state.selectedIds.length > 0 && !allSelected"
         :disabled="historyBusy || mergeBusy || !visibleIds.length || visibleIds.length > HISTORY_SELECT_LIMIT"
-        :title="visibleIds.length > HISTORY_SELECT_LIMIT ? selectLimitNote : undefined"
+        :title="visibleIds.length > HISTORY_SELECT_LIMIT ? selectLimitNote : t('全选当前页')"
         :aria-describedby="visibleIds.length > HISTORY_SELECT_LIMIT || selectLimitReached ? 'history-select-limit' : undefined"
-        @change="store.selectAllVisible(($event.target as HTMLInputElement).checked)" />{{ t("全选当前页") }}</label>
-      <!-- How many are ticked, and — once there are as many as a batch
-           may name — why no more can be.  The boxes grey out on their
-           own and said nothing.
-           Not a live region any more: the number is announced through
-           the footer's status line once the reader stops ticking, so a
-           run of clicks does not queue a run of announcements.  See U68
-           and the watcher on `state.selectedIds.length`. -->
-      <span id="history-select-reached">{{ t("已选择 {count} 条", { count: state.selectedIds.length })
+        @change="store.selectAllVisible(($event.target as HTMLInputElement).checked)" />{{ t("全选") }}</label>
+      <!-- The count appears once there is something to count; a permanent
+           selected-zero line was one more line of text on a toolbar that already
+           had three.  The cap's reason still comes with the count, because a
+           disabled select-all that only greys out reads as broken. -->
+      <span v-if="state.selectedIds.length" id="history-select-reached" class="history-selected-count">{{ t("已选择 {count} 条", { count: state.selectedIds.length })
         }}<template v-if="selectLimitReached"> · {{ selectLimitNote }}</template></span>
-      <!-- The cap explains itself before it is hit.  Greying out is how
-           it arrives, and a page that only says why after the fact reads
-           as a broken 全选 — which is what it looked like. -->
       <span v-if="visibleIds.length > HISTORY_SELECT_LIMIT" id="history-select-limit" class="note select-limit">{{ t("本页 {rows} 条，超过一次可选的 {count} 条，请逐条勾选。", { rows: visibleIds.length, count: HISTORY_SELECT_LIMIT }) }}</span>
-      <!-- Five identical grey glyphs, told apart by tooltip only, two of
-           which change something outside this window.  The words are
-           there and give way on a narrow window, where the tooltip and
-           the aria-label are all there is room for anyway. -->
+      <!-- The batch actions are glyphs with their names in the tooltip and the
+           accessible label: five labelled buttons turned the row into a second
+           toolbar.  They are disabled until something is ticked. -->
       <div class="batch-actions">
-        <button class="icon-button icon-button--labelled" :aria-label="t('批量置顶')" :title="t('批量置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(true)"><Pin :size="17" /><span class="icon-button-label">{{ t("置顶") }}</span></button>
-        <button class="icon-button icon-button--labelled" :aria-label="t('批量取消置顶')" :title="t('批量取消置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(false)"><PinOff :size="17" /><span class="icon-button-label">{{ t("取消置顶") }}</span></button>
-        <button class="icon-button icon-button--labelled" :aria-label="t('加入收藏夹')" :title="t('加入收藏夹')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="favoriteSelected"><Star :size="17" /><span class="icon-button-label">{{ t("收藏") }}</span></button>
-        <button class="icon-button icon-button--labelled"
+        <button class="icon-button" :aria-label="t('批量置顶')" :title="t('批量置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(true)"><Pin :size="17" /></button>
+        <button class="icon-button" :aria-label="t('批量取消置顶')" :title="t('批量取消置顶')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="pinSelected(false)"><PinOff :size="17" /></button>
+        <button class="icon-button" :aria-label="t('加入收藏夹')" :title="t('加入收藏夹')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="favoriteSelected"><Star :size="17" /></button>
+        <button class="icon-button"
           :aria-label="mergeBusy ? t('正在合并 {count} 条…', { count: mergeCount }) : t('合并推送到电脑')"
           :title="mergeBusy ? t('正在合并…') : t('合并推送到电脑')"
-          :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="mergePushSelected"><RefreshCw v-if="mergeBusy" class="spinning" :size="17" /><SendHorizontal v-else :size="17" /><span class="icon-button-label">{{ mergeBusy ? t("正在合并…") : t("推送") }}</span></button>
-        <button class="icon-button icon-button--labelled" :aria-label="t('批量删除')" :title="t('批量删除')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="emit('batch-delete', [...state.selectedIds])"><Trash2 :size="17" /><span class="icon-button-label">{{ t("删除") }}</span></button>
+          :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="mergePushSelected"><RefreshCw v-if="mergeBusy" class="spinning" :size="17" /><SendHorizontal v-else :size="17" /></button>
+        <button class="icon-button" :aria-label="t('批量删除')" :title="t('批量删除')" :disabled="historyBusy || mergeBusy || !state.selectedIds.length" @click="emit('batch-delete', [...state.selectedIds])"><Trash2 :size="17" /></button>
       </div>
     </div>
+  </div>
+  </div>
+  <section class="history-list" ref="historyListEl" :aria-label="t('历史记录')" :aria-busy="state.loading">
     <p v-if="mergeBusy" class="note merge-status" role="status">{{ t("正在合并 {count} 条…", { count: mergeCount }) }}</p>
     <div v-if="state.loading && !state.history.length" class="empty empty--page" role="status"><RefreshCw class="spinning" :size="36" /><h2>{{ t("正在读取历史") }}</h2></div>
     <div v-else-if="!state.history.length" class="empty empty--page">
@@ -930,8 +961,8 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
       @contextmenu.prevent="emit('menu', $event, item)"
       @click="historyRowClick(item, $event)"
       @dblclick="historyRowPin(item, $event)"
-      @mouseenter="showPreview(item)" @mouseleave="hidePreview(item)"
-      @focusin="showPreview(item)" @focusout="hidePreview(item)">
+      @mouseenter="showPreview(item, $event)" @mouseleave="hidePreview(item)"
+      @focusin="showPreview(item, $event)" @focusout="hidePreview(item)">
       <label class="history-selection"><input type="checkbox" :aria-label="t('选择记录 {id}', { id: item.id })"
         :checked="state.selectedIds.includes(item.id)"
         :disabled="historyBusy || mergeBusy || !item.id.trim() || (!state.selectedIds.includes(item.id) && selectLimitReached)"
@@ -946,8 +977,9 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
       <div class="history-content"><p><template
         v-for="(segment, index) in highlightSegments(previewLabel(item), state.query)"
         :key="index"><mark v-if="segment.hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></p>
-        <span v-if="typeLine(item)" class="note">{{ typeLine(item) }}</span>
         <span class="history-meta">
+          <span v-if="typeBadge(item)" class="badge">{{ typeBadge(item) }}</span>
+          <span v-if="item.pinned" class="badge history-pinned">{{ t("已置顶") }}</span>
           <span v-if="item.source_app" class="badge" :title="item.source_app">{{ item.source_app }}</span>
           <span v-if="item.source_title" class="history-source-title" :title="item.source_title">{{ item.source_title }}</span>
           <span v-if="item.source_name" class="badge" :title="item.source_name">{{ item.source_name }}</span>

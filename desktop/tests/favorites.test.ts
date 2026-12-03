@@ -173,9 +173,8 @@ describe("independent favorites", () => {
     await view.get('[aria-label="编辑收藏 Alpha"]').trigger("click");
     await flushPromises();
     expect((view.get("#favorite-content").element as HTMLTextAreaElement).value).toBe(favorite.content);
-    // The editor is the page's other tab now, so the row that opened it is not
-    // on screen with it — the reader walks back the way they came.
-    await view.findAll(".page-tabs button")[0].trigger("click");
+    // The list stays behind the editor dialog, so the row it opened is still
+    // there to be deleted.
     await view.get('[aria-label="删除收藏 Alpha"]').trigger("click");
     expect(bridge.deleteFavorite).not.toHaveBeenCalled();
     await view.get('[aria-labelledby="favorite-delete-title"] .danger').trigger("click");
@@ -325,6 +324,21 @@ describe("favorites groups and order", () => {
     expect(store.state.items.map((item) => item.id)).toEqual(["a", "b"]);
     await store.reorder("a", "b");
     expect(bridge.reorderFavorites).toHaveBeenCalledExactlyOnceWith(["b", "a"]);
+    store.dispose();
+  });
+
+  it("files a dragged favourite into another group", async () => {
+    const store = await loaded();
+    // The row itself is already the "Work" one; moving it to "Home" is the
+    // editor's save with only the group changed.
+    expect(await store.moveToGroup("a", "Home")).toBe(true);
+    expect(bridge.favorite).toHaveBeenCalledExactlyOnceWith("a");
+    expect(bridge.updateFavorite).toHaveBeenCalledExactlyOnceWith(
+      "a", favorite.title, favorite.content, "Home", favorite.position,
+    );
+    // Dropping it back where it already is is not a write.
+    vi.mocked(bridge.updateFavorite).mockClear();
+    expect(await store.moveToGroup("a", "Work")).toBe(false);
     store.dispose();
   });
 
@@ -486,7 +500,6 @@ describe("favorites duplicate check", () => {
     store.edit({ content: favorite.content });
     const view = mount(FavoritesView, { props: { store, enabled: true } });
     try {
-      await view.findAll(".page-tabs button")[1].trigger("click");
       vi.mocked(bridge.addFavorite).mockResolvedValueOnce({ favorite: null, duplicate: matched });
       await view.get(".favorite-editor").trigger("submit");
       await flushPromises();
@@ -522,7 +535,6 @@ describe("favorites duplicate check", () => {
     store.edit({ content: favorite.content });
     const view = mount(FavoritesView, { props: { store, enabled: true } });
     try {
-      await view.findAll(".page-tabs button")[1].trigger("click");
       vi.mocked(bridge.addFavorite).mockResolvedValueOnce({ favorite: null, duplicate: matched });
       await view.get(".favorite-editor").trigger("submit");
       await flushPromises();

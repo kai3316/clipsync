@@ -83,7 +83,7 @@ export function createApplicationStore() {
     hasHistory: false,
     offset: 0,
     total: 0,
-    limit: 30,
+    limit: 100,
     loading: false,
     pending: false,
     refreshing: false,
@@ -1436,7 +1436,17 @@ export function createApplicationStore() {
       if (disposed) return false;
       const files = (result.items || []).flatMap((item) => item.files || []);
       if (files.length) {
+        const snapshot = result.snapshot;
+        let message = t("已将 {count} 个损坏的文件移到一旁（保留在原数据目录，不会删除）。", { count: files.length });
+        if (snapshot?.path) {
+          // The copy is the part that survives a user cleaning up the
+          // `.corrupt-*` names, so it is said in the same breath as the move.
+          message += " " + t("修复前的完整数据已自动保存到备份文件夹（pre-repair- 快照）。");
+        } else if (snapshot?.error) {
+          message += " " + t("修复前快照未能保存，建议现在打开数据文件夹手动复制一份。");
+        }
         const id = ++noticeSequence;
+        const snapshotFolder = snapshot?.path ? "backups" : "data";
         state.notices.push({
           id,
           // A key, not a sentence: `NoticeStack.title` is a table keyed by name
@@ -1444,14 +1454,17 @@ export function createApplicationStore() {
           // string here was already resolved and the table could not re-word it
           // — the English interface showed 数据修复 for this one notice.
           title: "ui.data_recovery",
-          message: t("已将 {count} 个损坏的文件移到一旁（保留在原数据目录，不会删除）。", { count: files.length }),
+          message,
           // The names were a wall of `.corrupt-<stamp>` text in a 360px toast:
           // the count is the news, and the folder is where the names live.
+          // When a snapshot exists it is the folder worth opening: the moved
+          // files are already known by name, the copy is what the reader was
+          // not watching.
           actions: [
             {
-              label: t("打开数据文件夹"),
+              label: snapshotFolder === "backups" ? t("打开备份文件夹") : t("打开数据文件夹"),
               run: async () => {
-                await bridge.openDataFolder("data");
+                await bridge.openDataFolder(snapshotFolder);
               },
             },
           ],

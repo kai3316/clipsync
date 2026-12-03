@@ -86,7 +86,19 @@ class FavoritesUseCase:
             return action(*args, **kwargs)
         except ApplicationError:
             raise
-        except Exception:
+        except Exception as exc:
+            # The one storage failure a reader can act on: the library is
+            # ciphertext under a key this process does not have (an identity
+            # replaced by a repair, or a password not unlocked).  Reported as
+            # damaged data rather than "storage unavailable" so the window can
+            # say what to do instead of implying the file is gone.
+            from internal.infrastructure.persistence.favorites import FavoritesEncryptedError
+
+            if isinstance(exc, FavoritesEncryptedError):
+                raise ApplicationError(
+                    "DATA_INVALID",
+                    "Stored favorites are encrypted and require the original identity or password",
+                ) from None
             raise ApplicationError("STORAGE_ERROR", "Favorites storage is unavailable") from None
 
     def list(self, query="", group="", offset=0, limit=30):

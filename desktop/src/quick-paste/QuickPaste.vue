@@ -2,8 +2,8 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   AlertCircle, ArrowDownUp, ClipboardList, CornerDownLeft, Download, FileText, Folder,
-  FolderArchive, Image as ImageIcon, Link, ListFilter, LoaderCircle, Pin, RefreshCw,
-  Search, SearchX, Star, X,
+  FolderArchive, Image as ImageIcon, Link, ListFilter, LoaderCircle, Maximize2,
+  Minimize2, Pin, RefreshCw, Search, SearchX, Star, X,
 } from "@lucide/vue";
 import { bridge } from "../api/bridge";
 import type { FavoriteSummary, HistoryItem, HistoryPreview, QuickPasteChooseResult } from "../api/types";
@@ -223,6 +223,37 @@ const selected = ref(0);
  *  it), and the mouseenter that fires then is not a hover: honouring it would
  *  hand the keyboard cursor to whatever row slid under the resting mouse. */
 let pointerActive = false;
+/** Whether the panel is pinned open.  A pinned panel survives the focus loss
+ *  that is the overlay's normal dismissal, and the host-side handler stands down
+ *  with it (the state is mirrored there, because the focus event may arrive with
+ *  no JavaScript involved).  Per showing: opening the overlay again starts
+ *  unpinned, so a forgotten pin cannot make the window refuse to go away. */
+const pinned = ref(false);
+/** The compact shape, remembered across openings: it is a preference about where
+ *  the panel sits, not about this search. */
+const COMPACT_PREFERENCE = "clipsync.quick-paste.compact";
+const compact = ref(readCompactPreference());
+
+function readCompactPreference(): boolean {
+  try { return window.localStorage.getItem(COMPACT_PREFERENCE) === "1"; } catch { return false; }
+}
+async function togglePinned() {
+  const next = !pinned.value;
+  pinned.value = next;
+  try { await bridge.quickPasteSetPinned(next); } catch { pinned.value = !next; }
+  focusSearch();
+}
+async function toggleCompact() {
+  const next = !compact.value;
+  compact.value = next;
+  try {
+    await bridge.quickPasteResize(next);
+    try { window.localStorage.setItem(COMPACT_PREFERENCE, next ? "1" : "0"); } catch { /* private mode */ }
+  } catch {
+    compact.value = !next;
+  }
+  focusSearch();
+}
 /** The fetch this overlay is watching, or null when the list is what is drawn. */
 const job = ref<PasteJob | null>(null);
 /** The remote-file row waiting for the reader's answer to "this is large". */
@@ -827,6 +858,7 @@ function cancelConfirm() {
  * both a dismissal and a cancel — the reader looking at a progress panel and
  * pressing Esc is saying "stop this", not "hide it and keep downloading". */
 async function close(restoreMain = false) {
+  pinned.value = false;
   clearTimeout(timer);
   clearTimeout(rowClickTimer);
   cancelHover();
@@ -883,6 +915,9 @@ function onKeydown(event: KeyboardEvent) {
  *  a fetch the reader turned away from is cancelled on the way out (see
  *  `close`). */
 function onWindowBlur() {
+  // A pinned panel is the reader asking it to stay: the click that ends focus is
+  // exactly the click the pin was pressed against.
+  if (pinned.value) return;
   // The same reason Esc waits: unpacking is a local step that will finish on
   // its own, and hiding the panel mid-step would make the paste appear from a
   // window the reader thought they had dismissed.
@@ -899,6 +934,7 @@ function onWindowBlur() {
  * before the new clip could be found.
  */
 async function resetForOpen() {
+  pinned.value = false;
   clearTimeout(rowClickTimer);
   cancelHover();
   favoritesMode.value = false;
@@ -928,6 +964,9 @@ async function resetForOpen() {
  */
 function onWindowFocus() {
   if (!initialised || busy.value || job.value || confirmRow.value) return;
+  // Coming back to a pinned panel is not a new opening: the reader clicked back
+  // into the list they kept, and wiping the search would defeat the pin.
+  if (pinned.value) return;
   if (Date.now() - pasteFailedAt < 1500) return;
   void resetForOpen();
 }
@@ -957,6 +996,11 @@ async function initialise() {
     // `system` included — to this one.
     applyAppearanceTheme(settings?.appearance_mode);
   } catch { /* the default language and the OS theme are readable fallbacks */ }
+  // The window is built at its full size; a remembered compact shape is applied
+  // once, before the first list read can be looked at.
+  if (compact.value) {
+    try { await bridge.quickPasteResize(true); } catch { compact.value = false; }
+  }
   await searchNow();
   await nextTick();
   searchInput.value?.focus();
@@ -1005,8 +1049,26 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="quick-paste" :class="{ 'quick-paste--busy': busy, 'quick-paste--transfer': !!job }"
+  <div class="quick-paste" :class="{ 'quick-paste--busy': busy, 'quick-paste--transfer': !!job, 'quick-paste--compact': compact }"
     role="dialog" :aria-label="t('粘贴面板')" :aria-busy="busy || loading || loadingMore || !!job">
+    <!-- The panel's own strip: pin it open, or switch to the compact shape.
+         It doubles as the drag handle — the window is frameless, and a pinned
+         panel is the one a reader may want to move out of the way. -->
+    <div class="quick-paste-bar" data-tauri-drag-region>
+      <span class="quick-paste-bar__title" data-tauri-drag-region>{{ t("粘贴面板") }}</span>
+      <span class="quick-paste-bar__spacer" data-tauri-drag-region></span>
+      <button type="button" class="quick-paste-bar__button" :class="{ 'quick-paste-bar__button--on': pinned }"
+        :aria-pressed="pinned"
+        :aria-label="pinned ? t('取消固定面板') : t('固定面板（点击其他位置不关闭）')"
+        :title="pinned ? t('取消固定') : t('固定（点击其他位置不关闭）')"
+        @mousedown.prevent @click="togglePinned"><Pin :size="15" /></button>
+      <button type="button" class="quick-paste-bar__button"
+        :aria-label="compact ? t('标准窗口') : t('小窗模式')"
+        :title="compact ? t('标准窗口') : t('小窗模式')"
+        @mousedown.prevent @click="toggleCompact">
+        <Maximize2 v-if="compact" :size="15" /><Minimize2 v-else :size="15" />
+      </button>
+    </div>
     <!-- A remote file's paste is a fetch: the list becomes the panel that shows
          it, and the only ways out are cancel and, once it has failed, retry or
          close. -->

@@ -276,8 +276,13 @@ export const bridge = {
   chatFileAction: (action: string, sessionId: string, transferId: string) =>
     command<{ ok: boolean }>("chat_file_action", { action, sessionId, transferId }),
   listBackups: () => command<{ backups: Array<Record<string, unknown>> }>("list_backups"),
-  createBackup: () => command<{ backup_path: string }>("create_backup"),
-  restoreBackup: (path: string) => command<Record<string, unknown>>("restore_backup", { path }),
+  // A non-empty password wraps the archive in the encrypted `.csbak` container;
+  // the host forwards it and never stores it.  Omitted (or "") is the legacy
+  // plaintext zip, which restore still accepts.
+  createBackup: (password = "") =>
+    command<{ backup_path: string; encrypted: boolean }>("create_backup", { password }),
+  restoreBackup: (path: string, password = "") =>
+    command<Record<string, unknown>>("restore_backup", { path, password }),
   exportHistory: (format: string, path: string | null = null) =>
     command<Record<string, unknown>>("export_history", { format, path }),
   /** The native save dialog for a history export.  Returns null when the reader
@@ -424,6 +429,14 @@ export const bridge = {
    *  a close caused by the focus leaving leaves the user where they went. */
   quickPasteClose: (restoreMain = false) =>
     command<{ ok: true }>("quick_paste_close", { restoreMain }),
+  /** Pin the panel open: while pinned, the blur that normally dismisses the
+   *  overlay leaves it in place (Esc still closes it).  Per showing. */
+  quickPasteSetPinned: (pinned: boolean) =>
+    command<{ pinned: boolean }>("quick_paste_set_pinned", { pinned }),
+  /** The overlay's two shapes: the full list, and a compact panel to keep
+   *  pinned out of the way. */
+  quickPasteResize: (compact: boolean) =>
+    command<{ compact: boolean; width: number; height: number }>("quick_paste_resize", { compact }),
   /** The overlay's bootstrap: the language to render in and the stored theme
    *  (the window is a second document with no `App.vue` to have received
    *  either), plus the auto-paste switch for callers that need to word what a

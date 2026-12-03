@@ -752,9 +752,34 @@ export interface RecoveryItem {
   files: string[];
 }
 
+/** The pre-repair copy of the damaged directory, taken before anything moves.
+ *
+ * `path` is null when there was nothing to copy (already-usable directory) or
+ * the copy failed; `error` says which, and the window turns it into a warning
+ * rather than silently omitting the reassurance. */
+export interface RecoverySnapshot {
+  path: string | null;
+  files: number;
+  error: string | null;
+}
+
 export interface RecoveryResult {
   /** Empty when the data directory was already usable. */
   items: RecoveryItem[];
+  /** Absent from an older host; treat as "no snapshot reported". */
+  snapshot?: RecoverySnapshot;
+}
+
+/** One row of the backup list. */
+export interface BackupEntry {
+  filename: string;
+  path: string;
+  size: number;
+  date: string;
+  /** `auto` for the scheduled service, `manual` otherwise. */
+  kind: "auto" | "manual" | string;
+  /** True for the password-protected `.csbak` container. */
+  encrypted: boolean;
 }
 
 /** One clip in the overview's activity feed.

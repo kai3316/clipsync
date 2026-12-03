@@ -6,10 +6,13 @@ in use, falling back to the legacy JSON file when the DB doesn't exist.
 """
 
 import contextlib
+import hashlib
 import json
 import logging
 import math
 import os
+import secrets
+import struct
 import tempfile
 import uuid
 import zipfile
@@ -32,6 +35,124 @@ BACKUP_MAX_ZIP_MEMBERS = 100
 BACKUP_MAX_MEMBER_BYTES = 128 * 1024 * 1024
 BACKUP_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 BACKUP_MAX_COMPRESSION_RATIO = 200
+
+# ---- archive kinds and the password container ----
+BACKUP_KIND_MANUAL = "manual"
+BACKUP_KIND_AUTO = "auto"
+MANUAL_BACKUP_STEM = "clipsync_backup"
+AUTO_BACKUP_STEM = "clipsync_autobackup"
+
+ENCRYPTED_BACKUP_MAGIC = b"CSBK1"
+ENCRYPTED_BACKUP_VERSION = 1
+# PBKDF2-HMAC-SHA256, the same primitive (and deliberately the same cost) the
+# application's own password derivation uses.  Stored in the header so an
+# archive made by a future build can still be opened by this one.
+BACKUP_KDF_PBKDF2_SHA256 = 1
+BACKUP_KDF_ITERATIONS = 600_000
+BACKUP_SALT_BYTES = 16
+BACKUP_NONCE_BYTES = 12
+BACKUP_PASSWORD_MAX = 1024
+
+
+class BackupPasswordRequiredError(ValueError):
+    """The archive is password protected and no password was supplied."""
+
+    code = "BACKUP_PASSWORD_REQUIRED"
+
+
+class BackupPasswordWrongError(ValueError):
+    """The supplied password does not authenticate the archive."""
+
+    code = "BACKUP_PASSWORD_WRONG"
+
+
+def _check_backup_password(password: str) -> str:
+    """Validate a backup password without silently trimming it."""
+    if not isinstance(password, str):
+        raise ValueError("Backup password must be a string")
+    if len(password) > BACKUP_PASSWORD_MAX:
+        raise ValueError("Backup password is too long")
+    return password
+
+
+def derive_backup_key(password: str, salt: bytes, iterations: int) -> bytes:
+    """PBKDF2-HMAC-SHA256 key for one archive's salt."""
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations, dklen=32
+    )
+
+
+def is_encrypted_backup(path: str | Path) -> bool:
+    """Whether *path* is this project's password container (by magic bytes).
+
+    Reads only the header, so listing a folder of backups costs one small read
+    per file rather than parsing each archive.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(ENCRYPTED_BACKUP_MAGIC)) == ENCRYPTED_BACKUP_MAGIC
+    except OSError:
+        return False
+
+
+def _encrypt_archive(inner: bytes, password: str) -> bytes:
+    """Wrap a plaintext backup zip in the AES-256-GCM container."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    salt = secrets.token_bytes(BACKUP_SALT_BYTES)
+    nonce = secrets.token_bytes(BACKUP_NONCE_BYTES)
+    header = (
+        ENCRYPTED_BACKUP_MAGIC
+        + bytes([ENCRYPTED_BACKUP_VERSION, BACKUP_KDF_PBKDF2_SHA256])
+        + struct.pack(">I", BACKUP_KDF_ITERATIONS)
+        + bytes([len(salt)])
+        + salt
+        + nonce
+    )
+    key = derive_backup_key(password, salt, BACKUP_KDF_ITERATIONS)
+    sealed = AESGCM(key).encrypt(nonce, inner, header)
+    return header + sealed
+
+
+def _decrypt_archive(blob: bytes, password: str) -> bytes:
+    """Open the container produced by :func:`_encrypt_archive`.
+
+    Never returns partially-decrypted bytes: GCM authenticates the whole
+    archive and the header, so a wrong password and a damaged file are both
+    refused before any live store is touched.
+    """
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not blob.startswith(ENCRYPTED_BACKUP_MAGIC):
+        raise ValueError("not an encrypted backup")
+    try:
+        offset = len(ENCRYPTED_BACKUP_MAGIC)
+        version = blob[offset]
+        kdf = blob[offset + 1]
+        if version != ENCRYPTED_BACKUP_VERSION or kdf != BACKUP_KDF_PBKDF2_SHA256:
+            raise ValueError("unsupported backup format")
+        (iterations,) = struct.unpack(">I", blob[offset + 2 : offset + 6])
+        salt_len = blob[offset + 6]
+        if salt_len != BACKUP_SALT_BYTES:
+            raise ValueError("unsupported backup salt")
+        salt = blob[offset + 7 : offset + 7 + salt_len]
+        nonce_start = offset + 7 + salt_len
+        nonce = blob[nonce_start : nonce_start + BACKUP_NONCE_BYTES]
+        header = blob[:nonce_start + BACKUP_NONCE_BYTES]
+        sealed = blob[nonce_start + BACKUP_NONCE_BYTES :]
+        if len(nonce) != BACKUP_NONCE_BYTES or not sealed:
+            raise ValueError("truncated backup")
+        if not 1 <= iterations <= 10_000_000:
+            raise ValueError("unsupported backup work factor")
+    except (IndexError, struct.error) as exc:
+        raise ValueError("not a valid ClipSync backup") from exc
+    key = derive_backup_key(password, salt, iterations)
+    try:
+        return AESGCM(key).decrypt(nonce, sealed, header)
+    except InvalidTag:
+        raise BackupPasswordWrongError("Backup password is not correct") from None
+
 
 
 def _get_backup_dir(backup_dir: str | None = None) -> Path:
@@ -77,8 +198,20 @@ def _export_favorites_to_json(filepath: Path) -> int:
     A database that exists but cannot be read raises :class:`BackupIncompleteError`:
     an unreadable store is not an empty one, and the difference is the whole
     question a backup exists to answer.
+
+    Rows are decrypted here: the archive (and any restore onto another machine)
+    carries plaintext, which is what makes a backup recoverable after the
+    original identity is gone.  A store encrypted under a key this process does
+    not have is an incomplete backup, not an empty one.
     """
     import sqlite3
+
+    from internal.infrastructure.persistence.favorites import (
+        FavoritesEncryptedError,
+        FavoritesRepository,
+        decode_entry,
+        get_encryption_manager,
+    )
 
     db_path = _get_favorites_db_path()
     if not db_path.exists():
@@ -86,9 +219,25 @@ def _export_favorites_to_json(filepath: Path) -> int:
     try:
         conn = sqlite3.connect(str(db_path))
         try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(favorites)")}
+            # A favourites table written by an older build may not have every
+            # column this export names; a missing one is "not recorded", not a
+            # reason to abort a backup of everything else.
+            specs = (
+                ("id", "id", "'' AS id"),
+                ("title", "title", "'' AS title"),
+                ("content", "content", "'' AS content"),
+                ("image", "image", "'' AS image"),
+                ("group", '"group"', "'' AS \"group\""),
+                ("position", "position", "0 AS position"),
+                ("created", "created", "0 AS created"),
+                ("updated", "updated", "NULL AS updated"),
+            )
+            expressions = ", ".join(
+                expr if name in columns else fallback for name, expr, fallback in specs
+            )
             rows = conn.execute(
-                'SELECT id, title, content, "group", position, created, updated '
-                "FROM favorites ORDER BY created DESC"
+                f"SELECT {expressions} FROM favorites ORDER BY created DESC"
             ).fetchall()
         finally:
             conn.close()
@@ -96,19 +245,29 @@ def _export_favorites_to_json(filepath: Path) -> int:
         logger.error("Backup aborted: favorites database could not be read: %s", exc)
         raise BackupIncompleteError("favorites database could not be read") from exc
 
+    manager = get_encryption_manager()
     favorites = []
     for row in rows:
-        entry = {
-            "id": row[0],
-            "title": row[1],
-            "content": row[2],
-            "group": row[3],
-            "position": row[4],
-            "created": row[5],
+        try:
+            entry = decode_entry(FavoritesRepository.row_to_dict(row), manager)
+        except FavoritesEncryptedError as exc:
+            logger.error("Backup aborted: favorites are encrypted under an unavailable key")
+            raise BackupIncompleteError(
+                "favorites are encrypted and cannot be read without their key"
+            ) from exc
+        item = {
+            "id": entry["id"],
+            "title": entry["title"],
+            "content": entry["content"],
+            "group": entry["group"],
+            "position": entry["position"],
+            "created": entry["created"],
         }
-        if row[6] is not None:
-            entry["updated"] = row[6]
-        favorites.append(entry)
+        if entry.get("image"):
+            item["image"] = entry["image"]
+        if entry.get("updated") is not None:
+            item["updated"] = entry["updated"]
+        favorites.append(item)
 
     filepath.write_text(
         json.dumps(favorites, indent=2, ensure_ascii=False),
@@ -118,36 +277,56 @@ def _export_favorites_to_json(filepath: Path) -> int:
 
 
 def _write_favorites_data(conn, data: list[dict]) -> int:
-    """Write favorites inside the caller's SQLite transaction."""
+    """Write favorites inside the caller's SQLite transaction.
+
+    The columns are encrypted with the live manager when the application has
+    encryption on, so restoring a plaintext backup onto an encrypted install
+    does not leave the restored rows readable on disk.
+    """
+    from internal.infrastructure.persistence.favorites import (
+        SCHEMA_VERSION_ENCRYPTED,
+        encode_entry,
+        get_encryption_manager,
+    )
+
+    manager = get_encryption_manager()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS favorites (
             id       TEXT PRIMARY KEY,
             title    TEXT NOT NULL DEFAULT '',
             content  TEXT NOT NULL DEFAULT '',
+            image    TEXT NOT NULL DEFAULT '',
             "group"  TEXT NOT NULL DEFAULT '',
             position INTEGER NOT NULL DEFAULT 0,
             created  REAL NOT NULL,
             updated  REAL
         );
     """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(favorites)")}
+    if "image" not in columns:
+        conn.execute("ALTER TABLE favorites ADD COLUMN image TEXT NOT NULL DEFAULT ''")
     for item in data:
+        entry = {
+            "id": item.get("id") or uuid.uuid4().hex[:12],
+            "title": item.get("title", ""),
+            "content": item.get("content", ""),
+            "image": item.get("image", ""),
+            "group": item.get("group", ""),
+            "position": item.get("position", 0),
+            "created": item.get("created", 0),
+            "updated": item.get("updated"),
+        }
+        stored = encode_entry(entry, manager)
         conn.execute(
             "INSERT OR REPLACE INTO favorites "
-            '(id, title, content, "group", position, created, updated) '
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                # id-less legacy entries would all collapse onto the single pk
-                # "" row under INSERT OR REPLACE; mint a uuid so N entries
-                # restore as N rows (mirrors favorites.py).
-                item.get("id") or uuid.uuid4().hex[:12],
-                item.get("title", ""),
-                item.get("content", ""),
-                item.get("group", ""),
-                item.get("position", 0),
-                item.get("created", 0),
-                item.get("updated"),
-            ),
+            '(id, title, content, image, "group", position, created, updated) '
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(stored.values()),
         )
+    if manager is not None:
+        # The rows just written are ciphertext; say so, or the next opener would
+        # treat the store as legacy plaintext and scan it once more.
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION_ENCRYPTED}")
     return len(data)
 
 
@@ -299,6 +478,13 @@ def backup_config_dict(cfg: Config) -> dict:
         # ---- history and files ----
         "history_max_entries": cfg.history_max_entries,
         "history_max_age_days": cfg.history_max_age_days,
+        # ---- data safety: scheduled backups ----
+        # Preferences like every other switch: a restore that dropped them
+        # would silently restart automatic backups on a machine whose owner had
+        # turned them off, or reset the cadence they chose.
+        "auto_backup_enabled": cfg.auto_backup_enabled,
+        "auto_backup_interval_hours": cfg.auto_backup_interval_hours,
+        "auto_backup_keep": cfg.auto_backup_keep,
         "file_receive_dir": cfg.file_receive_dir,
         "sync_debounce": cfg.sync_debounce,
         "clipboard_poll_interval": cfg.clipboard_poll_interval,
@@ -412,7 +598,11 @@ BACKUP_SKIPPED: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def _unique_backup_path(base: Path) -> Path:
+def _unique_backup_path(
+    base: Path,
+    kind: str = BACKUP_KIND_MANUAL,
+    encrypted: bool = False,
+) -> Path:
     """Reserve a backup file name nothing else holds.
 
     The old name was the second-precision timestamp and ``os.replace`` at the
@@ -422,13 +612,17 @@ def _unique_backup_path(base: Path) -> Path:
     creates the name with ``O_EXCL``, so a collision is refused by the
     filesystem rather than hoped against.
     """
-    return unique_export_path(base, "clipsync_backup", ".zip")
+    stem = AUTO_BACKUP_STEM if kind == BACKUP_KIND_AUTO else MANUAL_BACKUP_STEM
+    return unique_export_path(base, stem, ".csbak" if encrypted else ".zip")
 
 
 def create_backup(
     cfg: Config,
     history: "ClipboardHistoryDB",
     backup_dir: str | None = None,
+    *,
+    kind: str = BACKUP_KIND_MANUAL,
+    password: str = "",
 ) -> str:
     """Create a timestamped backup zip file.
 
@@ -439,14 +633,22 @@ def create_backup(
                           ``[]`` when there are none)
       - manifest.json    (what the archive holds and how much of it)
 
+    ``kind`` names the production path (manual vs the scheduled service) so
+    only automatic archives are ever pruned.  A non-empty ``password`` wraps
+    the zip in the AES-GCM container and writes ``.csbak`` instead of ``.zip``;
+    the archive contents are unchanged, and restore accepts both.
+
     Returns the absolute path to the backup file.  Raises
     :class:`BackupIncompleteError` when a component could not be read: an archive
     missing a component must not be reported as a good backup.
     """
     from internal.data.export import export_history_json
 
+    password = _check_backup_password(password)
+    if kind not in (BACKUP_KIND_MANUAL, BACKUP_KIND_AUTO):
+        raise ValueError("Unknown backup kind")
     base = _get_backup_dir(backup_dir)
-    zip_path = _unique_backup_path(base)
+    zip_path = _unique_backup_path(base, kind, encrypted=bool(password))
 
     try:
         with tempfile.TemporaryDirectory(prefix="clipsync_backup_") as tmp:
@@ -523,18 +725,29 @@ def create_backup(
             # --- Create zip ---
             # Write to <name>.part then rename, so an interrupted backup never
             # leaves a truncated zip at the final path that list_backups would
-            # present as a real, restorable backup.
+            # present as a real, restorable backup.  A password wraps the
+            # finished zip in the AES-GCM container (still via a .part name, so
+            # a crash leaves neither a half-written archive nor a stray outer
+            # header around).
             zip_part = zip_path.with_name(zip_path.name + ".part")
+            sealed_part = zip_path.with_name(zip_path.name + ".sealed.part")
             try:
                 with zipfile.ZipFile(str(zip_part), "w", zipfile.ZIP_DEFLATED) as zf:
                     for child in tmpdir.iterdir():
                         zf.write(str(child), arcname=child.name)
-                os.replace(zip_part, zip_path)
+                if password:
+                    sealed_part.write_bytes(_encrypt_archive(zip_part.read_bytes(), password))
+                    os.replace(sealed_part, zip_path)
+                    with contextlib.suppress(OSError):
+                        zip_part.unlink(missing_ok=True)
+                else:
+                    os.replace(zip_part, zip_path)
             except Exception:
-                # The outer handler removes the reserved name; this one only has
-                # the half-written part to clean up.
-                with contextlib.suppress(OSError):
-                    zip_part.unlink(missing_ok=True)
+                # The outer handler removes the reserved name; these two only
+                # have the half-written parts to clean up.
+                for part in (zip_part, sealed_part):
+                    with contextlib.suppress(OSError):
+                        part.unlink(missing_ok=True)
                 raise
     except BaseException:
         # The name was reserved before anything was written.  Any failure
@@ -559,20 +772,45 @@ def create_backup(
     return str(zip_path)
 
 
+def _materialize_backup_zip(zip_path: Path, password: str, tmpdir: Path) -> Path:
+    """Return a plain zip on disk for *zip_path*, decrypting if needed.
+
+    The password container is authenticated in full before the archive is
+    parsed, so a wrong password costs nothing but the error: no member is
+    looked at, and no live store is touched.
+    """
+    if is_encrypted_backup(zip_path):
+        if not password:
+            raise BackupPasswordRequiredError("This backup is password protected")
+        blob = zip_path.read_bytes()
+        inner = _decrypt_archive(blob, password)
+        target = tmpdir / "backup.zip"
+        target.write_bytes(inner)
+        if not zipfile.is_zipfile(str(target)):
+            raise ValueError("Decrypted backup is not a valid archive")
+        return target
+    if not zipfile.is_zipfile(str(zip_path)):
+        raise ValueError(f"Not a valid zip file: {zip_path}")
+    return zip_path
+
+
 def restore_backup(
     backup_path: str,
     cfg: Config,
     history: "ClipboardHistoryDB",
     *,
     persist_config: Callable[[Config], None] | None = None,
+    password: str = "",
 ) -> dict:
-    """Restore from a backup zip file without exposing partial state.
+    """Restore from a backup file without exposing partial state.
 
-    Every member and the optional manifest are validated before any live store
-    is touched.  Config is applied to a private snapshot, history has a SQLite
-    snapshot for compensation, and favorites stays in one write transaction
-    until history and config persistence have succeeded.  The live Config is
-    then replaced in one commit.
+    Accepts both the legacy plaintext zip and the password container; for the
+    latter, *password* is required and a wrong one is refused before anything is
+    read.  Every member and the optional manifest are validated before any live
+    store is touched.  Config is applied to a private snapshot, history has a
+    SQLite snapshot for compensation, and favorites stays in one write
+    transaction until history and config persistence have succeeded.  The live
+    Config is then replaced in one commit.
 
     Returns ``{"config": bool, "history": int, "favorites": int}`` plus an
     ``errors`` list on failure.  Callers must treat any ``errors`` entry as a
@@ -582,14 +820,12 @@ def restore_backup(
 
     from internal.data.export import import_history_json
 
+    password = _check_backup_password(password)
     result: dict = {"config": False, "history": 0, "favorites": 0}
 
     zip_path = Path(backup_path)
     if not zip_path.is_file():
         raise FileNotFoundError(f"Backup not found: {backup_path}")
-
-    if not zipfile.is_zipfile(str(zip_path)):
-        raise ValueError(f"Not a valid zip file: {backup_path}")
 
     def _assert_safe_zip_member(name: str) -> None:
         """Reject zip members that would escape the extraction dir."""
@@ -603,8 +839,9 @@ def restore_backup(
 
     with tempfile.TemporaryDirectory(prefix="clipsync_restore_") as tmp:
         tmpdir = Path(tmp)
+        archive_path = _materialize_backup_zip(zip_path, password, tmpdir)
 
-        with zipfile.ZipFile(str(zip_path), "r") as zf:
+        with zipfile.ZipFile(str(archive_path), "r") as zf:
             infos = zf.infolist()
             if not infos:
                 result["errors"] = ["archive"]
@@ -866,8 +1103,13 @@ def restore_backup(
 def list_backups(backup_dir: str | None = None) -> list[dict]:
     """List available backups.
 
-    Returns a list of dicts: {"filename": str, "size": int, "date": str}
-    Sorted by date, newest first.
+    Returns a list of dicts:
+      {"filename", "path", "size", "date", "kind": "manual"|"auto",
+       "encrypted": bool}
+    Sorted by date, newest first.  ``pre-repair-*`` directories are not listed:
+    they are raw file snapshots taken before a repair, not one-click restorable
+    archives, and offering them as backups would promise a restore they cannot
+    perform.
     """
     base = _get_backup_dir(backup_dir)
     backups: list[dict] = []
@@ -875,7 +1117,10 @@ def list_backups(backup_dir: str | None = None) -> list[dict]:
         return backups
 
     for f in base.iterdir():
-        if not f.is_file() or not zipfile.is_zipfile(str(f)):
+        if not f.is_file():
+            continue
+        encrypted = is_encrypted_backup(f)
+        if not encrypted and not zipfile.is_zipfile(str(f)):
             continue
         try:
             st = f.stat()
@@ -888,6 +1133,12 @@ def list_backups(backup_dir: str | None = None) -> list[dict]:
                     "path": str(f),
                     "size": st.st_size,
                     "date": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    "kind": (
+                        BACKUP_KIND_AUTO
+                        if f.name.startswith(AUTO_BACKUP_STEM + "_")
+                        else BACKUP_KIND_MANUAL
+                    ),
+                    "encrypted": encrypted,
                 }
             )
         except OSError:
@@ -895,6 +1146,38 @@ def list_backups(backup_dir: str | None = None) -> list[dict]:
 
     backups.sort(key=lambda b: b["date"], reverse=True)
     return backups
+
+
+def prune_auto_backups(backup_dir: str | None = None, keep: int = 7) -> list[str]:
+    """Delete the oldest automatic backups past *keep*; return their names.
+
+    Only files this module names ``clipsync_autobackup_*`` are candidates:
+    manual archives and pre-repair snapshots are the user's own safety net and
+    are never removed by the scheduled service.  Best effort — a file that
+    cannot be removed is logged and left in place, because a full disk is a
+    better failure than a retention pass that raises out of a backup run.
+    """
+    keep = max(1, int(keep))
+    base = _get_backup_dir(backup_dir)
+    candidates: list[tuple[float, Path]] = []
+    for f in base.iterdir():
+        if not f.is_file() or not f.name.startswith(AUTO_BACKUP_STEM + "_"):
+            continue
+        try:
+            candidates.append((f.stat().st_mtime, f))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    removed: list[str] = []
+    for _mtime, path in candidates[keep:]:
+        try:
+            path.unlink()
+            removed.append(path.name)
+        except OSError as exc:
+            logger.warning("Could not prune old automatic backup %s: %s", path.name, exc)
+    if removed:
+        logger.info("Pruned %d old automatic backup(s): %s", len(removed), ", ".join(removed))
+    return removed
 
 
 # ---------------------------------------------------------------------------

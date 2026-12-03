@@ -6,7 +6,9 @@ the same cases: every finding here is a directory the app would not open.
 """
 
 import json
+import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -218,3 +220,43 @@ def test_an_inert_password_is_not_damage(data_dir):
         "encryption_password_hash": "hash",
     })
     assert recovery.quarantine() == []
+def test_the_snapshot_copies_stores_verbatim_before_a_repair(data_dir):
+    write_config(data_dir, "{not json")
+    (data_dir / "favorites.db").write_bytes(b"favorites-bytes")
+    findings = recovery.inspect()
+    snapshot = recovery.snapshot_before_repair(findings=findings)
+
+    assert snapshot["error"] is None
+    target = Path(snapshot["path"])
+    assert target.parent == data_dir / "backups"
+    assert target.name.startswith(recovery.PRE_REPAIR_DIR_PREFIX)
+    assert (target / "config.json").read_text(encoding="utf-8") == "{not json"
+    assert (target / "favorites.db").read_bytes() == b"favorites-bytes"
+    manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["findings"][0]["artifact"] == "config"
+    assert snapshot["files"] == 2
+
+
+def test_a_snapshot_that_cannot_be_written_reports_an_error_instead_of_raising(data_dir):
+    (data_dir / "backups").write_text("this is a file, not the backups directory", encoding="utf-8")
+    write_config(data_dir, "{not json")
+    snapshot = recovery.snapshot_before_repair(findings=recovery.inspect())
+    assert snapshot["path"] is None
+    assert snapshot["error"]
+
+
+def test_only_the_newest_pre_repair_snapshots_are_kept(data_dir):
+    backups = data_dir / "backups"
+    backups.mkdir()
+    for index in range(7):
+        old = backups / f"{recovery.PRE_REPAIR_DIR_PREFIX}old-{index}"
+        old.mkdir()
+        os.utime(old, (1_600_000_000 - index * 1000, 1_600_000_000 - index * 1000))
+    write_config(data_dir, "{not json")
+    snapshot = recovery.snapshot_before_repair(findings=recovery.inspect())
+    kept = sorted(path.name for path in backups.iterdir() if path.is_dir())
+    assert len(kept) == recovery.PRE_REPAIR_KEEP
+    assert Path(snapshot["path"]).name in kept
+    # The newest old one survives; the oldest do not.
+    assert "pre-repair-old-0" in kept
+    assert "pre-repair-old-6" not in kept

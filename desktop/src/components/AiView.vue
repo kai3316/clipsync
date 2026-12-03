@@ -1187,13 +1187,14 @@ defineExpose({ enter, saveIfDirty });
                      button is a field whose save the reader has to go and look
                      for.  The tools are the sidecar's list, so a machine that
                      knows none of them says so rather than showing nothing. -->
-                <label v-for="tool in aiTools" :key="tool.key" class="setting setting--check">
+                <label v-for="tool in aiTools" :key="tool.key" class="setting setting--check"
+                  :title="tool.paths.length ? tool.paths.join('\n') : undefined">
                   <span class="setting-control"><input type="checkbox" :value="tool.key" v-model="aiEnabled" /><span>{{ tool.label }}</span></span>
-                  <!-- What ticking it means.  A checkbox that only names a tool
-                       asks the reader to know which directories that tool keeps
-                       — and a path they do not have, or do not want shared, is
-                       a reason not to tick it that nothing here was showing. -->
-                  <small v-if="tool.paths.length" class="ai-tool-paths">{{ tool.paths.join("、") }}</small>
+                  <!-- The paths used to run down the right-hand column of every
+                       row.  They are what this page would sync, but not what a
+                       reader is deciding here — the decision is the tool — and
+                       four lines of tildes made the card unreadable.  They stay
+                       in the row's tooltip. -->
                 </label>
                 <p v-if="!aiProfilesLoaded" class="note setting-block setting-block--card">{{ t("正在读取本机可用的 AI 工具…") }}</p>
                 <p v-else-if="!aiTools.length" class="note setting-block setting-block--card">{{ t("本机没有可同步的 AI 工具。") }}</p>

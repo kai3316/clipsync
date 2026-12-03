@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-quick-paste-resize"
+description = "Enables the quick_paste_resize command without any pre-configured scope."
+commands.allow = ["quick_paste_resize"]
+
+[[permission]]
+identifier = "deny-quick-paste-resize"
+description = "Denies the quick_paste_resize command without any pre-configured scope."
+commands.deny = ["quick_paste_resize"]

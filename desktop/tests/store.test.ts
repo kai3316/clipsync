@@ -303,6 +303,37 @@ describe("desktop application store", () => {
     store.dispose();
   });
 
+  it("says the repair copied the data aside before it moved anything", async () => {
+    const store = createApplicationStore();
+    vi.mocked(bridge.recoverDataDir).mockResolvedValueOnce({
+      items: [
+        { artifact: "config", reason: "unreadable", files: ["config.json.corrupt-20260912_101500"] },
+      ],
+      snapshot: { path: "/data/backups/pre-repair-20260912_101500", files: 3, error: null },
+    } as any);
+    expect(await store.recoverData()).toBe(true);
+    const message = String(store.state.notices[0]?.message || "");
+    expect(message).toContain("修复前的完整数据已自动保存到备份文件夹（pre-repair- 快照）。");
+    // The folder to open is the one holding the copy, not the one holding the
+    // renames: a reader who just lost their data wants the untouched snapshot.
+    expect(store.state.notices[0]?.actions?.[0]?.label).toBe("打开备份文件夹");
+    store.dispose();
+  });
+
+  it("warns when the pre-repair snapshot could not be written", async () => {
+    const store = createApplicationStore();
+    vi.mocked(bridge.recoverDataDir).mockResolvedValueOnce({
+      items: [
+        { artifact: "config", reason: "unreadable", files: ["config.json.corrupt-20260912_101500"] },
+      ],
+      snapshot: { path: null, files: 0, error: "snapshot could not be written" },
+    } as any);
+    expect(await store.recoverData()).toBe(true);
+    const message = String(store.state.notices[0]?.message || "");
+    expect(message).toContain("修复前快照未能保存，建议现在打开数据文件夹手动复制一份。");
+    store.dispose();
+  });
+
   it("expires each notice independently and clears timers on disposal", async () => {
     vi.useFakeTimers();
     const store = createApplicationStore();
@@ -472,9 +503,11 @@ describe("desktop application store", () => {
 
   it("clears every history entry, resetting the page and selection", async () => {
     const store = await selectedStore();
+    vi.mocked(bridge.history).mockResolvedValue({ ...page, total: 200, items: [] });
+    await store.refreshHistory();
     store.page(1);
     await Promise.resolve();
-    expect(store.state.offset).toBe(30);
+    expect(store.state.offset).toBe(100);
     vi.mocked(bridge.clearHistory).mockResolvedValue({ cleared: 60 });
     expect(await store.clearHistory()).toBe(60);
     expect(bridge.clearHistory).toHaveBeenCalledExactlyOnceWith();
@@ -1024,20 +1057,20 @@ describe("desktop application store", () => {
       Array.from({ length: count }, (_, index) => ({ id: String(from + index) }));
     const answer = (total: number) => async (_query: string, offset: number) => ({
       ...page, total, offset,
-      items: offset < total ? rows(offset, Math.min(30, total - offset)) : [],
+      items: offset < total ? rows(offset, Math.min(100, total - offset)) : [],
     });
-    vi.mocked(bridge.history).mockImplementation(answer(40) as any);
+    vi.mocked(bridge.history).mockImplementation(answer(140) as any);
     const store = createApplicationStore();
     await store.start();
     store.page(1);
     await store.refreshHistory();
-    expect(store.state.offset).toBe(30);
-    // Twenty of the forty rows go while the reader sits on that page.
-    vi.mocked(bridge.history).mockImplementation(answer(20) as any);
+    expect(store.state.offset).toBe(100);
+    // The rows below the reader go while they sit on that page.
+    vi.mocked(bridge.history).mockImplementation(answer(80) as any);
     await store.refreshHistory();
     expect(store.state.offset).toBe(0);
-    expect(store.state.total).toBe(20);
-    expect(store.state.history).toHaveLength(20);
+    expect(store.state.total).toBe(80);
+    expect(store.state.history).toHaveLength(80);
     store.dispose();
   });
 

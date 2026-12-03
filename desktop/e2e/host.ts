@@ -141,7 +141,7 @@ export const fixtures: Record<string, unknown> = {
       web_enabled: true,
       web_port: 8765,
       web_history_limit: 50,
-      history_max_entries: 1000,
+      history_max_entries: 2000,
       history_max_age_days: 30,
       // The directory the app actually falls back to (`web/server.py` —
       // `_get_upload_dir`): `~/Downloads/ClipSync`.  A fixture is free to pick a
@@ -181,6 +181,11 @@ export const fixtures: Record<string, unknown> = {
       netpair_password_set: false,
       current_relay_broker: "",
       data_dir: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync",
+      // Scheduled backups (1.4.1): the card's own rows, drawn from the same
+      // settings payload the sidecar sends.
+      auto_backup_enabled: true,
+      auto_backup_interval_hours: 24,
+      auto_backup_keep: 7,
       hotkeys_enabled: true,
       hotkeys: { toggle_window: "CommandOrControl+Shift+V", paste_latest: "CommandOrControl+Shift+B" },
       ai_tools: ["claude-code", "cursor"],
@@ -326,10 +331,16 @@ export const fixtures: Record<string, unknown> = {
   },
   list_backups: {
     backups: [
-      { path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\backup-2026-09-14.zip", filename: "backup-2026-09-14.zip", date: "2026-09-14 09:12", size: 1843200 },
-      { path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\backup-2026-09-01.zip", filename: "backup-2026-09-01.zip", date: "2026-09-01 21:04", size: 1720320 },
+      { path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\clipsync_autobackup-2026-09-14_0912.zip", filename: "clipsync_autobackup-2026-09-14_0912.zip", date: "2026-09-14 09:12", size: 1843200, kind: "auto", encrypted: false },
+      { path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\backup-2026-09-01.csbak", filename: "backup-2026-09-01.csbak", date: "2026-09-01 21:04", size: 1720320, kind: "manual", encrypted: true },
+      { path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\backup-2026-08-20.zip", filename: "backup-2026-08-20.zip", date: "2026-08-20 18:30", size: 1600000, kind: "manual", encrypted: false },
     ],
   },
+  create_backup: {
+    backup_path: "C:\\Users\\sukai\\AppData\\Roaming\\ClipSync\\backups\\clipsync_backup-2026-09-14_1012_a1b2.csbak",
+    encrypted: true,
+  },
+  restore_backup: { config: true, history: 120, favorites: 7 },
   // The shape `internal/data/logs.py` writes, because the viewer parses the
   // level back out of it — and `problems` is the subset of `logs` at WARNING or
   // above, which is what the dialog opens on.
@@ -612,6 +623,7 @@ export const fixtures: Record<string, unknown> = {
   copy_text: { copied: true },
   copy_history: { copied: true },
   copy_favorite: { copied: true },
+  close_chat: { ok: true },
   push_text: { ok: true, len: 12, sent: true },
   // A completed "test connection" result, so the row's report of it can be measured.
   // The shape is what `devices.test` answers with, and two channels is the ordinary case

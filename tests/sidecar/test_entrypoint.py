@@ -1,5 +1,6 @@
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,11 +32,15 @@ def test_history_only_switches_off_the_background_update_check(monkeypatch):
     assert sidecar_main.main(["--history-only"]) == 0
     assert constructed[0]["update_checks"] is False
     assert constructed[0]["runtime_factory"] is None
+    # The isolated mode also writes no archives: the scheduled backup service is
+    # a background service like the update check.
+    assert constructed[0]["auto_backups"] is False
 
     # The ordinary mode still gets both; the flag defaults to on.
     assert sidecar_main.main([]) == 0
     assert constructed[1]["update_checks"] is True
     assert constructed[1]["runtime_factory"] is not None
+    assert constructed[1]["auto_backups"] is True
 
 
 def test_shutdown_retries_incomplete_cleanup_without_pretending_success():
@@ -93,6 +98,12 @@ def test_recover_mode_reports_and_never_starts_the_application(monkeypatch, tmp_
     assert frame["type"] == "recovered"
     assert frame["items"][0]["artifact"] == "config"
     assert frame["items"][0]["files"][0].startswith("config.json.corrupt-")
+    # The repair moves the originals beside themselves; the snapshot keeps a
+    # copy under backups/ as well, so a user who later deletes the .corrupt
+    # names has not deleted the only copy.  It is part of the same frame.
+    snapshot = frame["snapshot"]
+    assert snapshot["path"] and snapshot["files"] == 1 and snapshot["error"] is None
+    assert Path(snapshot["path"]).is_dir()
 
 
 def test_recover_mode_reports_a_failed_pass_as_a_fatal_frame(monkeypatch, tmp_path):
