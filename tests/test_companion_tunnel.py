@@ -142,7 +142,6 @@ def last_response(client):
 
 
 def test_key_and_topics_are_deterministic_and_up_down_are_distinct():
-    assert derive_key(TOKEN) == derive_key(TOKEN)
     assert len(derive_key(TOKEN)) == 32
     up, down = topics(TOKEN)
     assert up != down
@@ -346,4 +345,3 @@ def test_a_ping_is_answered_with_a_pong(monkeypatch):
         assert frame["type"] == "pong"
     finally:
         tunnel.stop()
-

@@ -21,18 +21,6 @@ from internal.transport.companion_tunnel import CompanionTunnel
 TOKEN = "test-token-0123456789abcdef"
 
 
-class Broker:
-    def __init__(self, url):
-        self.url = url
-        rest = url.split("://", 1)[-1]
-        self.host = rest.split(":")[0]
-        self.port = 8084
-        self.path = "/mqtt"
-        self.username = ""
-        self.password = ""
-        self.secure = True
-
-
 class Client:
     """An MQTT client whose CONNACK is scripted.
 

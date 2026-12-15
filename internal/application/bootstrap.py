@@ -660,6 +660,12 @@ class SidecarApplication:
             self._tunnel_port(),
             str(getattr(cfg, "device_name", "") or "") if cfg else "",
             str(getattr(cfg, "companion_remote_mode", "readonly")) if cfg else "readonly",
+            # The LAN token is baked into every request the tunnel proxies, and
+            # whether it was deliberately cleared decides whether remote access
+            # can work at all.  Both live at the end so the existing positional
+            # indexes (``[2]`` is the credentialed broker list) stay valid.
+            str(getattr(cfg, "web_token", "") or "") if cfg else "",
+            bool(getattr(cfg, "web_token_disabled", False)) if cfg else False,
         )
 
     def _tunnel_port(self):
@@ -683,14 +689,39 @@ class SidecarApplication:
         remote-access RPC, and from ``_on_settings_change`` when relay
         credentials or broker lists are edited.  A settings signature decides
         what "matches" means: the token, the *credentialed* broker list, the
-        port and the computer name all feed it, so rotating the token, editing
-        a broker or changing the private relay's password moves the channel
-        instead of leaving an old one subscribed.
+        port, the computer name and the LAN token the tunnel proxies all feed
+        it, so rotating the token, editing a broker or changing the private
+        relay's password moves the channel instead of leaving an old one
+        subscribed.
+
+        Without a valid LAN token the tunnel must not run: it would carry the
+        old token (rejected by the listener after a rotation or a clear) or no
+        usable credential at all.  The configuration decides — not a cached
+        signature — so the old tunnel is stopped even when its own settings
+        did not otherwise change.
         """
         self._ensure_remote_token()
-        enabled, token, brokers, port, name, mode = self._tunnel_settings()
-        signature = (enabled, token, brokers, port, name, mode)
-        if not enabled or not token or not port or not brokers:
+        enabled, token, brokers, port, name, mode, web_token, web_token_disabled = (
+            self._tunnel_settings()
+        )
+        signature = (
+            enabled,
+            token,
+            brokers,
+            port,
+            name,
+            mode,
+            web_token,
+            web_token_disabled,
+        )
+        if (
+            not enabled
+            or not token
+            or not port
+            or not brokers
+            or not web_token
+            or web_token_disabled
+        ):
             self._stop_companion_tunnel()
             return
         if self.companion_tunnel is not None and signature == self._tunnel_signature:
@@ -705,7 +736,7 @@ class SidecarApplication:
                 port,
                 computer_name=name,
                 mode=mode,
-                companion_token=self.config.web_token,
+                companion_token=web_token,
             )
             self._tunnel_unsubscribe = self.events.subscribe(
                 lambda event_name, data: tunnel.publish_event(event_name, data)
@@ -1002,6 +1033,12 @@ class SidecarApplication:
             if clear_token:
                 cfg.web_token = ""
                 cfg.web_token_disabled = True
+                # A remote tunnel proxies with the LAN token; with that token
+                # cleared it has no valid credential to send.  Remote access
+                # is therefore switched off together with the clear, inside
+                # the ``old`` snapshot's reach so a failed save or a failed
+                # stop puts it back with the token.
+                cfg.companion_remote_enabled = False
             elif rotate_token or (enabled and not cfg.web_token and not old[0]):
                 cfg.web_token = secrets.token_urlsafe(32)
                 cfg.web_token_disabled = False
@@ -1633,11 +1670,19 @@ class SidecarApplication:
     def _open_received_file(path: str) -> bool:
         """Open a received file on this machine (phone ``/api/file/open``).
 
-        The route confines the path to the received-files directory before
-        calling, so this never has to validate it again.
+        The route confines the path to the received-files directory and refuses
+        dangerous types before calling.  The same type check runs again here:
+        this callback is the last point before ``os.startfile``/``open``/
+        ``xdg-open``, and a second caller reaching it directly must not be able
+        to launch an executable just because it skipped the HTTP route.
         """
         from internal.system.file_manager import open_file
+        from internal.web.api.security import web_open_refusal
 
+        refusal = web_open_refusal(path)
+        if refusal:
+            logger.debug("Refused to open a received file from the web (%s)", refusal)
+            return False
         ok, detail = open_file(path)
         if not ok:
             logger.debug("Could not open a received file (%s)", detail)
@@ -1897,10 +1942,24 @@ class SidecarApplication:
             # record it, so the listener moving (or the app restarting) does not
             # mint the token back under the user.
             self.config.web_token_disabled = not rotate
+            if not rotate:
+                # Remote access proxies every request with the LAN token.  Once
+                # that token is cleared the tunnel has nothing valid left to
+                # send, so leaving the remote switch on would show "remote on"
+                # over a channel that can only fail.  It is turned off in the
+                # same persisted change as the clear.
+                self.config.companion_remote_enabled = False
             self._persist_config("Could not save the web access token")
             response["token_updated"] = True
             response["web_token"] = self.config.web_token
             logger.info("Web token %s via web UI", "regenerated" if rotate else "cleared")
+            # The tunnel bakes the LAN token into every proxied request: after
+            # a rotation it has to reconnect with the new one, and after a
+            # clear it has to come down (the sync stops it when no valid token
+            # is left).  The remote switch changed with a clear, so the window
+            # is told to re-read the status.
+            self._sync_companion_tunnel()
+            self.events.publish("companion.changed", {})
         if "set_translate_key" in special or "clear_translate_key" in special:
             key = special.get("set_translate_key", "")
             # A blank/whitespace — or oversized — value means "clear it", the

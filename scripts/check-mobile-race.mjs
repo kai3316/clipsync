@@ -51,7 +51,9 @@ function makeEl(tag = "div") {
     value: "",
     title: "",
     type: "",
-    style: {},
+    // Real DOM `style` is a CSSStyleDeclaration: the page's viewport sync calls
+    // `setProperty('--app-height', ...)`, which a plain object cannot answer.
+    style: { setProperty() {}, removeProperty() {}, getPropertyValue() { return ""; } },
     dataset: {},
     children: [],
     listeners: {},
@@ -386,6 +388,20 @@ async function linkScenario() {
   check("the row rendered", !!row);
   row.click();
   await sleep(10);
+  // The modal offers actions only once the detail payload has landed: a link
+  // is confirmed from the full clip, not guessed from the list preview.
+  const detail = lastRequest("/api/history/item?entry_id=link-1");
+  check("the modal asked for the clip's detail", !!detail);
+  detail.resolve({
+    item: {
+      entry_id: "link-1",
+      timestamp: 1000,
+      text_preview: "https://example.com/a?b=1",
+      content_type: "URL",
+      pinned: false,
+    },
+  });
+  await sleep(30);
   const openBtn = getEl("histOpenBtn");
   check("the open button is offered", openBtn.style.display === "", JSON.stringify(openBtn.style));
   check("it is labelled", openBtn.textContent.length > 0, openBtn.textContent);
@@ -429,6 +445,18 @@ async function linkScenario() {
   await sleep(30);
   rowsOf("historyList", "h-item")[0].click();
   await sleep(10);
+  const textDetail = lastRequest("/api/history/item?entry_id=text-2");
+  check("the modal asked for the text clip's detail", !!textDetail);
+  textDetail.resolve({
+    item: {
+      entry_id: "text-2",
+      timestamp: 1001,
+      text_preview: "meeting notes, no link here",
+      content_type: "TEXT",
+      pinned: false,
+    },
+  });
+  await sleep(30);
   check("the open button is not offered", getEl("histOpenBtn").style.display === "none", getEl("histOpenBtn").style.display);
   check("nothing was handed to the browser again", appended.length === before, `${appended.length} vs ${before}`);
 }

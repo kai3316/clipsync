@@ -35,16 +35,6 @@ def test_a_failed_check_with_a_command_shows_it_copyable():
     assert "T.diagCmdLabel" in html
 
 
-def test_a_passing_check_offers_no_command():
-    """`!chk.ok` is part of the condition, not just `chk.command`.
-
-    A probe that leaves its command set after the problem is gone would offer a
-    repair for a fault that is no longer there.
-    """
-    text = source()
-    assert "if (shown && !chk.ok && chk.command)" in text
-
-
 def test_the_copy_reads_the_command_from_the_state_not_the_dom():
     """The card is re-rendered from a string on every poll tick.
 

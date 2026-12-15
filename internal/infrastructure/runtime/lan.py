@@ -536,6 +536,15 @@ class LanRuntime:
     # that waited for a sleeping peer would be a spinner with no reason to be
     # one.  A test shrinks this the way it shrinks REFRESH_INTERVAL.
     FAVORITES_SYNC_REPLY_WAIT = 5.0
+    # A favourites page crosses the relay at QoS 1; an unacked page is repeated
+    # at this interval, up to the round cap, while the click is still waiting.
+    FAVORITES_SYNC_RETRY_INTERVAL = 1.5
+    FAVORITES_SYNC_RETRY_ROUNDS = 3
+    # Automatic replies to a peer's snapshot are the expensive half (the whole
+    # library).  A paired peer may ask legitimately a few times in a minute;
+    # more than this is treated as amplification, not a click.
+    FAVORITES_REPLY_LIMIT = 4
+    FAVORITES_REPLY_WINDOW = 60.0
 
     def __init__(
         self,
@@ -576,6 +585,9 @@ class LanRuntime:
         # sent until all its pages have arrived.
         self._favorites_sync_outbound = {}
         self._favorites_sync_inbound = {}
+        # Monotonic timestamps of recent automatic replies per peer; bounds the
+        # full-library response a paired peer can provoke (see _allow_favorites_reply).
+        self._favorites_reply_times = {}
         self._idle = threading.Condition(self._lock)
         self._active = {}
         self._state = "created"
@@ -5656,9 +5668,6 @@ class LanRuntime:
         # with an internet-only paired device work at all.
         self._receive(msg, source, via_relay=True, topic=topic, key_index=key_index)
 
-    def _relay_channels(self):
-        return self.internet_pairing.channels()
-
     def _archived_ids(self) -> set[str]:
         """Every id form of the devices the user has removed.
 
@@ -7807,6 +7816,15 @@ class LanRuntime:
         # dropped packet; the receiver's per-index chunk dedup absorbs the
         # at-least-once duplicates that buys.
         is_chunk = getattr(msg, "msg_type", "") == "file_chunk"
+        # Favourites pages and their acks are the other multi-frame exchange a
+        # lost page can strand: the sender waits for an ack that will never
+        # arrive, and the receiver waits for a page that will never be sent.
+        # QoS 1 plus the retry loop in _sync_favorites is what makes a lossy
+        # public broker recover instead of silently applying half a library.
+        is_favorites = getattr(msg, "msg_type", "") in (
+            "favorites_sync",
+            "favorites_sync_ack",
+        )
         # A clipboard frame reaches this method when the offline queue retries a
         # publish that failed, and a frame too big for one relay message is the
         # case that queue exists for here -- so the same cutting the first
@@ -7819,7 +7837,7 @@ class LanRuntime:
             topic,
             key,
             peer_id,
-            qos=1 if is_chunk else 0,
+            qos=1 if (is_chunk or is_favorites) else 0,
             clipboard=getattr(msg, "msg_type", "") == "clipboard",
         )
         if outcome == "sent":
@@ -9072,6 +9090,21 @@ class LanRuntime:
             if kind == "pairing_confirm" and not self.transport.peer_identity_proved(pid):
                 logger.warning("Dropping pairing confirmation from unproved peer %s", str(pid)[:12])
                 return
+            if kind in ("pairing_unpair", "pairing_reject") and not (
+                self.transport.peer_identity_proved(pid)
+                or self.pairing.is_peer_paired(pid)
+            ):
+                # A known-but-unpaired identity can sit on an admitted LAN
+                # connection (observe_peer_handshake records it before pairing).
+                # It must not be able to declare a break that drops this
+                # device's relay secret, delivery ledger or reconnect state;
+                # only a proved connection or an existing pairing may do that.
+                logger.warning(
+                    "Dropping %s from an unproved, unpaired peer %s",
+                    kind,
+                    str(pid)[:12],
+                )
+                return
             with self._pairing_ops:
                 pending = {p[0] for p in self.pairing.get_pending_pairings()}
                 if kind == "pairing_confirm":
@@ -9355,7 +9388,9 @@ class LanRuntime:
             "peer_id": pid,
             "reply": False,
             "parts": len(payloads),
+            "payloads": payloads,
             "acked": set(),
+            "errors": {},
             "event": threading.Event(),
             "applied": 0,
             "skipped": 0,
@@ -9365,19 +9400,66 @@ class LanRuntime:
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record
-        for payload in payloads:
-            if not self._send_favorites_frame(pid, payload):
-                with self._lock:
-                    self._favorites_sync_outbound.pop(sync_id, None)
-                raise ApplicationError(
-                    "SEND_FAILED", "Favorites were not sent", retryable=True
-                )
-        deadline = time.monotonic() + self.FAVORITES_SYNC_REPLY_WAIT
+        if not self._favorites_send_pages(pid, payloads):
+            with self._lock:
+                self._favorites_sync_outbound.pop(sync_id, None)
+            raise ApplicationError(
+                "SEND_FAILED", "Favorites were not sent", retryable=True
+            )
+        # A multi-page snapshot takes a moment for the peer to merge every page
+        # and answer; the fixed five-second window could return before the reply
+        # for a relay-paced library.  Add a bounded grace per extra page.
+        reply_wait = self.FAVORITES_SYNC_REPLY_WAIT + min(
+            10.0, 0.5 * max(0, len(payloads) - 1)
+        )
+        deadline = time.monotonic() + reply_wait
+        retry_interval = max(
+            0.5, min(self.FAVORITES_SYNC_RETRY_INTERVAL, reply_wait / 3.0)
+        )
+        last_retry = time.monotonic()
+        retries = 0
         while not record["event"].is_set() and not self._stop_event.is_set():
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 break
+            with self._lock:
+                acked = set(record["acked"])
+                errors = dict(record["errors"])
+                done = bool(record["done"])
+            if errors:
+                break
+            if (
+                not done
+                and retries < self.FAVORITES_SYNC_RETRY_ROUNDS
+                and now - last_retry >= retry_interval
+            ):
+                # Retransmit only pages the peer has not acknowledged.  After a
+                # full acknowledgement with no reply, repeat the snapshot once:
+                # the receiver has finished its inbound record, so the resend
+                # starts a fresh one and asks it to answer again (a lost reply).
+                missing = [
+                    index for index in range(len(payloads)) if index not in acked
+                ]
+                targets = missing or list(range(len(payloads)))
+                for index in targets:
+                    if self._stop_event.is_set():
+                        break
+                    self._send_favorites_frame(pid, payloads[index])
+                retries += 1
+                last_retry = time.monotonic()
             record["event"].wait(min(0.1, remaining))
+        with self._lock:
+            errors = dict(record["errors"])
+        if errors:
+            logger.warning(
+                "Favorites sync %s: peer refused a page (%s)",
+                sync_id[:8],
+                next(iter(errors.values())),
+            )
+            raise ApplicationError(
+                "SEND_FAILED", "The peer refused part of the favorites snapshot"
+            )
         return {
             "ok": True,
             "sent": len(favorites),
@@ -9460,6 +9542,65 @@ class LanRuntime:
             logger.debug("Favorites sync: relay send to %s failed", str(pid)[:12], exc_info=True)
             return False
 
+    def _favorites_lan_connected(self, pid) -> bool:
+        try:
+            return pid in (self.transport.get_connected_peers() or ())
+        except Exception:
+            return False
+
+    def _favorites_pure_relay(self, pid) -> bool:
+        """True when this exchange has to ride the relay (no live LAN link)."""
+        return bool(
+            not self._favorites_lan_connected(pid)
+            and self.config.internet_sync_enabled
+            and self.relay is not None
+            and self._peer_is_internet_reachable(pid)
+        )
+
+    def _favorites_payload_size(self, payload) -> int:
+        try:
+            return len(encode_frame(payload, source_device=self.config.device_id))
+        except Exception:
+            return 0
+
+    def _favorites_send_pages(self, pid, payloads) -> bool:
+        """Send snapshot pages, pacing a relay-only exchange to the configured rate.
+
+        The relay path used to hand a whole library to the broker in one burst;
+        with a public broker that is where pages get dropped.  Pacing keeps the
+        burst under ``relay_max_bytes_per_second``; LAN exchanges stay unpaced.
+        """
+        relay_only = self._favorites_pure_relay(pid)
+        rate = max(1, int(getattr(self.config, "relay_max_bytes_per_second", 0) or 0))
+        started = time.monotonic()
+        sent = 0
+        for payload in payloads:
+            if not self._send_favorites_frame(pid, payload):
+                return False
+            if relay_only:
+                sent += self._favorites_payload_size(payload)
+                due = started + sent / rate
+                delay = due - time.monotonic()
+                if delay > 0 and self._stop_event.wait(min(delay, 30.0)):
+                    return False
+        return True
+
+    def _allow_favorites_reply(self, pid) -> bool:
+        """Rate-limit the full-library answer a paired peer can provoke."""
+        now = time.monotonic()
+        with self._lock:
+            recent = [
+                stamp
+                for stamp in self._favorites_reply_times.get(pid, [])
+                if now - stamp < self.FAVORITES_REPLY_WINDOW
+            ]
+            if len(recent) >= self.FAVORITES_REPLY_LIMIT:
+                self._favorites_reply_times[pid] = recent
+                return False
+            recent.append(now)
+            self._favorites_reply_times[pid] = recent
+        return True
+
     def _handle_favorites_sync_frame(self, kind, payload, pid):
         if kind == "favorites_sync_ack":
             self._on_favorites_sync_ack(payload, pid)
@@ -9485,17 +9626,21 @@ class LanRuntime:
         version = payload.get("v")
         if type(version) is not int or version != favorites_sync.SYNC_VERSION:
             return
+        part = payload.get("part")
+        if isinstance(part, bool) or not isinstance(part, int):
+            return
         error = payload.get("error")
         if isinstance(error, str) and error:
             logger.info(
                 "Favorites sync %s: peer refused a page (%s)", sync_id[:8], error[:64]
             )
-            return
-        part = payload.get("part")
-        if isinstance(part, bool) or not isinstance(part, int):
+            with self._lock:
+                record["errors"][part] = error[:64]
+                record["event"].set()
             return
         with self._lock:
             record["acked"].add(part)
+            record["errors"].pop(part, None)
 
     def _on_favorites_snapshot(self, payload, pid):
         """Merge one page of a peer's snapshot, ack it, and answer a fresh one."""
@@ -9634,7 +9779,24 @@ class LanRuntime:
         if record["reply"]:
             self._signal_favorites_reply(record)
         else:
-            self._send_favorites_reply(peer_id)
+            if not self._allow_favorites_reply(peer_id):
+                logger.warning(
+                    "Favorites sync: reply rate limit reached for %s", str(peer_id)[:12]
+                )
+                return
+            if self._favorites_pure_relay(peer_id):
+                # A relay-only reply is a full-library transfer at broker pace
+                # and must not run under `_pairing_ops`: the receive loop that
+                # called us holds that lock.  LAN replies stay inline (fast, and
+                # the existing single-threaded tests read them immediately).
+                threading.Thread(
+                    target=self._background,
+                    args=(self._send_favorites_reply, peer_id),
+                    daemon=True,
+                    name="favorites-reply",
+                ).start()
+            else:
+                self._send_favorites_reply(peer_id)
 
     def _signal_favorites_reply(self, record):
         """Hand a finished reply's merge counts to the click that waits for it."""
@@ -9686,7 +9848,9 @@ class LanRuntime:
             "peer_id": pid,
             "reply": True,
             "parts": len(payloads),
+            "payloads": payloads,
             "acked": set(),
+            "errors": {},
             "event": threading.Event(),
             "applied": 0,
             "skipped": 0,
@@ -9696,14 +9860,41 @@ class LanRuntime:
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record
-        for index, payload in enumerate(payloads, start=1):
-            if not self._send_favorites_frame(pid, payload):
+        if not self._favorites_send_pages(pid, payloads):
+            logger.warning(
+                "Favorites sync: reply to %s stopped before the last page", str(pid)[:12]
+            )
+            return
+        if not self._favorites_pure_relay(pid):
+            return
+        # The initiator acknowledges every reply page.  Repeat unacknowledged
+        # reply pages while this background sender is alive; a lost last page
+        # otherwise leaves the peer's merge half-finished with no way to ask.
+        deadline = min(record["deadline"], time.monotonic() + 15.0)
+        last_retry = time.monotonic()
+        interval = min(self.FAVORITES_SYNC_RETRY_INTERVAL, 1.5)
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            with self._lock:
+                acked = set(record["acked"])
+                errors = dict(record["errors"])
+            if errors:
                 logger.warning(
-                    "Favorites sync: reply to %s stopped after %d page(s)",
+                    "Favorites sync: reply to %s was refused (%s)",
                     str(pid)[:12],
-                    index,
+                    next(iter(errors.values())),
                 )
-                break
+                return
+            missing = [index for index in range(len(payloads)) if index not in acked]
+            if not missing:
+                return
+            now = time.monotonic()
+            if now - last_retry >= interval:
+                for index in missing:
+                    if self._stop_event.is_set():
+                        return
+                    self._send_favorites_frame(pid, payloads[index])
+                last_retry = now
+            self._stop_event.wait(0.1)
 
     def _sweep_favorites_sync(self):
         """Forget unfinished union exchanges past their deadline."""

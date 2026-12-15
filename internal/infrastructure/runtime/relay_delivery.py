@@ -551,7 +551,6 @@ class RelayDelivery:
         preview,
         kind,
         session_id,
-        timeout_retries=0,
     ):
         return {
             "msg_id": msg_id,
@@ -562,7 +561,6 @@ class RelayDelivery:
             "preview": preview,
             "kind": kind,
             "session_id": session_id,
-            "timeout_retries": timeout_retries,
         }
 
     def _render(self, ledger, peer_id, limit=STATUS_ROWS):

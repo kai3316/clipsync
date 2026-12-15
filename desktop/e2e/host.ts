@@ -6,9 +6,8 @@
  * browser shows one dead page and nothing else — which is correct behaviour and
  * useless for reviewing what the pages actually look like.
  *
- * This puts a host back: `isTauri()` is made to answer true, `invoke` answers
- * from the fixtures below, and `listen` records its listeners so a test can
- * push an event through them.  Nothing here is shipped in the app — it lives in
+ * This puts a host back: `isTauri()` is made to answer true and `invoke` answers
+ * from the fixtures below.  Nothing here is shipped in the app — it lives in
  * `e2e/` and is only ever injected into a page under Playwright.
  *
  * The fixtures are deliberately *believable rather than minimal*: a preview

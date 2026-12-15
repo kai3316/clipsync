@@ -9,6 +9,7 @@ handler at any file on the host (e.g. ``~/.ssh/id_rsa``) and read it back.
 import ipaddress
 import os
 import socket
+import stat
 import threading
 import time
 from pathlib import Path
@@ -41,6 +42,47 @@ _BLOCKED_NETWORKS = tuple(
         "64:ff9b::/96",  # NAT64
         "ff00::/8",
     )
+)
+
+# Extensions whose default handler *runs* the file (or a macro inside it)
+# instead of showing its contents.  The web "open" action asks the OS to hand
+# the file to its default application, so a token holder could otherwise drop
+# a program into the received-files directory and launch it on this computer.
+# The list is deliberately about execution, not about what a phone may send:
+# any of these still uploads, downloads and transfers normally; only opening
+# it *on the host from the web* is refused.
+_UNSAFE_OPEN_EXTENSIONS = frozenset({
+    # Windows executables, scripts, launchers and installers.
+    ".exe", ".com", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".ps1xml",
+    ".pssc", ".psrc", ".cdxml", ".vbs", ".vbe", ".js", ".jse", ".wsf",
+    ".wsh", ".msi", ".msp", ".msc", ".scr", ".pif", ".cpl", ".hta",
+    ".lnk", ".url", ".reg", ".inf", ".jar", ".chm", ".dll", ".gadget",
+    ".application", ".appref-ms", ".settingcontent-ms",
+    # Macro-enabled Office documents.
+    ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".xlsb", ".pptm",
+    ".potm", ".ppam",
+    # macOS application bundles, installers, scripts and launchd configuration.
+    ".app", ".command", ".terminal", ".scpt", ".scptd", ".workflow",
+    ".pkg", ".mpkg", ".dmg", ".action", ".applescript", ".mobileconfig",
+    ".plist",
+    # Linux desktop launchers, shells and other runnable formats.
+    ".desktop", ".sh", ".bash", ".zsh", ".fish", ".csh", ".ksh", ".run",
+    ".appimage", ".bin", ".py", ".pyw", ".pl", ".rb", ".lua", ".awk",
+    ".php",
+})
+
+# File headers that identify an executable whatever the name says.  A PE
+# renamed ``invoice.txt`` is still a program to the OS loader; refusing on the
+# bytes means the extension list cannot be sidestepped by renaming.
+_EXECUTABLE_MAGICS = (
+    b"MZ",  # Windows PE/COFF
+    b"\x7fELF",  # Linux/BSD ELF
+)
+_MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",  # Mach-O 32-bit, both endian
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit, both endian
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",  # universal ("fat") binaries
+    b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",  # fat64
 )
 
 
@@ -172,13 +214,165 @@ def _host_roots() -> tuple[list[Path], list[Path]]:
         return roots
 
 
+def _autostart_roots() -> list[Path]:
+    """Directories whose contents are run at login/boot.
+
+    A receive directory at (or below) one of these would let the web upload
+    endpoint plant a file that is executed at the next login — persistence
+    rather than a one-off launch.  The set is assembled from every supported
+    platform, not just the one running: an unusual path on the "wrong" OS is
+    no loss, and the check then behaves the same wherever it is tested.
+
+    Resolution goes through ``_real``, so case differences and symlinks are
+    handled, and nothing here requires the directory to exist: a path that
+    would be created under the Startup folder is refused before it exists.
+    """
+    home = os.path.expanduser("~")
+    raw: list[str] = [
+        # macOS: launch agents/daemons and legacy login items.
+        os.path.join(home, "Library", "LaunchAgents"),
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/System/Library/LaunchDaemons",
+        os.path.join(home, "Library", "StartupItems"),
+        "/Library/StartupItems",
+        # Linux: XDG autostart, systemd units and shell profile hooks.
+        os.path.join(home, ".config", "autostart"),
+        "/etc/xdg/autostart",
+        os.path.join(home, ".config", "systemd"),
+        "/etc/systemd",
+        "/etc/init.d",
+        "/etc/profile.d",
+    ]
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        raw.extend(
+            [
+                os.path.join(xdg_config, "autostart"),
+                os.path.join(xdg_config, "systemd"),
+            ]
+        )
+    # Windows: the environment is authoritative, but it can be absent in a
+    # service context.  The well-known locations under the profile / drive are
+    # added as fallbacks so a stripped environment cannot empty the blocklist.
+    appdata = os.environ.get("APPDATA")
+    if not appdata and home:
+        appdata = os.path.join(home, "AppData", "Roaming")
+    programdata = os.environ.get("PROGRAMDATA") or os.environ.get("ALLUSERSPROFILE")
+    if not programdata and home:
+        drive = os.path.splitdrive(home)[0]
+        if drive:
+            programdata = os.path.join(drive + os.sep, "ProgramData")
+    for base in (appdata, programdata):
+        if base:
+            # The whole Start Menu root, not only Programs\Startup: every
+            # shortcut dropped in either tree is one the user may be social
+            # engineered into clicking.
+            raw.append(os.path.join(base, "Microsoft", "Windows", "Start Menu"))
+    return [_real(p) for p in raw]
+
+
+def _open_suffixes(name: str) -> tuple[str, ...]:
+    """Lower-cased suffixes worth checking for a file name.
+
+    Windows drops trailing dots and spaces from a name and treats ``:`` as the
+    start of an alternate data stream, so ``invoice.exe.`` and
+    ``invoice.exe:preview.txt`` are both the program ``invoice.exe`` to it.
+    Every colon-separated part is checked so those spellings cannot smuggle an
+    extension past the list.  The resolved name is used, so a directory in the
+    path named like a program is not mistaken for the file's own extension.
+    """
+    out: set[str] = set()
+    for part in name.lower().split(":"):
+        cleaned = part.strip(" .")
+        if not cleaned:
+            continue
+        suffix = Path(cleaned).suffix
+        if suffix:
+            out.add(suffix)
+    return tuple(sorted(out))
+
+
+def _has_executable_header(head: bytes) -> bool:
+    """Whether *head* starts with a program image or a script shebang."""
+    if head.startswith(b"\xef\xbb\xbf"):  # UTF-8 BOM before a shebang
+        head = head[3:]
+    if head.startswith(b"#!"):
+        return True
+    if any(head.startswith(magic) for magic in _EXECUTABLE_MAGICS):
+        return True
+    return head[:4] in _MACHO_MAGICS
+
+
+def web_open_refusal(path) -> str:
+    """Why *path* must not be opened from the web, or ``""`` when it may be.
+
+    ``/api/file/open`` asks the OS to launch a received file with its default
+    application.  A bearer token is enough to reach that route and to upload
+    into the same directory, so without this check a phone (or anything that
+    obtained the token) could place an executable there and run it on this
+    computer.  The refusal is by *type*, not by name alone: executable headers
+    and the POSIX executable bit are checked because renaming a program to
+    ``.txt`` does not make it one.
+
+    Symlinks, directories, missing and unreadable paths are refused too: the
+    route resolves through ``confine_path`` already, but this helper stays
+    safe on its own and closes the gap between the two checks.  Returns a
+    short reason code rather than a message so callers can answer in their
+    own words.
+    """
+    text = str(path or "").strip()
+    if not text:
+        return "empty_path"
+    expanded = os.path.expanduser(text)
+    try:
+        info = os.lstat(expanded)
+    except FileNotFoundError:
+        return "not_found"
+    except (OSError, ValueError):
+        return "unresolvable"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if not stat.S_ISREG(info.st_mode):
+        return "not_regular_file"
+
+    resolved = _real(expanded)
+    if any(suffix in _UNSAFE_OPEN_EXTENSIONS for suffix in _open_suffixes(resolved.name)):
+        return "unsafe_extension"
+    # On POSIX an executable bit is how the shell/desktop decides a file can
+    # be run, so an extensionless script marked executable is refused there.
+    # Windows has no such bit, and the mode bits it reports are synthetic.
+    if os.name != "nt" and info.st_mode & 0o111:
+        return "executable_bit"
+
+    try:
+        with open(resolved, "rb") as handle:
+            # Re-check what was actually opened: a file swapped between lstat
+            # and open must not turn a plain name into another kind of target.
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                return "not_regular_file"
+            head = handle.read(512)
+    except FileNotFoundError:
+        return "not_found"
+    except (OSError, ValueError):
+        return "unreadable"
+    if _has_executable_header(head):
+        return "executable_header"
+    return ""
+
+
 def is_safe_receive_dir(path: str) -> tuple[bool, str]:
     """Whether *path* may become the directory received files land in.
 
     Empty means "not configured" and is accepted — the caller falls back to
     the default.  Anything non-empty is refused when it is a system
-    directory, a drive/filesystem root, another user's home, or a dotfile
-    directory inside this user's home (``~/.ssh``, ``~/.aws``, ``~/.gnupg``).
+    directory, a drive/filesystem root, another user's home, a dotfile
+    directory inside this user's home (``~/.ssh``, ``~/.aws``, ``~/.gnupg``),
+    or an autostart/login-item directory (Windows Start Menu, macOS launch
+    agents, Linux XDG autostart and systemd).
 
     This is the check ``file_receive_dir`` never had.  Every read and write
     handler confines itself to that directory, which is the right shape, but
@@ -214,6 +408,14 @@ def is_safe_receive_dir(path: str) -> tuple[bool, str]:
     home = _real(os.path.expanduser("~"))
     if resolved == home:
         return False, "home_directory"
+
+    # Checked before the system-directory list: several of these live under
+    # /Library or ProgramData, and the specific reason is the useful one.  A
+    # receive directory here (or below it) lets an upload be executed at the
+    # next login, which is persistence — not just an unwanted file.
+    for root in _autostart_roots():
+        if resolved.is_relative_to(root):
+            return False, "autostart_directory"
 
     system_roots, other_homes = _host_roots()
     for root in system_roots:

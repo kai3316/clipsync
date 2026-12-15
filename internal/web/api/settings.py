@@ -1031,7 +1031,13 @@ def restore_backup_api(body, cfg, history):
     try:
         from internal.data.backup import create_backup
 
-        pre_restore_backup = create_backup(cfg, history)
+        # Seal the safety snapshot with the same password the user gave to open
+        # the archive being restored.  A password-protected restore must not
+        # leave the current state behind as a plaintext zip in the backups
+        # directory.  Without a password the snapshot stays a plaintext zip
+        # (and no longer contains relay or netpair secrets; see
+        # ``backup_config_dict``).
+        pre_restore_backup = create_backup(cfg, history, password=password)
     except Exception as exc:
         logger.warning("Failed to create pre-restore backup: %s", exc)
         pre_restore_backup = None
@@ -1076,6 +1082,14 @@ def restore_backup_api(body, cfg, history):
             "error": "This backup is password protected",
         }, 400
     except BackupPasswordWrongError:
+        # Nothing was restored.  Drop the snapshot just made with the wrong
+        # password: it is unopenable with the archive's real password and would
+        # otherwise sit in the backups list forever as a false safety net.
+        if pre_restore_backup:
+            try:
+                os.unlink(pre_restore_backup)
+            except OSError as exc:
+                logger.warning("Could not remove unusable pre-restore backup: %s", exc)
         return {
             "ok": False,
             "code": "BACKUP_PASSWORD_WRONG",

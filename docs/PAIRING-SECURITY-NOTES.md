@@ -56,6 +56,23 @@ constraints so a later change starts from the same facts.
   a five-minute window and limited attempts is the existing contract, and a
   longer code makes the comparison worse for the person doing it.
 
+### Relay pairing (netpair) status after 1.4.3
+
+The 1.4.3 production hardening did **not** change the netpair protocol: a
+12-character code still carries a 35-bit secret, the handshake key is still
+code-derived when no app password is set, and completion is still automatic.
+Requiring an app password or adding a SAS would break pairing with released
+1.4.2-and-earlier peers and needs its own versioned migration; PAKE remains the
+proper long-term fix.
+
+Mitigation available now: set the app encryption password (设置 → 安全) to the
+same value on both devices **before** generating or entering an internet
+pairing code. `netpair_password` and `netpair_key` then layer that password on
+top of the code secret, so cracking the 35-bit code alone no longer reveals the
+handshake or channel key. Code-only pairing is still accepted for backward
+compatibility and should be treated as suitable only for devices you trust on
+the public broker.
+
 ## Compatibility
 
 The handshake version is negotiated, not assumed. A released 1.3.2-1.3.4 build

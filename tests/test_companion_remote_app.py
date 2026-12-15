@@ -477,6 +477,120 @@ def test_a_settings_change_to_relay_credentials_restarts_the_tunnel(syncing_appl
     assert quote("changed-by-settings", safe="") in _FakeTunnel.instances[1].brokers[0]
 
 
+def test_rotating_the_web_token_reconnects_the_tunnel_with_the_new_one(
+    syncing_application, monkeypatch
+):
+    """The tunnel proxies every request with the LAN token.
+
+    That token is part of the tunnel's settings signature now, so a rotation
+    stops the channel carrying the old token and opens a new one with the
+    value the listener will expect.
+    """
+    app = syncing_application
+    saved = []
+    monkeypatch.setattr(bootstrap, "save", lambda cfg, encryption: saved.append(cfg))
+    app._sync_companion_tunnel()
+    assert len(_FakeTunnel.instances) == 1
+    old = _FakeTunnel.instances[0]
+    assert old.companion_token == "lan-token"
+
+    app._on_companion_settings_change({}, {"regenerate_web_token": True})
+
+    new_token = app.config.web_token
+    assert new_token and new_token != "lan-token"
+    assert app.config.web_token_disabled is False
+    assert app.config.companion_remote_enabled is True
+    assert old.stopped is True
+    assert len(_FakeTunnel.instances) == 2
+    new = _FakeTunnel.instances[1]
+    assert new.companion_token == new_token
+    assert new.stopped is False
+    assert saved and saved[-1] is app.config
+    # The existing positional indexes are untouched: [2] is still the
+    # credentialed broker list, and the LAN token state is appended.
+    assert app._tunnel_signature[2] == tuple(new.brokers)
+    assert app._tunnel_signature[6] == new_token
+    assert app._tunnel_signature[7] is False
+
+    # Rotating again moves the channel again instead of reusing the old one.
+    app._on_companion_settings_change({}, {"regenerate_web_token": True})
+    assert len(_FakeTunnel.instances) == 3
+    assert new.stopped is True
+    assert _FakeTunnel.instances[2].companion_token == app.config.web_token
+
+
+def test_clearing_the_web_token_stops_the_tunnel_and_switches_remote_off(
+    syncing_application, monkeypatch
+):
+    """A remote switch over a tunnel with no LAN token is a dead channel."""
+    app = syncing_application
+    saved = []
+    monkeypatch.setattr(bootstrap, "save", lambda cfg, encryption: saved.append(cfg))
+    app._sync_companion_tunnel()
+    tunnel = _FakeTunnel.instances[0]
+    delivered = []
+    app.events.subscribe(lambda name, data: delivered.append((name, data)))
+    assert app.config.companion_remote_enabled is True
+
+    app._on_companion_settings_change({}, {"clear_web_token": ""})
+
+    assert app.config.web_token == ""
+    assert app.config.web_token_disabled is True
+    assert app.config.companion_remote_enabled is False
+    assert tunnel.stopped is True
+    assert app.companion_tunnel is None
+    assert app._tunnel_signature is None
+    assert len(_FakeTunnel.instances) == 1, "no new tunnel may be started"
+    assert saved and saved[-1] is app.config
+    assert saved[-1].companion_remote_enabled is False
+    assert app.companion_remote_status()["enabled"] is False
+    assert [name for name, _data in delivered] == ["companion.changed"]
+
+
+@pytest.mark.parametrize(
+    "web_token, web_token_disabled",
+    [
+        ("", False),  # a missing token
+        ("lan-token", True),  # a token the user explicitly cleared
+        ("", True),
+    ],
+)
+def test_no_tunnel_starts_without_a_valid_web_token(
+    syncing_application, web_token, web_token_disabled
+):
+    app = syncing_application
+    app.config.web_token = web_token
+    app.config.web_token_disabled = web_token_disabled
+
+    app._sync_companion_tunnel()
+
+    assert _FakeTunnel.instances == []
+    assert app.companion_tunnel is None
+    assert app._tunnel_signature is None
+
+
+@pytest.mark.parametrize("how", ["empty", "disabled"])
+def test_a_running_tunnel_stops_when_the_web_token_becomes_invalid(
+    syncing_application, how
+):
+    """Even an unchanged-looking sync must take down a tunnel with no token."""
+    app = syncing_application
+    app._sync_companion_tunnel()
+    assert len(_FakeTunnel.instances) == 1
+    tunnel = _FakeTunnel.instances[0]
+
+    if how == "empty":
+        app.config.web_token = ""
+    else:
+        app.config.web_token_disabled = True
+    app._sync_companion_tunnel()
+
+    assert tunnel.stopped is True
+    assert app.companion_tunnel is None
+    assert app._tunnel_signature is None
+    assert len(_FakeTunnel.instances) == 1
+
+
 def test_enabling_remote_access_is_refused_while_the_companion_is_stopped(monkeypatch):
     """A tunnel in front of a stopped companion only ever answers 503.
 
@@ -572,4 +686,3 @@ def test_the_tunnel_never_reports_or_logs_credentials(caplog):
     assert password not in caplog.text
     assert quote(password, safe="") not in caplog.text
     assert "broker.example:8084/mqtt" in caplog.text
-

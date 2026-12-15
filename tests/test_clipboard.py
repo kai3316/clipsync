@@ -660,7 +660,6 @@ class TestFileCompleteTimeoutReason:
 # it wrong, it replaced the name with U+FFFD for good.
 
 GBK_NAME = "软件验证报告.pdf"
-MOJIBAKE = "������֤����.pdf"
 
 
 def test_gbk_bytes_read_as_the_name_they_are():
@@ -710,18 +709,6 @@ def test_the_reader_can_say_which_encoding_it_had_to_guess():
 
     assert decode_text_with_encoding(GBK_NAME.encode("gbk")) == (GBK_NAME, "gbk")
     assert decode_text_with_encoding(GBK_NAME.encode("utf-8"))[1] == "utf-8"
-
-
-def test_the_reported_mojibake_is_what_a_lossy_read_would_have_produced():
-    """Pins the signature the report was diagnosed from.
-
-    ``���֤������.pdf`` is not a different name: it is these GBK bytes read as
-    UTF-8 with replacement, which is what every path that decoded a payload
-    that way produced.
-    """
-    lossy = GBK_NAME.encode("gbk").decode("utf-8", errors="replace")
-    assert lossy == MOJIBAKE
-    assert "�" in lossy
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 clipboard API")

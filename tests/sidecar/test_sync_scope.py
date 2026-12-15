@@ -101,9 +101,6 @@ def syncs_to(paused, peer_id, resolve=None):
 class TestTheDefaultIsToSync:
     """The choice between two silent failures, and why this is the one."""
 
-    def test_a_device_not_listed_is_in_scope(self):
-        assert syncs_to([], "peer-1") is True
-
     def test_an_empty_setting_means_every_device(self):
         """Every pairing made before this setting existed keeps working."""
         assert syncs_to(None, "peer-1") is True

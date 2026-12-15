@@ -27,15 +27,15 @@ Non-goal: 云端备份、密码找回、收藏夹同步 v2（删除传播）、�
   - `config.json`：设备身份（私钥/证书）、全部设置。
   - `clipboard_history.db`（+`-wal`/`-shm`）：历史，`encryption_enabled` 时用设备指纹派生的 key 做 AES-GCM（**无密码时只是混淆**）。
   - `favorites.db`：收藏夹 + `favorite_groups` 注册表，**目前完全明文**。
-  - `backups/`：手动备份 zip（明文，权限 0600）。
+  - `backups/`：手动/自动备份（默认明文 zip 或 `.csbak`，权限 0600；1.4.3 起不含中继/配对密钥）。
 - 修复路径 `internal/data/recovery.py::quarantine()`：按 `.corrupt-<stamp>` 改名，不删除；**不碰 `favorites.db`**。
-- 备份路径 `internal/data/backup.py`：zip 内含 `config.json`（**不含身份私钥**，恢复时重新生成）、`history.json`、`favorites.json`（均为明文导出）、`manifest.json`。恢复时 `device_id`/私钥/证书/`encryption_*` 不回写。
+- 备份路径 `internal/data/backup.py`：zip 内含 `config.json`（**不含身份私钥、应用加密密码、Web/远程 token、`relay_password`/`relay_secret`/`peer_relay_secrets`、`netpair_secrets`/`netpair_dh_key`/`netpair_peer_keys`**；恢复时重新生成或需要重新登录/配对）、`history.json`、`favorites.json`（均为明文导出）、`manifest.json`。恢复时 `device_id`/私钥/证书/`encryption_*` 以及以上所有跳过字段不回写；旧备份即使携带这些密钥也不会覆盖本机值。
 - `config.save()` 已拒绝"半套身份"覆盖（1.3.8），对端 pin 坏掉不再重置本机身份。
 - 关键既有行为：备份里的 `history.json`/`favorites.json` 是**明文导出**，所以即使身份丢失，只要有备份就能导回历史与收藏。这是"身份坏了历史就没了"的例外，也是自动备份要做成默认开启的原因。
 
 ### 威胁模型
 - 防：本机文件被翻看（收藏夹/备份明文）、误删/误清理 `.corrupt-*`、配置损坏、单机磁盘数据损坏。
-- **不防**：已解锁进程中读取内存、拥有管理员权限的本地攻击者、用户忘记备份密码、无密码模式下用公开指纹解密历史（既有已知限制）。
+- **不防**：已解锁进程中读取内存、拥有管理员权限的本地攻击者、用户忘记备份密码、无密码模式下用公开指纹解密历史（既有已知限制）。旧版本生成、仍留在磁盘上的备份 zip 可能含中继/配对密钥；升级后不会自动删除，建议改用加密备份并清理旧文件。
 
 ---
 
@@ -104,7 +104,7 @@ Non-goal: 云端备份、密码找回、收藏夹同步 v2（删除传播）、�
 
 ### 自动备份的加密
 - 若 `cfg.encryption_enabled` 且运行时有 `cfg.encryption_password`（用户设置了应用加密密码）：自动备份**用该密码加密**（同 Feature 4 容器格式），文件名 `.csbak`。理由：否则开启强加密的历史会在自动备份里变成明文，等于绕过加密。
-- 否则（无密码/未启用加密）：普通明文 zip，0600。这与"无密码时历史本身只是混淆"的风险等级一致。
+- 否则（无密码/未启用加密）：普通明文 zip，0600。这与"无密码时历史本身只是混淆"的风险等级一致；1.4.3 起明文备份也不再包含中继/配对密钥，但历史与收藏内容仍是明文，建议设置应用加密密码。恢复加密备份时，恢复前的安全快照会用同一个密码加密，避免以明文留在备份目录；无密码恢复的快照仍为明文 zip（不含密钥）。
 - UI 列表里显示 `已加密` 标记；恢复时需要应用密码（或当初的密码）。
 - 已知限制写进文档：修改应用密码后，旧的自动备份仍使用旧密码；忘记应用密码 = 这些备份不可恢复。
 

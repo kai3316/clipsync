@@ -387,6 +387,73 @@ def test_rpc_clear_token_serves_token_free_and_is_not_re_minted(controlled_compa
     assert again["access_url"]
 
 
+def test_clearing_the_web_token_from_the_desktop_also_turns_remote_off(
+    controlled_companion, monkeypatch
+):
+    """A tunnel with no LAN token to proxy cannot be remote access.
+
+    The desktop clear is the same choice as the web panel's, so it must also
+    switch remote access off (and persist that), then re-sync the tunnel.
+    """
+    app, rpc = controlled_companion
+    rpc.call("companion.configure", {"enabled": True, "port": free_port()})
+    app.config.companion_remote_enabled = True
+    app.config.companion_remote_token = "remote-token-for-clear"
+    synced = []
+    monkeypatch.setattr(app, "_sync_companion_tunnel", lambda: synced.append(True))
+
+    cleared = rpc.call("companion.configure", {"enabled": True, "clear_token": True})
+
+    assert cleared["token"] in (None, "")
+    assert cleared["access_url"] is None
+    assert app.config.web_token == ""
+    assert app.config.web_token_disabled is True
+    assert app.config.companion_remote_enabled is False
+    assert load().companion_remote_enabled is False
+    assert synced == [True]
+
+
+def test_a_failed_save_while_clearing_the_token_restores_remote_access(
+    controlled_companion, monkeypatch
+):
+    """The old-state snapshot covers remote access too, not only the token."""
+    app, rpc = controlled_companion
+    started = rpc.call("companion.configure", {"enabled": True, "port": free_port()})
+    app.config.companion_remote_enabled = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr("internal.application.bootstrap.save", Mock(side_effect=OSError))
+        with pytest.raises(ApplicationError) as error:
+            rpc.call("companion.configure", {"enabled": True, "clear_token": True})
+        assert error.value.code == "SAVE_FAILED"
+
+    assert app.config.companion_remote_enabled is True
+    assert app.config.web_token == started["token"]
+    assert app.config.web_token_disabled is False
+
+
+def test_web_panel_clearing_the_token_turns_remote_access_off(
+    controlled_companion, monkeypatch
+):
+    """The phone's Clear is the same persisted choice as the desktop's."""
+    app, rpc = controlled_companion
+    base, token = started_companion(rpc)
+    app.config.companion_remote_enabled = True
+    app.config.companion_remote_token = "remote-token-for-panel-clear"
+    synced = []
+    monkeypatch.setattr(app, "_sync_companion_tunnel", lambda: synced.append(True))
+
+    cleared = post_settings(base, token, {"clear_web_token": True})
+
+    assert cleared["web_token"] == ""
+    assert app.config.web_token == ""
+    assert app.config.web_token_disabled is True
+    assert app.config.companion_remote_enabled is False
+    assert load().companion_remote_enabled is False
+    assert synced == [True]
+    assert "companion.changed" in [event["name"] for event in app.events.since(0)[0]]
+
+
 def test_cleared_token_write_refuses_a_rebinding_host(controlled_companion):
     """With auth off, only an IP origin this connection reached may write.
 
@@ -787,6 +854,80 @@ def test_web_panel_file_open_and_reveal_use_the_host_handlers(
     with pytest.raises(HTTPError) as refused:
         post_json(base, token, "/api/file/open", {"path": "../outside.txt"})
     assert refused.value.code == 400
+
+
+def test_web_panel_file_open_refuses_dangerous_files_and_keeps_plain_ones(
+    controlled_companion, monkeypatch, tmp_path
+):
+    """A token holder can upload into the receive directory, so "open on the
+    computer" must not launch what it just uploaded.
+
+    A ``.exe`` is delivered through the real upload route; a PE renamed to
+    ``.txt`` and a shell script cover the other two ways the old route was
+    reachable.  All three must answer 403 before the host opener is called,
+    while an ordinary PDF and text file still open normally.
+    """
+    import json
+    from pathlib import Path
+    from urllib.error import HTTPError
+
+    from internal.system import file_manager
+    from internal.web.routes import WEB_OPEN_REFUSAL_MESSAGE
+    from internal.web.server import _get_upload_dir
+
+    app, rpc = controlled_companion
+    app.config.file_receive_dir = str(tmp_path)
+    base, token = started_companion(rpc)
+    upload_dir = Path(_get_upload_dir(app.config))
+
+    body, content_type = multipart([("file", "setup.exe", b"MZ\x90\x00fake pe")])
+    uploaded = post_raw(base, token, "/api/upload", body, content_type)
+    assert uploaded["ok"] is True
+    (upload_dir / "disguised.txt").write_bytes(b"MZ\x90\x00fake pe")
+    (upload_dir / "script.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    (upload_dir / "manual.pdf").write_bytes(b"%PDF-1.4\n%fake\n")
+    (upload_dir / "plain.txt").write_text("plain text", encoding="utf-8")
+
+    opened = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            file_manager, "open_file", lambda p: (opened.append(p), (True, p))[1]
+        )
+        for name in ("setup.exe", "disguised.txt", "script.sh"):
+            with pytest.raises(HTTPError) as refused:
+                post_json(base, token, "/api/file/open", {"path": name})
+            assert refused.value.code == 403, name
+            error = json.loads(refused.value.read().decode("utf-8"))
+            assert error == {"ok": False, "error": WEB_OPEN_REFUSAL_MESSAGE}, name
+        assert opened == [], "a dangerous file reached the host opener"
+        for name in ("manual.pdf", "plain.txt"):
+            assert post_json(base, token, "/api/file/open", {"path": name}) == {
+                "ok": True
+            }
+    assert [Path(p).name for p in opened] == ["manual.pdf", "plain.txt"]
+
+
+def test_web_panel_refuses_an_autostart_receive_directory(
+    controlled_companion, monkeypatch, tmp_path
+):
+    """Setting the receive dir under Startup would make uploads persist."""
+    import json
+    from urllib.error import HTTPError
+
+    app, rpc = controlled_companion
+    base, token = started_companion(rpc)
+    appdata = tmp_path / "AppData" / "Roaming"
+    startup = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    monkeypatch.setenv("APPDATA", str(appdata))
+
+    with pytest.raises(HTTPError) as refused:
+        post_settings(base, token, {"file_receive_dir": str(startup)})
+
+    assert refused.value.code == 400
+    payload = json.loads(refused.value.read().decode("utf-8"))
+    assert payload["ok"] is False
+    assert payload["error"] == "file_receive_dir_autostart_directory"
+    assert app.config.file_receive_dir != str(startup)
 
 
 @pytest.mark.parametrize(

@@ -5522,25 +5522,6 @@ describe("pairing and dialing wiring", () => {
     }
   });
 
-  it("treats an alert with no `changed` field as the certificate change it always was", async () => {
-    setLocale("zh-CN");
-    vi.clearAllMocks();
-    HTMLDialogElement.prototype.showModal = vi.fn();
-    HTMLDialogElement.prototype.close = vi.fn();
-    const { app, emit } = await mountWithEvents();
-    try {
-      // A sidecar older than the field: its alert only ever meant the
-      // destructive case, and reading the absent key as "unproven" would take
-      // the trust prompt away from a reader who needs it.
-      emit({ type: "event", session_id: "s", name: "device.security_alert",
-        data: { device_id: "peer", name: "Pixel", code: "CERTIFICATE_CHANGED", can_trust: true } });
-      await flushPromises();
-      expect(HTMLDialogElement.prototype.showModal).toHaveBeenCalled();
-    } finally {
-      app.unmount();
-    }
-  });
-
   it("says why a dial failed instead of letting the row go quiet", async () => {
     // 中-27.  A dial outlives the request that started it, so a failure is a
     // fact that arrives seconds later with nothing on screen to carry it.

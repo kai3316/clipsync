@@ -578,10 +578,6 @@ class TestFileTransferManager:
             assert base64.b64decode(chunk_msgs[0]["data"]) == b""
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 # ══════════════════════════════════════════════════
 # merged from test_round8_transfer.py
 # ══════════════════════════════════════════════════

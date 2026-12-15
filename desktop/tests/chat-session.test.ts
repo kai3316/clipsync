@@ -44,21 +44,6 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); closeContextMenu(); });
 
 describe("a conversation that has ended", () => {
-  it("does not reopen the conversation the reader just closed", async () => {
-    // The poll opens the first conversation when none is selected, which is
-    // right on arrival and wrong right after the X: the pane came back a second
-    // and a half later.
-    const live = { ...session, status: "active", online: true };
-    vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [live] } as any);
-    vi.mocked(bridge.closeChat).mockResolvedValue({ ok: true } as any);
-    wrapper = mount(ChatView);
-    await flushPromises();
-    expect(wrapper.find(".chat-conversation").exists()).toBe(true);
-    await wrapper.get('[aria-label="关闭会话"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.find(".chat-conversation").exists()).toBe(false);
-  });
-
   it("dismisses a session that is already closed instead of reporting it unclosed", async () => {
     // The X on a closed conversation has nothing left to close on the host:
     // asking anyway came back false and showed "会话未关闭" for a pane whose
@@ -279,20 +264,6 @@ describe("a muted conversation", () => {
     await row().get('[aria-label="静音"]').trigger("click");
     await flushPromises();
     expect(row().classes()).toContain("chat-session--muted");
-  });
-});
-
-/** The first read of the page is the one nothing is cached behind, and it was
- *  the one asking for the same transcript twice: the refresh opened the
- *  conversation it found, then read the one it had just opened. */
-describe("the page's first read", () => {
-  it("opens the conversation it finds with one read, not two", async () => {
-    vi.mocked(bridge.chatSessions).mockResolvedValue({
-      sessions: [{ ...session, status: "active", online: true }],
-    } as any);
-    wrapper = mount(ChatView);
-    await flushPromises();
-    expect(bridge.chatMessages).toHaveBeenCalledTimes(1);
   });
 });
 

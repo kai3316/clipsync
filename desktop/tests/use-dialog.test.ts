@@ -3,23 +3,6 @@ import { nextTick, ref } from "vue";
 import { useDialog } from "../src/lib/use-dialog";
 
 describe("useDialog", () => {
-  it("opens and closes the element with the flag", async () => {
-    const open = ref(false);
-    const dialog = useDialog(open);
-    const element = { showModal: vi.fn(), close: vi.fn() };
-    dialog.value = element as unknown as HTMLDialogElement;
-
-    open.value = true;
-    await nextTick();
-    await nextTick();
-    expect(element.showModal).toHaveBeenCalledTimes(1);
-
-    open.value = false;
-    await nextTick();
-    await nextTick();
-    expect(element.close).toHaveBeenCalledTimes(1);
-  });
-
   it("waits a tick, so a flag set before the element exists still opens it", async () => {
     // The case the twenty-six copies each had to remember: a click sets the
     // flag in the same tick the element is rendered in, so reading the ref

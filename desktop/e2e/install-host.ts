@@ -96,7 +96,7 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
     const rows: Row[] = [];
     const count = Number(fixtures.preview_history_count || 47);
     for (let i = 0; i < count; i += 1) {
-      const clip = fixtures.preview_repeat_adjacent && (i === 1 || i === 3) ? CLIPS[0] : CLIPS[i % CLIPS.length];
+      const clip = CLIPS[i % CLIPS.length];
       // A file that lives on another device necessarily came from one, so those
       // rows take a peer rather than whatever the generic cycle lands on: the
       // cycle would hand some of them 本机, and a row captured on this machine
@@ -139,21 +139,10 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
 
   const rows = makeHistory();
   const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-  const callbacks: Record<number, (message: unknown) => void> = {};
-  const listeners: Array<{ event: string; id: number }> = [];
   let callbackSeq = 0;
 
   const scope = window as unknown as Record<string, unknown>;
   scope.isTauri = true;
-  scope.__previewCalls = calls;
-  /** Push a sidecar event into the app, as the native host would. */
-  scope.__previewEmit = (event: string, payload: unknown) => {
-    for (const entry of listeners) {
-      if (entry.event !== event) continue;
-      const callback = callbacks[entry.id];
-      if (callback) callback({ event, id: entry.id, payload });
-    }
-  };
 
   function historyPage(args: Record<string, unknown>) {
     const query = String(args.query || "").trim().toLowerCase();
@@ -336,10 +325,10 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
 
   function resolve(cmd: string, args: Record<string, unknown>): unknown {
     if (cmd.startsWith("plugin:")) {
-      if (cmd === "plugin:event|listen") {
-        listeners.push({ event: String(args.event), id: Number(args.handler) });
-        return listeners.length;
-      }
+      // The window subscribes through Tauri's event plugin.  A preview has no
+      // events to push, so answering the registration with an id is all that is
+      // asked of the host here.
+      if (cmd === "plugin:event|listen") return Number(args.handler) || 0;
       return null;
     }
     if (dynamic[cmd]) return dynamic[cmd](args);
@@ -363,9 +352,8 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
 
   scope.__PREVIEW_CALLS__ = calls;
   scope.__TAURI_INTERNALS__ = {
-    transformCallback(callback: (message: unknown) => void) {
+    transformCallback(_callback: (message: unknown) => void) {
       callbackSeq += 1;
-      callbacks[callbackSeq] = callback;
       return callbackSeq;
     },
     async invoke(cmd: string, args: Record<string, unknown> = {}) {

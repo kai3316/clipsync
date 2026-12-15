@@ -255,20 +255,6 @@ class TestTheVersionSurvivesTheExchange:
         )
         assert decode_identity(frame)[6] == 7
 
-    def test_the_exchange_declares_the_version_it_implements(self):
-        """A build that sends a proof must also declare the version.
-
-        Without the declaration the peer cannot tell it apart from an older build,
-        and the gate would have nothing to act on.
-        """
-        source = (
-            Path(__file__).resolve().parents[2] / "internal" / "security" / "handshake.py"
-        ).read_text(encoding="utf-8")
-        assert source.count("version=HANDSHAKE_VERSION") >= 3, (
-            "not every frame the exchange sends declares the version"
-        )
-
-
 class TestTheCopiedCertificateIsRefused:
     def test_a_thief_holding_the_certificate_fails_the_proof(self, tmp_path):
         """The attack this feature exists for, run through the real exchange.

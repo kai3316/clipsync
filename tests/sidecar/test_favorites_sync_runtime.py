@@ -421,3 +421,96 @@ def test_favorites_duplicate_page_is_acked_but_not_merged_twice(rig):
     assert [message._raw_payload["part"] for message in answered] == list(
         range(len(answered))
     )
+
+
+def test_favorites_unacked_page_is_retransmitted_while_the_click_waits(rig):
+    connect(rig.pairing, rig.transport, REMOTE)
+    runtime, transport = rig.runtime, rig.transport
+    runtime.favorites_repository.add("Local", "local", "")
+    peer = _peer_library(rig)
+    peer.add("Peer", "peer", "")
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 2.0
+    runtime.FAVORITES_SYNC_RETRY_INTERVAL = 0.1
+    answer = {}
+
+    def click():
+        answer.update(runtime.sync_favorites(REMOTE))
+
+    thread = threading.Thread(target=click, name="favorites-retry-click")
+    thread.start()
+    try:
+        assert wait_until(
+            lambda: len(_sent(transport, "favorites_sync")) >= 1,
+            timeout=1.0,
+        )
+        first = _sent(transport, "favorites_sync")[0]
+        # No ack is sent for the first delivery: the retry loop must repeat the
+        # page (same sync_id and part), rather than the click just timing out.
+        assert wait_until(
+            lambda: len(_sent(transport, "favorites_sync")) >= 2,
+            timeout=1.5,
+        ), "the unacked page was never retransmitted"
+        repeated = _sent(transport, "favorites_sync")[1]
+        assert repeated._raw_payload["sync_id"] == first._raw_payload["sync_id"]
+        assert repeated._raw_payload["part"] == first._raw_payload["part"]
+        _deliver(rig, _frames_for_library(peer, "e" * 32, reply=True))
+    finally:
+        thread.join(3)
+    assert not thread.is_alive()
+    assert answer["applied"] == 1
+
+
+def test_favorites_click_fails_when_the_peer_refuses_a_page(rig):
+    connect(rig.pairing, rig.transport, REMOTE)
+    runtime, transport = rig.runtime, rig.transport
+    runtime.favorites_repository.add("Local", "local", "")
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 2.0
+    answer = {}
+
+    def click():
+        try:
+            answer.update(runtime.sync_favorites(REMOTE))
+        except ApplicationError as exc:
+            answer["error"] = exc
+
+    thread = threading.Thread(target=click, name="favorites-refused-click")
+    thread.start()
+    try:
+        assert wait_until(lambda: bool(_sent(transport, "favorites_sync")))
+        page = _sent(transport, "favorites_sync")[0]._raw_payload
+        _deliver(
+            rig,
+            [
+                encode_frame(
+                    {
+                        "msg_type": "favorites_sync_ack",
+                        "v": 1,
+                        "sync_id": page["sync_id"],
+                        "part": page["part"],
+                        "parts": page["parts"],
+                        "applied": 0,
+                        "skipped": 0,
+                        "error": "invalid_entry",
+                    },
+                    source_device=REMOTE,
+                )
+            ],
+        )
+    finally:
+        thread.join(2)
+    assert not thread.is_alive()
+    assert isinstance(answer.get("error"), ApplicationError)
+    assert answer["error"].code == "SEND_FAILED"
+
+
+def test_favorites_auto_replies_are_rate_limited_per_peer(rig):
+    connect(rig.pairing, rig.transport, REMOTE)
+    runtime, transport = rig.runtime, rig.transport
+    runtime.favorites_repository.add("Local", "local", "")
+    peer = _peer_library(rig)
+    peer.add("Peer", "peer", "")
+    for index in range(runtime.FAVORITES_REPLY_LIMIT + 1):
+        _deliver(rig, _frames_for_library(peer, chr(ord("a") + index) * 32, reply=False))
+    replies = _sent(transport, "favorites_sync")
+    assert len(replies) == runtime.FAVORITES_REPLY_LIMIT
+    assert all(message._raw_payload["reply"] is True for message in replies)

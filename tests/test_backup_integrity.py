@@ -29,7 +29,12 @@ from internal.clipboard.format import ClipboardContent, ContentType
 from internal.clipboard.history_db import ClipboardHistoryDB
 from internal.config.config import Config, PeerInfo, config_lock
 from internal.data import backup as backup_mod
-from internal.data.backup import BackupIncompleteError, create_backup, restore_backup
+from internal.data.backup import (
+    BackupIncompleteError,
+    create_backup,
+    is_encrypted_backup,
+    restore_backup,
+)
 
 
 @pytest.fixture()
@@ -797,7 +802,7 @@ def test_http_restore_reports_persistence_failure_and_keeps_original_state(tmp_p
         history_before = deepcopy(history.get_all())
         favorites_before = _favorites_rows(config_dir)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(backup_mod, "create_backup", lambda *_args: str(tmp_path / "pre.zip"))
+            patch.setattr(backup_mod, "create_backup", lambda *_args, **_kwargs: str(tmp_path / "pre.zip"))
             patch.setattr(settings_api, "_persist_preserving_at_rest_private_key", fail_persistence)
 
             payload, status = settings_api.restore_backup_api(
@@ -812,3 +817,210 @@ def test_http_restore_reports_persistence_failure_and_keeps_original_state(tmp_p
         assert _favorites_rows(config_dir) == favorites_before
     finally:
         history.close()
+
+
+def test_an_old_archive_cannot_restore_relay_or_netpair_secrets(tmp_path, config_dir):
+    """Archives made before the credentials were excluded still exist on disk.
+
+    Restoring one must not overwrite this machine's live relay / netpair
+    credentials with the archive's old (or someone else's) values.  The
+    non-secret relay and pairing labels still come across.
+    """
+    archive_path = tmp_path / "old-secrets.zip"
+    _write_full_restore_archive(
+        archive_path,
+        config_data={
+            "device_name": "Archive",
+            "internet_sync_enabled": True,
+            "relay_brokers": ["wss://relay.example/mqtt"],
+            "relay_private_brokers": ["mqtts://private.example:8883"],
+            "relay_username": "archive-user",
+            "relay_unpaired_peers": ["archive-peer"],
+            "netpair_aliases": {"remote": "Archive Remote"},
+            "netpair_names": {"remote": "Archive Remote"},
+            # Credentials an old export used to carry.
+            "relay_password": "archive-relay-password",
+            "relay_secret": "archive-relay-secret",
+            "peer_relay_secrets": {"remote": "archive-peer-relay-secret"},
+            "netpair_secrets": {"remote": "archive-netpair-secret"},
+            "netpair_dh_key": "archive-dh-private-key",
+            "netpair_peer_keys": {"remote": "archive-peer-key"},
+            "netpair_password": "archive-netpair-password",
+            # Other skipped machine-bound state an old archive could carry.
+            "data_dir": "D:/archive/data",
+            "favorites_path": "D:/archive/favorites.json",
+            "web_token": "archive-web-token",
+            "web_token_disabled": True,
+        },
+    )
+    cfg = Config(
+        device_name="Before",
+        internet_sync_enabled=False,
+        relay_brokers=["wss://local.example/mqtt"],
+        relay_username="local-user",
+        relay_password="local-relay-password",
+        relay_secret="local-relay-secret",
+        peer_relay_secrets={"remote": "local-peer-relay-secret"},
+        netpair_secrets={"remote": "local-netpair-secret"},
+        netpair_dh_key="local-dh-private-key",
+        netpair_peer_keys={"remote": "local-peer-key"},
+        netpair_password="local-netpair-password",
+        web_token="local-web-token",
+        web_token_disabled=False,
+        data_dir="D:/local/data",
+        favorites_path="D:/local/favorites.json",
+    )
+    history = _history(tmp_path)
+    try:
+        summary = restore_backup(str(archive_path), cfg, history)
+    finally:
+        history.close()
+
+    assert summary["config"] is True
+    assert not summary.get("errors")
+    # Every secret / machine-bound field stays as this machine had it.
+    assert cfg.relay_password == "local-relay-password"
+    assert cfg.relay_secret == "local-relay-secret"
+    assert cfg.peer_relay_secrets == {"remote": "local-peer-relay-secret"}
+    assert cfg.netpair_secrets == {"remote": "local-netpair-secret"}
+    assert cfg.netpair_dh_key == "local-dh-private-key"
+    assert cfg.netpair_peer_keys == {"remote": "local-peer-key"}
+    assert cfg.netpair_password == "local-netpair-password"
+    assert cfg.web_token == "local-web-token"
+    assert cfg.web_token_disabled is False
+    assert cfg.data_dir == "D:/local/data"
+    assert cfg.favorites_path == "D:/local/favorites.json"
+    # Non-secret preferences and labels are still restored.
+    assert cfg.device_name == "Archive"
+    assert cfg.internet_sync_enabled is True
+    assert cfg.relay_brokers == ["wss://relay.example/mqtt"]
+    assert cfg.relay_private_brokers == ["mqtts://private.example:8883"]
+    assert cfg.relay_username == "archive-user"
+    assert cfg.relay_unpaired_peers == ["archive-peer"]
+    assert cfg.netpair_aliases == {"remote": "Archive Remote"}
+    assert cfg.netpair_names == {"remote": "Archive Remote"}
+
+
+def test_http_restore_seals_the_pre_restore_snapshot_with_the_backup_password(
+    tmp_path, config_dir
+):
+    from internal.web.api import settings as settings_api
+
+    _favorites_db(config_dir / "favorites.db", rows=0)
+    history = _history(tmp_path)
+    source_cfg = Config(device_name="Archive")
+    cfg = Config(device_name="Before")
+    try:
+        history.add(ClipboardContent(types={ContentType.TEXT: b"before"}))
+        archived = create_backup(
+            source_cfg,
+            history,
+            backup_dir=str(config_dir),
+            password="restore-secret",
+        )
+        payload, status = settings_api.restore_backup_api(
+            json.dumps({"backup_path": archived, "password": "restore-secret"}).encode("utf-8"),
+            cfg,
+            history,
+        )
+    finally:
+        history.close()
+
+    assert status == 200
+    assert payload["ok"] is True
+    assert cfg.device_name == "Archive"
+    pre_restore = payload["pre_restore_backup"]
+    assert pre_restore, "a successful restore reports its safety net"
+    pre_path = Path(pre_restore)
+    assert pre_path.suffix == ".csbak"
+    assert is_encrypted_backup(pre_path), "current state must not be left as a plaintext zip"
+    assert pre_path.read_bytes()[:5] == b"CSBK1"
+
+    # The snapshot opens with the same password and holds the pre-restore state.
+    recovered_cfg = Config(device_name="fresh")
+    recovered_history = _history(tmp_path)
+    try:
+        summary = restore_backup(
+            str(pre_path), recovered_cfg, recovered_history, password="restore-secret"
+        )
+        previews = [entry["text_preview"] for entry in recovered_history.get_all()]
+    finally:
+        recovered_history.close()
+
+    assert not summary.get("errors")
+    assert summary["config"] is True
+    assert recovered_cfg.device_name == "Before"
+    assert "before" in previews
+
+
+def test_http_restore_without_a_password_keeps_the_pre_restore_snapshot_plaintext_and_secret_free(
+    tmp_path, config_dir
+):
+    from internal.web.api import settings as settings_api
+
+    archive_path = config_dir / "restore.zip"
+    _write_full_restore_archive(archive_path, config_data={"device_name": "Archive"})
+    cfg = Config(
+        device_name="Before",
+        relay_password="local-relay-password",
+        relay_secret="local-relay-secret",
+        peer_relay_secrets={"remote": "local-peer-relay-secret"},
+        netpair_secrets={"remote": "local-netpair-secret"},
+        netpair_dh_key="local-dh-private-key",
+        netpair_peer_keys={"remote": "local-peer-key"},
+    )
+    history = _history(tmp_path)
+    try:
+        payload, status = settings_api.restore_backup_api(
+            json.dumps({"backup_path": str(archive_path)}).encode("utf-8"), cfg, history
+        )
+    finally:
+        history.close()
+
+    assert status == 200
+    assert payload["ok"] is True
+    pre_path = Path(payload["pre_restore_backup"])
+    assert pre_path.suffix == ".zip"
+    assert not is_encrypted_backup(pre_path)
+    with zipfile.ZipFile(pre_path) as archive:
+        exported = json.loads(archive.read("config.json"))
+    assert exported["device_name"] == "Before"
+    for secret in (
+        "relay_password",
+        "relay_secret",
+        "peer_relay_secrets",
+        "netpair_secrets",
+        "netpair_dh_key",
+        "netpair_peer_keys",
+    ):
+        assert secret not in exported, f"{secret} must not be in the plaintext safety net"
+
+
+def test_http_restore_with_a_wrong_password_leaves_no_unusable_pre_restore_backup(
+    tmp_path, config_dir
+):
+    from internal.web.api import settings as settings_api
+
+    _favorites_db(config_dir / "favorites.db", rows=0)
+    backups_dir = config_dir / "backups"
+    history = _history(tmp_path)
+    try:
+        source = create_backup(
+            Config(device_name="Archive"),
+            history,
+            backup_dir=str(config_dir),
+            password="right-password",
+        )
+        before = sorted(path.name for path in backups_dir.iterdir()) if backups_dir.exists() else []
+        payload, status = settings_api.restore_backup_api(
+            json.dumps({"backup_path": source, "password": "wrong-password"}).encode("utf-8"),
+            Config(device_name="Before"),
+            history,
+        )
+        after = sorted(path.name for path in backups_dir.iterdir()) if backups_dir.exists() else []
+    finally:
+        history.close()
+
+    assert status == 400
+    assert payload["code"] == "BACKUP_PASSWORD_WRONG"
+    assert after == before, "a failed unlock must not leave a snapshot sealed with the wrong password"

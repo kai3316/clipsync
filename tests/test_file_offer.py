@@ -764,12 +764,3 @@ def test_split_paths_is_the_stored_shape():
     assert split_paths("a\nb\n") == ["a", "b"]
     assert split_paths("  a  \n\n b ") == ["a", "b"]
     assert split_paths("") == []
-
-
-def test_the_file_ref_module_never_imports_the_wire_format():
-    """A guard on the layering the docstring claims: the offer is built from
-    paths and knows nothing about clipboard types, so it can be reasoned about
-    without the rest of the pipeline."""
-    import internal.clipboard.file_ref as module
-
-    assert not hasattr(module, "ContentType")

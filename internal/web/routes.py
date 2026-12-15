@@ -134,6 +134,14 @@ ERROR_CODES = {
     "internal server error": "server_error",
 }
 
+# The one answer `/api/file/open` gives for a received file whose type is not
+# safe to hand to the OS default handler.  Kept as a sentence (and out of the
+# ERROR_CODES table) because it is the user-facing explanation the phone shows
+# when it refuses; the file is still on the computer and can be opened there.
+WEB_OPEN_REFUSAL_MESSAGE = (
+    "This file type cannot be opened from the web; open it on the computer instead."
+)
+
 
 def _json_response(data, status=200):
     """Pack a dict into (status, content_type, body_bytes).
@@ -976,13 +984,30 @@ def _dispatch(
             # Resolve against upload_dir first so a bare filename (as sent by
             # the web UI) is confined correctly, while an absolute path that
             # points outside upload_dir is rejected.
-            from internal.web.api.security import confine_path
+            from internal.web.api.security import confine_path, web_open_refusal
 
-            safe = confine_path(os.path.join(upload_dir, file_path), upload_dir)
+            candidate = os.path.join(upload_dir, file_path)
+            safe = confine_path(candidate, upload_dir)
             if safe is None:
                 return _json_response(
                     {"ok": False, "error": "path must be inside the received-files directory"},
                     400,
+                )
+            # Opening a received file hands it to the OS default handler, which
+            # runs executables/scripts and follows macro documents.  A token
+            # holder can upload into this same directory, so /api/file/open must
+            # never be a way to launch what was just uploaded.  The raw name is
+            # checked first so a symlink inside the directory is refused rather
+            # than silently resolved to its target; the resolved target is then
+            # judged by its real name and bytes.
+            refusal = web_open_refusal(candidate)
+            if refusal != "symlink":
+                refusal = web_open_refusal(str(safe))
+            if refusal:
+                if refusal == "not_found":
+                    return _json_response({"ok": False, "error": "file not found"}, 404)
+                return _json_response(
+                    {"ok": False, "error": WEB_OPEN_REFUSAL_MESSAGE}, 403
                 )
             on_open_file(str(safe))
             return _json_response({"ok": True})

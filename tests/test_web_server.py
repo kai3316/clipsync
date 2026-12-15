@@ -1882,3 +1882,185 @@ def test_the_payload_drops_keys_this_locale_does_not_have():
         )
     )
     assert payload == {"chat.system.peer_offline": "Peer went offline."}
+
+
+# ── Web "open received file" guard ────────────────────────────────────
+#
+# /api/file/open hands a received file to the OS default handler.  A bearer
+# token is enough to upload into that same directory, so the route must refuse
+# anything whose handler would run it instead of showing it — regardless of
+# what the file is called.
+
+
+def test_web_open_refusal_blocks_executables_scripts_and_launchers(tmp_path):
+    from internal.web.api.security import web_open_refusal
+
+    cases = {
+        "setup.exe": b"MZ\x90\x00fake pe",
+        "SETUP.EXE": b"MZ\x90\x00fake pe",
+        "run.bat": b"@echo off\r\ncalc\r\n",
+        "launch.ps1": b"Write-Host hi",
+        "macro.docm": b"PK\x03\x04fake docm",
+        "app.command": b"#!/bin/sh\ncalc\n",
+        "launch.desktop": b"[Desktop Entry]\nExec=calc\n",
+        "tool.AppImage": b"ELF-ish",
+        "script.sh": b"#!/bin/sh\necho hi\n",
+    }
+    for name, data in cases.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        assert web_open_refusal(str(path)) == "unsafe_extension", name
+
+    # The same program under a harmless extension is still a program: the
+    # bytes decide, not the name.  PE, ELF and Mach-O are all covered.
+    disguised = {
+        "invoice.txt": b"MZ\x90\x00fake pe",
+        "notes.txt": b"\x7fELF\x02\x01\x01\x00",
+        "report.txt": b"\xcf\xfa\xed\xfe\x07\x00\x00\x01",
+        "readme.txt": b"#!/usr/bin/env python3\nprint('hi')\n",
+    }
+    for name, data in disguised.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        assert web_open_refusal(str(path)) == "executable_header", name
+
+    # Ordinary documents still open normally.
+    ordinary = {
+        "photo.png": b"\x89PNG\r\n\x1a\nfake",
+        "notes.txt": b"plain text",
+        "manual.pdf": b"%PDF-1.4\n%fake\n",
+    }
+    for name, data in ordinary.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        assert web_open_refusal(str(path)) == "", name
+
+
+def test_web_open_refusal_refuses_missing_directories_and_symlinks(tmp_path):
+    from internal.web.api.security import web_open_refusal
+
+    assert web_open_refusal("") == "empty_path"
+    assert web_open_refusal(str(tmp_path / "missing.txt")) == "not_found"
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    assert web_open_refusal(str(folder)) == "directory"
+
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"plain")
+    link = tmp_path / "link.txt"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available on this system")
+    # Even a link whose target would be safe is refused: the route must not
+    # follow a name the client supplied.
+    assert web_open_refusal(str(link)) == "symlink"
+    assert web_open_refusal(str(target)) == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX executable bit")
+def test_web_open_refusal_refuses_an_executable_bit_on_posix(tmp_path):
+    from internal.web.api.security import web_open_refusal
+
+    path = tmp_path / "extensionless"
+    path.write_bytes(b"plain payload")
+    path.chmod(0o755)
+    assert web_open_refusal(str(path)) == "executable_bit"
+
+
+def test_open_received_file_callback_also_refuses_dangerous_types(tmp_path, monkeypatch):
+    """The host callback is a second gate, not just the HTTP route."""
+    from internal.application.bootstrap import SidecarApplication
+    from internal.system import file_manager
+
+    opened = []
+    monkeypatch.setattr(
+        file_manager, "open_file", lambda p: (opened.append(p), (True, p))[1]
+    )
+    exe = tmp_path / "dropped.exe"
+    exe.write_bytes(b"MZ\x90\x00")
+    disguised = tmp_path / "dropped.txt"
+    disguised.write_bytes(b"MZ\x90\x00")
+    plain = tmp_path / "ordinary.txt"
+    plain.write_bytes(b"plain")
+
+    assert SidecarApplication._open_received_file(str(exe)) is False
+    assert SidecarApplication._open_received_file(str(disguised)) is False
+    assert SidecarApplication._open_received_file(str(plain)) is True
+    assert opened == [str(plain)]
+
+
+def test_receive_dir_refuses_autostart_locations_without_them_existing(
+    monkeypatch, tmp_path
+):
+    """Startup/login-item directories are persistence, not a receive folder.
+
+    The paths here are synthetic: none of these directories is created, which
+    is the point — writing the setting must already be refused before an
+    upload can plant a file there.
+    """
+    from internal.web.api import security
+
+    appdata = tmp_path / "AppData" / "Roaming"
+    programdata = tmp_path / "ProgramData"
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("PROGRAMDATA", str(programdata))
+    monkeypatch.delenv("ALLUSERSPROFILE", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    home = Path.home()
+    startup = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    common_startup = (
+        programdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "StartUp"
+    )
+    candidates = [
+        # Windows: Startup itself, a not-yet-created child, and the whole
+        # Start Menu root of both the user and the machine.
+        startup,
+        startup / "not-created-yet",
+        appdata / "Microsoft" / "Windows" / "Start Menu",
+        appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        common_startup,
+        programdata / "Microsoft" / "Windows" / "Start Menu",
+        # macOS launch agents/daemons and legacy startup items.
+        home / "Library" / "LaunchAgents",
+        home / "Library" / "LaunchAgents" / "nested",
+        "/Library/LaunchAgents",
+        "/Library/LaunchDaemons",
+        "/System/Library/LaunchDaemons",
+        home / "Library" / "StartupItems",
+        "/Library/StartupItems",
+        # Linux XDG autostart, systemd units and profile hooks.
+        home / ".config" / "autostart",
+        "/etc/xdg/autostart",
+        home / ".config" / "systemd",
+        "/etc/systemd",
+        "/etc/init.d",
+        "/etc/profile.d",
+    ]
+    for candidate in candidates:
+        assert security.is_safe_receive_dir(str(candidate)) == (
+            False,
+            "autostart_directory",
+        ), str(candidate)
+    assert not startup.exists() and not common_startup.exists()
+
+    # XDG_CONFIG_HOME moves the per-user autostart/systemd directories; they
+    # are blocked at the moved location as well.
+    xdg = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    for candidate in (xdg / "autostart", xdg / "systemd" / "user"):
+        assert security.is_safe_receive_dir(str(candidate)) == (
+            False,
+            "autostart_directory",
+        ), str(candidate)
+
+    # Ordinary user folders are still allowed, and the existing home/hidden
+    # checks are unchanged.
+    ordinary = tmp_path / "ClipSync" / "received"
+    assert security.is_safe_receive_dir(str(ordinary)) == (True, "")
+    assert security.is_safe_receive_dir(str(home)) == (False, "home_directory")
+    assert security.is_safe_receive_dir(str(home / ".ssh")) == (
+        False,
+        "hidden_directory",
+    )
+    assert security.is_safe_receive_dir("") == (True, "")

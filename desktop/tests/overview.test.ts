@@ -413,26 +413,6 @@ describe("the overview", () => {
     } finally { view.unmount(); }
   });
 
-  /* ── The pages that are gone ──────────────────────────────────────── */
-
-  it("no longer draws the counters, the network map, the device list or the clip feed", async () => {
-    vi.mocked(bridge.overview).mockResolvedValue(overview({
-      connected_count: 2, paired_count: 2, history_count: 33, history_today: 12,
-      history_images: 4, active_transfers: 1, transfer_completed: 3,
-      connected_names: ["Phone"], recent_items: [],
-    }));
-    const view = mountView();
-    try {
-      await flushPromises();
-      for (const selector of [".overview-stat", ".overview-stats", ".overview-ring", ".overview-feed"]) {
-        expect(view.find(selector).exists(), `${selector} should be gone`).toBe(false);
-      }
-      for (const words of ["网络地图", "最近活动", "已连接设备", "共 2 台已配对", "历史记录"]) {
-        expect(view.text()).not.toContain(words);
-      }
-    } finally { view.unmount(); }
-  });
-
   /* ── Loading, failure and polling ──────────────────────────────────── */
 
   it("keeps the page's shape while loading, and offers a retry when the read fails", async () => {

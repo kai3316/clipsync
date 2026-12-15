@@ -1015,12 +1015,19 @@ def test_favorites_sync_crosses_the_relay_and_merges_without_asking_again(
     assert "Theirs over relay" in titles
     kinds = [decode_message(entry[0]).msg_type for entry in relay.published]
     assert "favorites_sync_ack" in kinds
-    replies = [
-        decode_message(entry[0])
-        for entry in relay.published
-        if decode_message(entry[0]).msg_type == "favorites_sync"
-        and decode_message(entry[0])._raw_payload.get("reply") is True
-    ]
+    # The full-library reply is sent from a background thread so the receive
+    # loop (and _pairing_ops) is not held for the whole relay-paced transfer.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        replies = [
+            decode_message(entry[0])
+            for entry in relay.published
+            if decode_message(entry[0]).msg_type == "favorites_sync"
+            and decode_message(entry[0])._raw_payload.get("reply") is True
+        ]
+        if replies:
+            break
+        time.sleep(0.01)
     assert replies, "the receiving side did not send its own snapshot back"
 
 
@@ -1220,6 +1227,47 @@ def test_a_relayed_file_chunk_rides_at_qos_one(relay_rig):
     assert relay.published[-1][3] == 1
     assert send(chat_frame("chat_text", "c3", session_id="s1", text="after"))
     assert relay.published[-1][3] == 0
+
+
+def test_favorites_pages_and_acks_ride_at_qos_one(relay_rig, tmp_path, monkeypatch):
+    """A lost favourites page strands both sides; QoS 1 gives the broker a retry."""
+    monkeypatch.setattr(lan_module, "config_dir", lambda: tmp_path)
+    runtime, relay = relay_rig.runtime, relay_rig.relay
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 0.02
+    runtime.favorites_repository.add("Mine", "body", "Work")
+
+    runtime.sync_favorites("remote")
+    pages = [
+        (decode_message(frame[0]).msg_type, frame[3])
+        for frame in relay.published
+        if decode_message(frame[0]).msg_type == "favorites_sync"
+    ]
+    assert pages
+    assert all(qos == 1 for _kind, qos in pages)
+
+    peer = FavoritesRepository(tmp_path / "peer-qos.db")
+    peer.initialize()
+    peer.add("Theirs", "body", "Travel")
+    groups, favorites = favorites_sync.build_snapshot(peer)
+    for payload in favorites_sync.split_snapshot("qos-sync", groups, favorites, reply=False):
+        runtime._receive_relay(encode_frame(payload, source_device="remote"))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        kinds = {decode_message(frame[0]).msg_type for frame in relay.published}
+        if {"favorites_sync_ack", "favorites_sync"} <= kinds and any(
+            decode_message(frame[0]).msg_type == "favorites_sync"
+            and decode_message(frame[0])._raw_payload.get("reply") is True
+            for frame in relay.published
+        ):
+            break
+        time.sleep(0.01)
+    favorites_frames = [
+        frame
+        for frame in relay.published
+        if decode_message(frame[0]).msg_type in ("favorites_sync", "favorites_sync_ack")
+    ]
+    assert any(decode_message(frame[0]).msg_type == "favorites_sync_ack" for frame in favorites_frames)
+    assert all(frame[3] == 1 for frame in favorites_frames)
 
 
 def test_a_relayed_chat_invite_reaches_the_chat_layer_and_is_acked(relay_rig):

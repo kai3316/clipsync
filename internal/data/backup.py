@@ -330,38 +330,6 @@ def _write_favorites_data(conn, data: list[dict]) -> int:
     return len(data)
 
 
-def _import_favorites_from_json(filepath: Path) -> int:
-    """Import favorites from a JSON file in one SQLite transaction."""
-    import sqlite3
-
-    if not filepath.is_file():
-        return 0
-
-    try:
-        data = json.loads(filepath.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
-        raise ValueError("Invalid favorites backup structure") from exc
-    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
-        raise ValueError("Invalid favorites backup structure")
-
-    db_path = _get_favorites_db_path()
-    os.makedirs(db_path.parent, exist_ok=True)
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        # executescript() commits implicitly.  An explicit BEGIN keeps schema
-        # creation and every row in the same rollback boundary as the import.
-        conn.execute("BEGIN IMMEDIATE")
-        count = _write_favorites_data(conn, data)
-        conn.commit()
-        return count
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
 def backup_config_dict(cfg: Config) -> dict:
     """The config a backup carries, as the JSON written to ``config.json``.
 
@@ -395,14 +363,15 @@ def backup_config_dict(cfg: Config) -> dict:
         "filter_enabled_categories": cfg.filter_enabled_categories,
         # ---- internet (cross-network) relay ----
         # A backup→restore cycle must not silently drop these; they are
-        # re-applied through the same schema on restore.  The relay secret and
-        # the per-peer secrets ride along so internet sync survives a restore
-        # without re-enrolling over the LAN.
+        # re-applied through the same schema on restore.  The broker list,
+        # username and limits are preferences; the relay password, this
+        # device's relay secret and the per-peer secrets are credentials and
+        # stay behind (see BACKUP_SKIPPED) — the restored machine logs in and
+        # re-enrolls instead of a backup file carrying someone's keys.
         "internet_sync_enabled": cfg.internet_sync_enabled,
         "relay_brokers": list(cfg.relay_brokers),
         "relay_private_brokers": list(cfg.relay_private_brokers),
         "relay_username": cfg.relay_username,
-        "relay_password": cfg.relay_password,
         # The relay's per-message ceiling sizes the file chunks sent over it.
         # Restoring onto a device that then talks to the same broker needs the
         # same number, or its chunks get dropped in flight.
@@ -411,29 +380,10 @@ def backup_config_dict(cfg: Config) -> dict:
         # same setting: a broker refuses a chunk past its ceiling and drops most
         # of a burst offered too fast.  Both numbers describe one relay.
         "relay_max_bytes_per_second": cfg.relay_max_bytes_per_second,
-        "relay_secret": cfg.relay_secret,
-        "peer_relay_secrets": {
-            k: v
-            for k, v in (cfg.peer_relay_secrets or {}).items()
-            if isinstance(k, str) and isinstance(v, str)
-        },
-        "netpair_secrets": {
-            k: v
-            for k, v in (cfg.netpair_secrets or {}).items()
-            if isinstance(k, str) and isinstance(v, str)
-        },
-        # The key-agreement material those secrets key.  A restore that kept
-        # the secrets but not these would come back on the code-derived key
-        # while the peer still held this device's *old* public key — and a
-        # channel that has agreed refuses everything but the handshake, so the
-        # pairing would read as confirmed and sync nothing, in one direction,
-        # with no error anywhere.
-        "netpair_dh_key": cfg.netpair_dh_key,
-        "netpair_peer_keys": {
-            k: v
-            for k, v in (getattr(cfg, "netpair_peer_keys", {}) or {}).items()
-            if isinstance(k, str) and isinstance(v, str)
-        },
+        # relay_secret, peer_relay_secrets, netpair_secrets, netpair_dh_key and
+        # netpair_peer_keys are deliberately absent: a backup must not carry
+        # another machine's relay or pairing credentials, so they are named in
+        # BACKUP_SKIPPED and never exported.  The non-secret labels below stay.
         # User-assigned per-peer aliases, so a restore keeps the friendly names
         # set on the device page (strictly local — never sent to the peer).
         "netpair_aliases": {
@@ -584,6 +534,15 @@ BACKUP_SKIPPED: dict[str, str] = {
     "translate_api_key": "credential for a third-party service",
     "companion_remote_token": "local companion credential",
     "netpair_password": "pairing secret, pair again instead",
+    # Relay and internet-pairing credentials.  A backup is a file that gets
+    # copied to USBs and cloud drives, so none of these ever travel in it; the
+    # restored machine logs in / re-enrolls / pairs again and gets fresh keys.
+    "relay_password": "credential for the private relay; sign in again after restore",
+    "relay_secret": "this device's relay identity secret; re-enroll instead of reviving it",
+    "peer_relay_secrets": "per-peer relay secrets; re-enroll with each peer after restore",
+    "netpair_secrets": "internet pairing-code shared secrets; pair the devices again",
+    "netpair_dh_key": "X25519 private key for netpair channels; generated locally, never imported",
+    "netpair_peer_keys": "peer keys bound to the old netpair secret; re-exchanged on pairing again",
     # Live state a restore must not revive.
     "netpair_pending": "a pairing window that has long since closed",
     "timed_pause_until": "armed by a timer this path would not set",
@@ -1243,13 +1202,16 @@ _ENUM_RULES: dict[str, tuple] = {
     "ui_backend": ("enum", _UI_BACKENDS),
 }
 
-# Fields a backup carries but a restore deliberately does not apply.  Each is a
-# secret or a live handle rather than a preference: ``private_key_pem`` and
+# Fields a restore deliberately does not apply.  Each is a secret, machine-bound
+# identity or live handle rather than a preference: ``private_key_pem`` and
 # ``certificate_pem`` are the device identity a restore must not overwrite (the
 # local device keeps its own), ``web_token`` and ``translate_api_key`` are
 # credentials, and ``timed_pause_until`` is armed by a timer this path would not
-# set.  Listed rather than merely omitted, so "not restored" is a decision a
-# reader can find.
+# set.  ``BACKUP_SKIPPED`` is unioned in below so anything the export leaves out
+# is also refused on import: an older or hand-edited archive still carrying
+# ``relay_secret`` or ``peer_relay_secrets`` must not overwrite this machine's
+# live values.  Listed rather than merely omitted, so "not restored" is a
+# decision a reader can find.
 _NOT_RESTORED = frozenset(
     {
         # Identity: pinned to this machine, re-minted rather than imported.
@@ -1274,7 +1236,7 @@ _NOT_RESTORED = frozenset(
         # Live handles and machine state.
         "timed_pause_until",
     }
-)
+) | frozenset(BACKUP_SKIPPED)
 
 _APPLY_SCHEMA: dict[str, tuple] = {}
 for _name, _rule in FIELD_RULES.items():
@@ -1459,7 +1421,12 @@ def _apply_config_to(data: dict, cfg: Config) -> None:
 
 
 def _prepare_config(data: dict, cfg: Config) -> Config:
-    """Build a fully validated private Config without touching *cfg*."""
+    """Build a fully validated private Config without touching *cfg*.
+
+    Fields in ``BACKUP_SKIPPED`` / ``_NOT_RESTORED`` are ignored even when an
+    archive contains them, so the live config keeps its own identity and
+    credentials.
+    """
     if not isinstance(data, dict):
         raise ValueError("config root is not an object")
     candidate = deepcopy(cfg)

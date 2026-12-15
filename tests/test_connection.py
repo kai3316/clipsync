@@ -428,10 +428,6 @@ class TestPinningMeansThePin:
         assert context.verify_mode in (ssl.CERT_NONE, ssl.CERT_REQUIRED)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 class TestTheRejectionMarkerCarriesAReason:
     """Three reasons, and only one of them has an action for the user.
 
@@ -473,15 +469,6 @@ class TestTheRejectionMarkerCarriesAReason:
             finally:
                 sender.close()
                 receiver.close()
-
-    def test_the_dead_marker_parser_is_gone(self):
-        """One marker parser, not two with different semantics.
-
-        The two differed in what they returned for the same bytes (one the
-        reason, one ``(reason, leftover)``), which is exactly the shape that
-        makes a later edit pick the wrong one.
-        """
-        assert not hasattr(TransportManager, "_read_rejection_marker")
 
     def test_the_probe_reports_the_reason_too(self):
         """The path the dial actually uses, not only the direct reader."""

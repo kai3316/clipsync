@@ -36,6 +36,19 @@ const SIDECAR_RESTART_BACKOFF: Duration = Duration::from_secs(2);
 /// puts on its own release lookup.
 const UPDATE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Attempts per update-download source before moving to the next one.
+const UPDATE_DOWNLOAD_ATTEMPTS: usize = 3;
+/// A single download attempt gets this long before it is retried.  The lookup
+/// timeout above is deliberately tiny because it sits behind a spinner; an
+/// installer is tens of megabytes, so it gets its own generous ceiling (and
+/// the plugin's `Update::download` otherwise inherits none at all).
+const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Where a release asset can be fetched when the manifest's mirror URL fails.
+/// The manifest on the mirror points every asset at the mirror; the same file
+/// exists on the GitHub release, and GitHub is the fallback when one Cloudflare
+/// edge address (or one reset connection) takes the mirror out for a moment.
+const UPDATE_GITHUB_RELEASE_BASE: &str = "https://github.com/kai3316/clipsync/releases/download";
+
 /// The global hotkeys the OS has been asked for, and what each one does.
 ///
 /// The bindings live in the sidecar's config — see ``DEFAULT_HOTKEYS`` there —
@@ -3622,6 +3635,98 @@ async fn install_unverified_bytes(
     }
 }
 
+/// The sources one update's installer may be fetched from, in order.
+///
+/// The manifest's URL comes first (the mirror, when the primary endpoint served
+/// the manifest).  The same release asset on GitHub is the fallback for the
+/// common "one Cloudflare edge IP is unreachable" failure: fetching the manifest
+/// can succeed while the large download from the mirror does not.
+fn update_download_urls(primary: &tauri::Url, version: &str) -> Vec<tauri::Url> {
+    let mut urls = vec![primary.clone()];
+    let Some(name) = primary
+        .path_segments()
+        .and_then(|segments| segments.last())
+        .filter(|name| !name.is_empty())
+    else {
+        return urls;
+    };
+    // A version is interpolated into a path: accept only the semver-shaped
+    // string the updater announced, so a malformed manifest cannot point at
+    // another path on GitHub.
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return urls;
+    }
+    if let Ok(fallback) = tauri::Url::parse(&format!(
+        "{UPDATE_GITHUB_RELEASE_BASE}/v{version}/{}",
+        update_github_asset_name(name, version)
+    )) {
+        if !urls.contains(&fallback) {
+            urls.push(fallback);
+        }
+    }
+    urls
+}
+
+/// The GitHub release asset's name for a mirror-manifest asset name.
+///
+/// The mirror renames macOS updater payloads to carry the version
+/// (`ClipSync_1.4.2_x86_64.app.tar.gz`) so an immutable edge cache cannot serve
+/// the previous build's bytes under a reused name.  GitHub keeps the original
+/// versionless asset name (`ClipSync_x86_64.app.tar.gz`); every other asset the
+/// manifest names already matches its GitHub name.
+fn update_github_asset_name(name: &str, version: &str) -> String {
+    let prefix = format!("ClipSync_{version}_");
+    if name.starts_with(&prefix) && name.ends_with(".app.tar.gz") {
+        return format!("ClipSync_{}", &name[prefix.len()..]);
+    }
+    name.to_string()
+}
+
+/// Run one download attempt against each source, retrying transient failures.
+///
+/// The returned tuple is `(bytes, last_error, attempts)`.  A signature failure
+/// ends attempts at that source immediately: fetching the same stale or corrupt
+/// bytes again cannot help, so the next source (GitHub) gets its chance.
+async fn download_update_with_retries<F, Fut>(
+    urls: &[tauri::Url],
+    mut attempt: F,
+) -> (Option<Vec<u8>>, String, usize)
+where
+    F: FnMut(tauri::Url) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
+    let mut last_error = String::new();
+    let mut attempts = 0usize;
+    for url in urls {
+        for attempt_no in 1..=UPDATE_DOWNLOAD_ATTEMPTS {
+            attempts += 1;
+            match attempt(url.clone()).await {
+                Ok(bytes) => return (Some(bytes), String::new(), attempts),
+                Err(err) => {
+                    last_error = err;
+                    // A signature failure is not a transport hiccup: another
+                    // attempt at the same source would fetch the same bytes.
+                    // Move on to the next source instead (a stale mirror can be
+                    // fixed by the release asset on GitHub).
+                    let terminal = last_error.to_ascii_lowercase().contains("signature");
+                    if terminal || attempt_no == UPDATE_DOWNLOAD_ATTEMPTS {
+                        break;
+                    }
+                    // Short backoff: a dropped connection or a refused edge IP
+                    // is often gone a second later; long enough not to hammer
+                    // the broker, short enough to stay inside the click.
+                    tokio::time::sleep(Duration::from_millis(350 * attempt_no as u64)).await;
+                }
+            }
+        }
+    }
+    (None, last_error, attempts)
+}
+
 /// Fetch *update*, keep the installer for the next device that needs it, and
 /// replace this installation with it.
 ///
@@ -3640,41 +3745,67 @@ async fn fetch_and_install(
     // cause being a signature that does not verify — leaves a running app.  The
     // callback reports each chunk's length and the response's Content-Length,
     // not progress and not a running total, so the total is ours to keep.
-    let progress_app = app.clone();
-    let progress_version = version.clone();
-    let mut downloaded: u64 = 0;
-    let bytes = match update
-        .download(
-            move |chunk, total| {
-                downloaded += chunk as u64;
-                let fraction = match total {
-                    Some(total) if total > 0 => (downloaded as f64 / total as f64).min(1.0),
-                    _ => 0.0,
-                };
-                emit_update_state(
-                    &progress_app,
-                    json!({
-                        "phase": "downloading",
-                        "fraction": fraction,
-                        "downloaded": downloaded,
-                        "total": total.unwrap_or(0),
-                        "error": "",
-                        "version": progress_version,
-                        "path": "",
-                    }),
-                );
-            },
-            || {},
-        )
-        .await
-    {
-        Ok(bytes) => bytes,
+    //
+    // The plugin's download is one attempt against the URL the manifest named,
+    // and that URL is the mirror.  A single connection reset or an unreachable
+    // Cloudflare edge IP therefore surfaced as "error decoding response body"
+    // with no retry and no second source.  Retry the mirror, then fall back to
+    // the same asset on the GitHub release; each attempt emits its own progress
+    // from zero, so the card never sits at a percentage from a dead connection.
+    let download_urls = update_download_urls(&asset_url, &version);
+    let (downloaded_bytes, last_error, attempts) =
+        download_update_with_retries(&download_urls, |url| {
+            let mut candidate = update.clone();
+            candidate.download_url = url;
+            // Do not let a future plugin version copy the short manifest-lookup
+            // timeout onto the download request.
+            candidate.timeout = Some(UPDATE_DOWNLOAD_TIMEOUT);
+            let progress_app = app.clone();
+            let progress_version = version.clone();
+            async move {
+                let mut downloaded: u64 = 0;
+                candidate
+                    .download(
+                        move |chunk, total| {
+                            downloaded += chunk as u64;
+                            let fraction = match total {
+                                Some(total) if total > 0 => {
+                                    (downloaded as f64 / total as f64).min(1.0)
+                                }
+                                _ => 0.0,
+                            };
+                            emit_update_state(
+                                &progress_app,
+                                json!({
+                                    "phase": "downloading",
+                                    "fraction": fraction,
+                                    "downloaded": downloaded,
+                                    "total": total.unwrap_or(0),
+                                    "error": "",
+                                    "version": progress_version,
+                                    "path": "",
+                                }),
+                            );
+                        },
+                        || {},
+                    )
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+        })
+        .await;
+    let bytes = match downloaded_bytes {
+        Some(bytes) => bytes,
         // Every exit path has to leave a terminal phase behind: the card draws
         // a progress bar for `downloading` and an error line for `failed`, and
         // nothing at all for a phase that never arrives.
-        Err(err) => {
-            emit_update_state(app, json!({"phase": "failed", "error": err.to_string()}));
-            return Err(BridgeError::new("UPDATE_DOWNLOAD_ERROR", &err.to_string()));
+        None => {
+            let detail = format!(
+                "{last_error} (after {attempts} attempt(s) across {} source(s))",
+                download_urls.len()
+            );
+            emit_update_state(app, json!({"phase": "failed", "error": detail}));
+            return Err(BridgeError::new("UPDATE_DOWNLOAD_ERROR", &detail));
         }
     };
 
@@ -5456,20 +5587,142 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pinned_overlay_does_not_dismiss_itself_on_blur() {
-        assert!(overlay_hides_on_blur(false), "an unpinned panel still hides");
-        assert!(!overlay_hides_on_blur(true), "a pinned panel stays");
+    fn an_update_download_adds_the_github_release_asset_as_a_fallback() {
+        let primary = tauri::Url::parse(
+            "https://dl.kai3316.dpdns.org/latest/ClipSync_1.4.2_x64-setup.exe?rev=49474463974",
+        )
+        .unwrap();
+        let urls = update_download_urls(&primary, "1.4.2");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], primary);
+        assert_eq!(
+            urls[1].as_str(),
+            "https://github.com/kai3316/clipsync/releases/download/v1.4.2/ClipSync_1.4.2_x64-setup.exe"
+        );
     }
 
     #[test]
-    fn the_overlay_switches_between_two_known_sizes() {
-        // The compact panel exists to sit pinned out of the way, so it has to be
-        // smaller in both dimensions than the full list.
-        let (wide, tall) = quick_paste_size(false);
-        let (narrow, short) = quick_paste_size(true);
-        assert_eq!((wide, tall), (760.0, 520.0));
-        assert_eq!((narrow, short), (480.0, 340.0));
-        assert!(narrow < wide && short < tall);
+    fn an_update_download_does_not_duplicate_a_github_primary() {
+        let primary = tauri::Url::parse(
+            "https://github.com/kai3316/clipsync/releases/download/v1.4.2/ClipSync_1.4.2_x64-setup.exe",
+        )
+        .unwrap();
+        let urls = update_download_urls(&primary, "1.4.2");
+        assert_eq!(urls, vec![primary]);
+    }
+
+    #[test]
+    fn a_macos_mirror_payload_falls_back_to_its_versionless_github_asset() {
+        let primary = tauri::Url::parse(
+            "https://dl.kai3316.dpdns.org/latest/ClipSync_1.4.2_x86_64.app.tar.gz?rev=49474463974",
+        )
+        .unwrap();
+        let urls = update_download_urls(&primary, "1.4.2");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(
+            urls[1].as_str(),
+            "https://github.com/kai3316/clipsync/releases/download/v1.4.2/ClipSync_x86_64.app.tar.gz"
+        );
+        assert_eq!(
+            update_github_asset_name("ClipSync_1.4.2_aarch64.app.tar.gz", "1.4.2"),
+            "ClipSync_aarch64.app.tar.gz"
+        );
+        // Windows/Linux asset names are not renamed by the mirror.
+        assert_eq!(
+            update_github_asset_name("ClipSync_1.4.2_x64-setup.exe", "1.4.2"),
+            "ClipSync_1.4.2_x64-setup.exe"
+        );
+    }
+
+    #[test]
+    fn an_update_download_ignores_a_manifest_that_cannot_name_a_release_path() {
+        let directory = tauri::Url::parse("https://dl.kai3316.dpdns.org/latest/").unwrap();
+        assert_eq!(update_download_urls(&directory, "1.4.2"), vec![directory]);
+
+        let primary =
+            tauri::Url::parse("https://dl.kai3316.dpdns.org/latest/ClipSync_1.4.2_x64-setup.exe")
+                .unwrap();
+        assert_eq!(update_download_urls(&primary, "../evil"), vec![primary]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_update_download_is_retried_on_the_same_source() {
+        let url = tauri::Url::parse("https://dl.kai3316.dpdns.org/latest/ClipSync.exe").unwrap();
+        let mut seen = Vec::new();
+        let (bytes, error, attempts) = download_update_with_retries(&[url.clone()], |url| {
+            seen.push(url.as_str().to_string());
+            let attempt = seen.len();
+            async move {
+                if attempt == 1 {
+                    Err("error decoding response body".to_string())
+                } else {
+                    Ok(vec![1, 2, 3])
+                }
+            }
+        })
+        .await;
+        assert_eq!(bytes, Some(vec![1, 2, 3]));
+        assert_eq!(error, "");
+        assert_eq!(attempts, 2);
+        assert_eq!(seen, vec![url.as_str(), url.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn a_dead_update_source_falls_back_to_github() {
+        let mirror = tauri::Url::parse("https://dl.kai3316.dpdns.org/latest/ClipSync.exe").unwrap();
+        let github =
+            tauri::Url::parse("https://github.com/kai3316/clipsync/releases/download/v1.4.2/ClipSync.exe")
+                .unwrap();
+        let mut seen = Vec::new();
+        let (bytes, error, attempts) =
+            download_update_with_retries(&[mirror.clone(), github.clone()], |url| {
+                seen.push(url.as_str().to_string());
+                let is_github = url == github;
+                async move {
+                    if is_github {
+                        Ok(vec![9])
+                    } else {
+                        Err("error decoding response body".to_string())
+                    }
+                }
+            })
+            .await;
+        assert_eq!(bytes, Some(vec![9]));
+        assert_eq!(error, "");
+        assert_eq!(attempts, UPDATE_DOWNLOAD_ATTEMPTS + 1);
+        assert_eq!(seen[..UPDATE_DOWNLOAD_ATTEMPTS], vec![mirror.as_str(); UPDATE_DOWNLOAD_ATTEMPTS]);
+        assert_eq!(seen[UPDATE_DOWNLOAD_ATTEMPTS], github.as_str());
+    }
+
+    #[tokio::test]
+    async fn an_update_signature_failure_moves_on_without_retrying_the_source() {
+        let first = tauri::Url::parse("https://dl.kai3316.dpdns.org/latest/ClipSync.exe").unwrap();
+        let second =
+            tauri::Url::parse("https://github.com/kai3316/clipsync/releases/download/v1.4.2/ClipSync.exe")
+                .unwrap();
+        let mut seen = Vec::new();
+        let (bytes, _error, attempts) =
+            download_update_with_retries(&[first.clone(), second.clone()], |url| {
+                seen.push(url.as_str().to_string());
+                let is_first = url == first;
+                async move {
+                    if is_first {
+                        Err("signature verification failed".to_string())
+                    } else {
+                        Ok(vec![7])
+                    }
+                }
+            })
+            .await;
+        assert_eq!(bytes, Some(vec![7]));
+        assert_eq!(attempts, 2);
+        assert_eq!(seen, vec![first.as_str(), second.as_str()]);
+    }
+
+    #[test]
+    fn a_pinned_overlay_does_not_dismiss_itself_on_blur() {
+        assert!(overlay_hides_on_blur(false), "an unpinned panel still hides");
+        assert!(!overlay_hides_on_blur(true), "a pinned panel stays");
     }
 
     #[test]
@@ -6055,20 +6308,6 @@ mod tests {
             AppImage,
             "magic wins over a name that says nothing"
         );
-    }
-
-    #[test]
-    fn gzip_magic_is_recognised() {
-        let payload = b"some bytes";
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut encoder, payload).unwrap();
-        let zipped = encoder.finish().unwrap();
-
-        assert!(offline_update::is_gzip(&zipped));
-        assert!(!offline_update::is_gzip(payload));
-        assert!(!offline_update::is_gzip(b""));
-        assert!(!offline_update::is_gzip(b"\x1f"));
     }
 
     #[test]

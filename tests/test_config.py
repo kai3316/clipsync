@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -195,21 +196,9 @@ class TestConfigRecovery:
             config_module._config_path = original_path
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 # ══════════════════════════════════════════════════
 # merged from test_backup_restore.py
 # ══════════════════════════════════════════════════
-
-import os
-import sys
-import zipfile
-
-import pytest
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from internal.web.api.settings import restore_backup_api
 
@@ -681,43 +670,103 @@ def test_backup_roundtrips_new_config_keys(tmp_path, _isolated_favorites):
     cfg.relay_max_message_bytes = 64 * 1024
     cfg.relay_secret = "ab" * 32
     cfg.peer_relay_secrets = {"peer-1": "cd" * 32}
+    cfg.netpair_secrets = {"peer-1": "ef" * 32}
+    cfg.netpair_dh_key = "dh-private-key"
+    cfg.netpair_peer_keys = {"peer-1": "peer-public-key"}
+    cfg.netpair_password = "netpair-passphrase"
+    cfg.relay_unpaired_peers = ["gone-peer"]
+    cfg.netpair_aliases = {"peer-1": "Peer One"}
     cfg.ai_config_tools = ["gemini"]
     cfg.ai_config_custom_paths = ["~/ai-configs"]
 
     history = ClipboardHistoryDB(storage_path=str(tmp_path / "h.db"))
     zip_path = backup_mod.create_backup(cfg, history, backup_dir=str(tmp_path / "bk"))
 
-    # The archive itself carries the keys.
+    # The archive carries the preferences and labels.
     with zipfile.ZipFile(zip_path) as zf:
         exported = json.loads(zf.read("config.json").decode("utf-8"))
     assert exported["internet_sync_enabled"] is True
     assert exported["relay_brokers"] == cfg.relay_brokers
     assert exported["relay_private_brokers"] == cfg.relay_private_brokers
     assert exported["relay_username"] == cfg.relay_username
-    assert exported["relay_password"] == cfg.relay_password
     assert exported["relay_max_message_bytes"] == cfg.relay_max_message_bytes
-    assert exported["peer_relay_secrets"] == {"peer-1": "cd" * 32}
+    assert exported["relay_unpaired_peers"] == ["gone-peer"]
+    assert exported["netpair_aliases"] == {"peer-1": "Peer One"}
     assert exported["ai_config_tools"] == cfg.ai_config_tools
     assert exported["ai_config_custom_paths"] == cfg.ai_config_custom_paths
+    # Relay and internet-pairing credentials are never written into a backup:
+    # it is a file that gets copied to USB sticks and cloud drives.  The
+    # restored machine signs in / re-enrolls / pairs again instead.
+    for secret in (
+        "relay_password",
+        "relay_secret",
+        "peer_relay_secrets",
+        "netpair_secrets",
+        "netpair_dh_key",
+        "netpair_peer_keys",
+        "netpair_password",
+    ):
+        assert secret not in exported, f"{secret} must not travel in a backup"
+    assert "ab" * 32 not in json.dumps(exported)
+    assert "cd" * 32 not in json.dumps(exported)
+    assert "ef" * 32 not in json.dumps(exported)
     # The web companion's credentials are deliberately not in a backup — neither
     # `web_token` nor the `web_token_disabled` record of clearing it.  A
     # restored machine therefore mints a fresh token and the phone re-pairs,
     # which is the safe direction for a file that travels.
     assert "web_token" not in exported and "web_token_disabled" not in exported
 
-    fresh = Config()  # defaults everywhere
-    result = backup_mod.restore_backup(zip_path, fresh, history)
+    # A backup written before the secrets were excluded can still contain
+    # them.  Rebuild one from the archive, as if an old version had exported it.
+    legacy_zip = tmp_path / "legacy-with-secrets.zip"
+    with zipfile.ZipFile(zip_path) as src, zipfile.ZipFile(legacy_zip, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "config.json":
+                legacy = json.loads(data)
+                legacy.update(
+                    {
+                        "relay_password": "old-relay-password",
+                        "relay_secret": "old-relay-secret",
+                        "peer_relay_secrets": {"peer-1": "old-peer-relay-secret"},
+                        "netpair_secrets": {"peer-1": "old-netpair-secret"},
+                        "netpair_dh_key": "old-dh-private-key",
+                        "netpair_peer_keys": {"peer-1": "old-peer-key"},
+                        "netpair_password": "old-netpair-password",
+                    }
+                )
+                data = json.dumps(legacy).encode("utf-8")
+            dst.writestr(item, data)
+
+    fresh = Config(
+        relay_password="local-relay-password",
+        relay_secret="local-relay-secret",
+        peer_relay_secrets={"peer-1": "local-peer-relay-secret"},
+        netpair_secrets={"peer-1": "local-netpair-secret"},
+        netpair_dh_key="local-dh-private-key",
+        netpair_peer_keys={"peer-1": "local-peer-key"},
+        netpair_password="local-netpair-password",
+    )
+    result = backup_mod.restore_backup(str(legacy_zip), fresh, history)
     assert result["config"] is True
+    assert not result.get("errors")
     assert fresh.internet_sync_enabled is True
     assert fresh.relay_brokers == cfg.relay_brokers
     assert fresh.relay_private_brokers == cfg.relay_private_brokers
     assert fresh.relay_username == cfg.relay_username
-    assert fresh.relay_password == cfg.relay_password
     assert fresh.relay_max_message_bytes == cfg.relay_max_message_bytes
-    assert fresh.relay_secret == cfg.relay_secret
-    assert fresh.peer_relay_secrets == {"peer-1": "cd" * 32}
+    assert fresh.relay_unpaired_peers == ["gone-peer"]
+    assert fresh.netpair_aliases == {"peer-1": "Peer One"}
     assert fresh.ai_config_tools == cfg.ai_config_tools
     assert fresh.ai_config_custom_paths == cfg.ai_config_custom_paths
+    # The old archive's secrets are ignored; the live credentials stay local.
+    assert fresh.relay_password == "local-relay-password"
+    assert fresh.relay_secret == "local-relay-secret"
+    assert fresh.peer_relay_secrets == {"peer-1": "local-peer-relay-secret"}
+    assert fresh.netpair_secrets == {"peer-1": "local-netpair-secret"}
+    assert fresh.netpair_dh_key == "local-dh-private-key"
+    assert fresh.netpair_peer_keys == {"peer-1": "local-peer-key"}
+    assert fresh.netpair_password == "local-netpair-password"
 
 
 def test_log_dir_honours_clipsync_log_dir(tmp_path, monkeypatch):

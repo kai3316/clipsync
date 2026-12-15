@@ -180,44 +180,6 @@ test("the quick-paste panel loads older history in pages", async ({ page }) => {
   expect(failures).toEqual([]);
 });
 
-test("the quick-paste panel hides only adjacent duplicate content", async ({ page }) => {
-  await page.addInitScript(installPreviewHost, {
-    ...fixtures, preview_history_count: 4, preview_repeat_adjacent: true,
-  });
-  await page.goto("/quick-paste.html");
-  await expect(page.locator(".quick-paste-row")).toHaveCount(3);
-  await expect(page.locator(".quick-paste-text").nth(0)).toHaveText(
-    "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC",
-  );
-  await expect(page.locator(".quick-paste-text").nth(2)).toHaveText(
-    "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC",
-  );
-  await page.keyboard.press("Enter");
-  await expect.poll(() => page.evaluate(() => {
-    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { entryId?: string } }> }).__PREVIEW_CALLS__;
-    return calls.find((call) => call.cmd === "quick_paste_choose")?.args.entryId;
-  })).toBe("h-1");
-});
-
-test("the main history hides only adjacent duplicate content", async ({ page }) => {
-  await page.addInitScript(installPreviewHost, {
-    ...fixtures, preview_history_count: 4, preview_repeat_adjacent: true,
-  });
-  await page.goto("/");
-  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
-  await expect(page.locator(".history-row")).toHaveCount(3);
-  const repeated = "SELECT * FROM orders WHERE created_at > '2026-09-01' AND status = 'paid' ORDER BY created_at DESC";
-  await expect(page.locator(".history-content p").nth(0)).toHaveText(repeated);
-  await expect(page.locator(".history-content p").nth(2)).toHaveText(repeated);
-  await expect(page.locator(".pagination")).toContainText("1–4 / 4");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
-  await expect.poll(() => page.evaluate(() => {
-    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { entryId?: string } }> }).__PREVIEW_CALLS__;
-    return calls.find((call) => call.cmd === "copy_history")?.args.entryId;
-  })).toBe("h-1");
-});
-
 test("the quick-paste panel stays readable in a narrow window and explains an empty search", async ({ page }) => {
   const failures: string[] = [];
   page.on("console", (message) => {
@@ -384,15 +346,6 @@ test("an invitation shows its band above an empty conversation", async ({ page }
   await page.screenshot({ path: "test-results/page-chat-invite.png" });
 });
 
-/** The removed devices, which every screenshot above leaves below the fold.
- *
- * This is the one row that carries two *labelled* buttons rather than a strip
- * of icons — the widest thing a device row ever holds — so it is the row a
- * narrow window would break first, and the only place the page draws its
- * destructive control.  Both facts are asserted: the row fits, and that
- * control's hairline is its own colour rather than the row's, which is one
- * CSS specificity away from silently reverting to grey.
- */
 /** The retry count, which is the one thing that tells a peer being reconnected
  *  apart from a peer that is gone.
  *
@@ -505,6 +458,15 @@ test("every history timestamp reads across, not down", async ({ page }) => {
   expect(failures).toEqual([]);
 });
 
+/** The removed devices, which every screenshot above leaves below the fold.
+ *
+ * This is the one row that carries two *labelled* buttons rather than a strip
+ * of icons — the widest thing a device row ever holds — so it is the row a
+ * narrow window would break first, and the only place the page draws its
+ * destructive control.  Both facts are asserted: the row fits, and that
+ * control's hairline is its own colour rather than the row's, which is one
+ * CSS specificity away from silently reverting to grey.
+ */
 test("the removed-device row fits a narrow window and keeps its own hairline", async ({ page }) => {
   const failures = await open(page, 390, 844);
   await page.getByRole("button", { name: "设备", exact: true }).click();
@@ -529,30 +491,6 @@ test("the removed-device row fits a narrow window and keeps its own hairline", a
   expect(failures).toEqual([]);
   await page.screenshot({ path: "test-results/narrow-devices-removed.png" });
 });
-
-
-/** Where the "no stretching at a maximised width" case went, and why it is not here.
- *
- * It read a design token this build does not define:
- *
- *     ceiling: parseFloat(root.getPropertyValue("--content-width"))
- *
- * `--content-width` was added by `fe3cf3d` (the reading-width ceiling) and removed by `ece8a06`,
- * which reverted that rule: a fixed ceiling makes a margin only when the window is wider than it,
- * so it left a large gap on this machine's maximised 1707px window and *no* gap below the ceiling,
- * and was reported as both faults in turn.  `parseFloat("")` is NaN, so `expect(contentW)
- * .toBeGreaterThan(NaN)` could not pass -- this case has measured nothing since the revert, which
- * the revert half-remembered: it deleted the test written to replace this one and left this behind.
- *
- * Measured, for whoever revisits: at 1920 the content column is 1708px and `.content` computes
- * `max-width: none`.  What bounds the pages is per-element, which is the decision `ece8a06` made --
- * the case directly below still checks the settings card's 715px, and the row rules do the rest.
- *
- * Not restored as a card measurement because the case below is exactly that.  Not restored as a
- * column measurement because the column is deliberately uncapped; a test asserting the reverted
- * rule back into existence would be arguing with a decision the user asked for.
- */
-
 
 test("the clipboard sync limit loads, saves decimals and clamps its lower bound", async ({ page }) => {
   const failures = await open(page, 1280, 900);
@@ -1024,8 +962,8 @@ test("a dialog's buttons are not flush against the field above them", async ({ p
  *  regression showed was its row: the search box grew to its 420px cap and the
  *  import icon fell to a line of its own, which is what a reader sees first. */
 test("the favorites toolbar keeps its actions on one row", async ({ page }) => {
-  // Two online targets, so the picker is still the right answer; the
-  // single-online-target shortcut has its own test below.
+  // Two online targets, so the picker is the right answer here; the shortcut
+  // to a single online target is covered by `favorites.test.ts`.
   const devices = JSON.parse(JSON.stringify(fixtures.list_devices)) as {
     items: Array<{ connection_state: string }>;
   };
@@ -1055,26 +993,6 @@ test("the favorites toolbar keeps its actions on one row", async ({ page }) => {
   expect(await list.evaluate((el) => getComputedStyle(el).listStyleType)).toBe("none");
   expect(await page.locator(".sync-target-list li button").count()).toBeGreaterThan(0);
   await page.keyboard.press("Escape");
-  expect(failures).toEqual([]);
-});
-
-test("one online paired device is synced directly without a second picker", async ({ page }) => {
-  const failures = await open(page, 1120, 900, {
-    sync_favorites: { ok: true, sent: 1, applied: 0, skipped: 0 },
-  });
-  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
-  await page.getByRole("button", { name: T("同步到设备", "Sync to device"), exact: true }).click();
-  // No dialog: the paired device is already trusted.
-  await expect(page.locator(".sync-target-list")).toHaveCount(0);
-  await expect
-    .poll(async () =>
-      page.evaluate(() =>
-        (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { peerId?: string } }> })
-          .__PREVIEW_CALLS__.filter((call) => call.cmd === "sync_favorites")
-          .map((call) => call.args.peerId),
-      ),
-    )
-    .toEqual([fixtures.list_devices.items.find((row) => row.connection_state === "online")!.id]);
   expect(failures).toEqual([]);
 });
 
@@ -1483,10 +1401,6 @@ test("the AI configuration lists start at the card's edge", async ({ page }) => 
   expect(failures).toEqual([]);
 });
 
-/** The version note is one sentence; the update action lives in the row menu.
- *
- * The inline button made the one mismatched row taller than every neighbour and
- * put an action at the right edge of a line about text. */
 test("the history pager is a slim footer, not a panel", async ({ page }) => {
   const failures = await open(page, 1024, 600);
   await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
@@ -1522,6 +1436,10 @@ test("an outgoing bubble's row has no square background behind it", async ({ pag
   expect(failures).toEqual([]);
 });
 
+/** The version note is one sentence; the update action lives in the row menu.
+ *
+ * The inline button made the one mismatched row taller than every neighbour and
+ * put an action at the right edge of a line about text. */
 test("an old build is a badge on the chip line and its action is in the row menu", async ({ page }) => {
   const devices = {
     items: [{
@@ -1555,6 +1473,25 @@ test("an old build is a badge on the chip line and its action is in the row menu
   expect(await badge.evaluate((el) => Boolean(el.closest(".device-channels"))), "the badge left the chip line").toBe(true);
   const badgeHeight = await badge.evaluate((el) => Math.round(el.getBoundingClientRect().height));
   expect(badgeHeight, "the version badge is taller than a chip").toBeLessThan(30);
+  const alignment = await row.evaluate((el) => {
+    const center = (selector: string) => {
+      const node = el.querySelector(selector) as HTMLElement | null;
+      if (!node) return null;
+      const box = node.getBoundingClientRect();
+      return Math.round((box.top + box.bottom) / 2);
+    };
+    return {
+      channels: center(".device-channels"),
+      badge: center(".channel--version-old"),
+      sync: center(".device-sync-group"),
+    };
+  });
+  // The state chip, the badge and the sync switches are one line.
+  expect(alignment.channels, "no state chip row to measure against").not.toBeNull();
+  expect(alignment.badge, "the badge is not on the chip line").not.toBeNull();
+  expect(alignment.sync, "no sync switches on the row").not.toBeNull();
+  expect(Math.abs(alignment.badge! - alignment.channels!), "the badge is off the chip's centre").toBeLessThanOrEqual(2);
+  expect(Math.abs(alignment.sync! - alignment.channels!), "the sync switches are off the state's centre").toBeLessThanOrEqual(14);
 
   await row.click({ button: "right" });
   await expect(page.locator(".context-menu-item").filter({ hasText: T("发送更新", "Send update") }))
@@ -2279,59 +2216,6 @@ test("the settings hint, folder picker and copy are fixed", async ({ page }) => 
   const advanced = page.locator("#settings-advanced");
   await expect(advanced).not.toContainText("侧车");
   await expect(advanced).toContainText(T("选好的目录会填进上面；能不能写入要等保存后系统试写一次才知道。", "The folder you pick is put in the field above; whether it is writable is only known after it is saved."));
-  expect(failures).toEqual([]);
-});
-
-test("a reconnecting device holds its connect button instead of offering a second dial", async ({ page }) => {
-  const failures = await open(page, 1024, 600);
-  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
-  const retrying = page.locator(".device-row").filter({ hasText: T("家里的台式机", "Home desktop") }).first();
-  await expect(retrying.locator(".channel").first()).toHaveText(T("连接中", "Connecting"));
-  const pending = retrying.getByRole("button", { name: T("正在连接…", "Connecting…"), exact: true });
-  await expect(pending).toBeVisible();
-  await expect(pending).toBeDisabled();
-  await expect(retrying.getByRole("button", { name: T("连接设备", "Connect device"), exact: true })).toHaveCount(0);
-  expect(failures).toEqual([]);
-});
-
-test("an old-version badge rides the state row and adds no sentence below", async ({ page }) => {
-  const devices = {
-    items: [{
-      id: "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30", name: "Kais-MacBook", note: T("客厅", "Living room"),
-      paired: true, connection_state: "online", pairing_status: "paired", pairing_code: null, sas: null,
-      version: "1.3.9", update_available: true, update_cached: false, update_fetchable: false,
-    }],
-  };
-  const failures = await open(page, 1024, 600, { list_devices: devices });
-  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
-  const row = page.locator(".device-row").filter({ hasText: "Kais-MacBook" }).first();
-  const badge = row.locator(".channel--version-old");
-  await expect(badge).toBeVisible();
-  await expect(badge).toHaveText(T("旧版本", "Old version"));
-  await expect(badge).toHaveAttribute("title", /Version mismatch|版本不一致/);
-  const geometry = await row.evaluate((el) => {
-    const box = (sel: string) => {
-      const node = el.querySelector(sel) as HTMLElement | null;
-      if (!node) return null;
-      const b = node.getBoundingClientRect();
-      return { top: Math.round(b.top), bottom: Math.round(b.bottom), center: Math.round((b.top + b.bottom) / 2) };
-    };
-    return {
-      channels: box(".device-channels"),
-      sync: box(".device-sync-group"),
-      badge: box(".channel--version-old"),
-      note: box(".device-version-note"),
-    };
-  });
-  expect(geometry.channels).not.toBeNull();
-  expect(geometry.sync).not.toBeNull();
-  expect(geometry.badge).not.toBeNull();
-  // The state chip, the badge and the sync switches are one line; the version
-  // mismatch no longer adds a sentence under the row.
-  expect(Math.abs(geometry.badge!.center - geometry.channels!.center), "the badge left the chip line").toBeLessThanOrEqual(2);
-  expect(Math.abs(geometry.sync!.center - geometry.channels!.center), "the sync switches left the state's line").toBeLessThanOrEqual(14);
-  expect(geometry.note, "the version sentence is still drawn below the row").toBeNull();
-  await page.screenshot({ path: `test-results/${LANGUAGE}/devices-version-badge-1024x600.png` });
   expect(failures).toEqual([]);
 });
 

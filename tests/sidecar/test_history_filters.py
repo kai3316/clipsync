@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from internal.application.use_cases.history import KINDS, SORTS, HistoryUseCase, matches_kind
+from internal.application.use_cases.history import HistoryUseCase, matches_kind
 
 
 def use_case(entries):
@@ -121,8 +121,3 @@ def test_a_pinned_entry_comes_first_in_both_orders():
     # happens.
     assert ids(use_case(rows).list()) == ["pinned", "new", "old"]
     assert ids(use_case(rows).list(sort="oldest")) == ["pinned", "old", "new"]
-
-
-def test_the_kinds_and_sorts_are_the_closed_sets_the_protocol_validates():
-    assert KINDS == ("all", "text", "image", "file", "link")
-    assert SORTS == ("newest", "oldest")

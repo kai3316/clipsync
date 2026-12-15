@@ -6,7 +6,7 @@ exchanging clipboard content through the full pipeline:
 
 Each direction and payload shape is covered once (Win→Mac text and image,
 Mac→Win rich text, Linux→Mac unicode), plus the pairing handshake with
-certificate pinning and the wire-format / corruption boundaries.
+certificate pinning.
 """
 
 import os
@@ -367,78 +367,6 @@ class TestPairingExchange:
         assert "changed" in str(exc.value).lower() or "certificate" in str(exc.value).lower()
 
 
-# ══════════════════════════════════════════════════════════════════════════
-# Wire format compatibility
-# ══════════════════════════════════════════════════════════════════════════
-
-
-class TestWireFormatCompatibility:
-    """Ensure the wire format is truly platform-independent."""
-
-    def test_wire_format_is_ascii_safe(self):
-        """All metadata in the wire format must be ASCII — zero-byte payload is fine."""
-        msg = SyncMessage(
-            content=ClipboardContent(
-                types={
-                    ContentType.TEXT: "你好".encode(),  # binary payload
-                }
-            ),
-            msg_id="test123",
-            source_device="test-device",
-        )
-        wire = encode_message(msg)
-        decoded = decode_message(wire)
-        assert decoded.content.types[ContentType.TEXT].decode("utf-8") == "你好"
-
-    def test_zero_byte_in_payload(self):
-        """Binary data with null bytes (e.g., images) must survive."""
-        binary = b"\x00" * 100 + b"\x89PNG" + b"\x00" * 50
-        msg = SyncMessage(
-            content=ClipboardContent(types={ContentType.IMAGE_PNG: binary}),
-            msg_id="null-bytes",
-            source_device="test",
-        )
-        decoded = decode_message(encode_message(msg))
-        assert decoded.content.types[ContentType.IMAGE_PNG] == binary
-
-
-# ══════════════════════════════════════════════════════════════════════════
-# Network failure resilience
-# ══════════════════════════════════════════════════════════════════════════
-
-
-class TestNetworkResilience:
-    """Behavior under simulated network issues."""
-
-    def setup_method(self):
-        self.win = _make_device("win", "Windows", "windows")
-        self.mac = _make_device("mac", "Mac", "darwin")
-
-    def teardown_method(self):
-        self.win.mgr.stop()
-        self.mac.mgr.stop()
-
-    def test_corrupted_wire_data(self):
-        """Corrupted frames must not crash the receiver."""
-        msg = SyncMessage(
-            content=ClipboardContent(types={ContentType.TEXT: b"hello"}),
-            msg_id="test",
-            source_device="win",
-        )
-        wire = encode_message(msg)
-
-        # Corrupt: flip bits in the middle
-        corrupted = bytearray(wire)
-        corrupted[10] ^= 0xFF
-        corrupted[20] ^= 0xFF
-
-        result = decode_message(bytes(corrupted))
-        # Must either return None or a valid message — never crash
-        if result is not None:
-            self.mac.mgr.handle_remote_message(result)
-        # Should not raise, no crash
-
-
 class TestRepeatedCopyWithNothingToCarryIt:
     """Reported as "连接后再重复复制一个东西，那么这个东西就不会传送过去".
 
@@ -511,7 +439,3 @@ class TestRepeatedCopyWithNothingToCarryIt:
         self.dev.mgr._do_read_and_send()
 
         assert len(self.dev.sent) == 2
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])

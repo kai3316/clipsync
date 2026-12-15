@@ -349,11 +349,6 @@ def rig(tmp_path, monkeypatch):
     assert runtime.stop()
 
 
-def test_chat_devices_matches_desktop_contract(rig):
-    runtime, *_ = rig
-    assert runtime.chat_devices()["devices"] == runtime.devices()["items"]
-
-
 def test_chat_invitation_takes_the_fingerprint_from_the_frame(rig):
     """Direct send: an invite opens the session, and it is the frame's own name.
 
@@ -1573,6 +1568,32 @@ def test_remote_reject_unpair_persist_revocation(rig, kind):
     else:
         assert not transport.held
         assert "remote" not in transport.forgotten
+
+
+@pytest.mark.parametrize("kind", ["pairing_reject", "pairing_unpair"])
+def test_an_unproved_unpaired_peer_cannot_declare_a_break(rig, kind):
+    """A known-but-unpaired identity on an admitted LAN link has no break powers.
+
+    ``pairing_unpair`` drops this device's relay/netpair secrets, the delivery
+    ledger and reconnect state.  An identity that merely completed
+    ``observe_peer_handshake`` (or connected without proving the pinned
+    certificate) must not be able to trigger that by naming itself as the
+    source; only a proved link or an existing pairing may.
+    """
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=False)
+    runtime.config.netpair_secrets = {"remote": "netpair-secret"}
+    runtime.config.peer_relay_secrets = {"remote": "peer-relay-secret"}
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+
+    transport.message(frame(kind), "remote")
+
+    assert runtime.config.netpair_secrets.get("remote") == "netpair-secret"
+    assert runtime.config.peer_relay_secrets.get("remote") == "peer-relay-secret"
+    assert not pairing.is_peer_paired("remote")
+    assert "remote" not in transport.forgotten
+    assert "remote" not in runtime._deferred
 
 
 def test_forget_archives_and_restore_returns_unpaired(rig):
