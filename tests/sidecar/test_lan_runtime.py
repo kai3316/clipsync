@@ -13,6 +13,7 @@ import hashlib
 import logging
 import socket
 import tempfile
+import threading
 import time
 import zipfile
 from copy import deepcopy
@@ -2372,6 +2373,48 @@ def test_partial_start_rolls_back_and_sanitizes_error(tmp_path, monkeypatch):
     assert "private-path" not in str(caught.value)
     assert not transport.running
     assert runtime.stop()
+
+
+def test_a_slow_ai_inventory_scan_does_not_hold_lan_start(tmp_path, monkeypatch):
+    """The unbounded filesystem walk runs after the listener is up.
+
+    The 1.4.3 Mac log after its update shows a sidecar that logged identity
+    load and then nothing for 33 minutes; the synchronous AI-inventory walk
+    was one of the few unbounded operations in that silent window.  A walk
+    that blocks must not keep clipboard/LAN/phone services offline.
+    """
+    monkeypatch.setattr(lan, "config_dir", lambda: tmp_path)
+    transport = Transport()
+    runtime = LanRuntime(
+        Config(device_id="local", encryption_enabled=False),
+        identity("local"),
+        None,
+        History(),
+        EventJournal(),
+        lambda: None,
+        monitor=Monitor(),
+        reader=Clipboard(),
+        writer=Clipboard(),
+        transport=transport,
+        discovery=Discovery(),
+    )
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+
+    def slow_collect():
+        scan_started.set()
+        assert release_scan.wait(5), "the test never released the scan"
+        return []
+
+    runtime.ai_config.collect = slow_collect
+    try:
+        runtime.start()
+        assert scan_started.wait(2), "the background scan was not scheduled"
+        assert transport.running, "the listener must be up while the scan runs"
+        assert runtime.sync_state == "running"
+    finally:
+        release_scan.set()
+        assert runtime.stop()
 
 
 @pytest.mark.parametrize("encrypted", [False, True])

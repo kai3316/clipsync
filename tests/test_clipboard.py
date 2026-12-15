@@ -135,6 +135,62 @@ def test_macos_atomic_write_reports_a_refused_format(monkeypatch):
     assert attempted == [b"public.utf8-plain-text", b"public.html"]
 
 
+def test_macos_atomic_write_skips_windows_only_emf(monkeypatch):
+    """A Windows vector clip also carries a PNG; the EMF must not fail it."""
+    writer = darwin._ClipboardWriter()
+    content = ClipboardContent(
+        types={
+            ContentType.TEXT: b"hello",
+            ContentType.IMAGE_EMF: b"\x01\x00\x00\x00fake-emf",
+            ContentType.IMAGE_PNG: b"\x89PNG\r\n\x1a\nfake-png",
+        }
+    )
+    attempted = []
+    monkeypatch.setattr(darwin, "_init_nspasteboard", lambda: (object(), object()))
+    monkeypatch.setattr(darwin, "_pb_clear_contents", lambda: True)
+
+    def set_data(uti, data):
+        attempted.append(uti)
+        return True
+
+    monkeypatch.setattr(darwin, "_pb_set_data_for_type", set_data)
+
+    assert writer._write_atomic(content) is True
+    assert b"public.utf8-plain-text" in attempted
+    assert b"public.png" in attempted
+    assert not any(b"emf" in uti.lower() for uti in attempted)
+
+
+def test_macos_fallback_skips_windows_only_emf(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    calls = []
+
+    def set_text(data):
+        calls.append(ContentType.TEXT)
+        return True
+
+    monkeypatch.setattr(writer, "_set_text", set_text)
+    content = ClipboardContent(
+        types={
+            ContentType.TEXT: b"hello",
+            ContentType.IMAGE_EMF: b"\x01\x00\x00\x00fake-emf",
+        }
+    )
+
+    assert writer.write(content) is True
+    assert calls == [ContentType.TEXT]
+
+
+def test_macos_emf_only_content_is_not_reported_as_a_successful_write(monkeypatch):
+    writer = darwin._ClipboardWriter()
+    monkeypatch.setattr(writer, "_write_atomic", lambda content: False)
+    monkeypatch.setattr(writer, "_set_text", lambda data: True)
+
+    content = ClipboardContent(types={ContentType.IMAGE_EMF: b"\x01\x00\x00\x00fake-emf"})
+    assert writer.write(content) is False
+
+
 @pytest.mark.parametrize(
     ("method", "data"),
     [

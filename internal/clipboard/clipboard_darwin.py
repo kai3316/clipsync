@@ -1037,6 +1037,7 @@ class _ClipboardWriter(ClipboardWriter):
         _TEXT_LAST = {ContentType.TEXT: 1}  # noqa: N806
         landed = True
         supported = True
+        wrote_any = False
         for fmt_type, data in sorted(
             content.types.items(),
             key=lambda item: _TEXT_LAST.get(item[0], 0),
@@ -1053,9 +1054,16 @@ class _ClipboardWriter(ClipboardWriter):
                 landed = self._set_files(data) and landed
             elif fmt_type == ContentType.URL:
                 landed = self._set_url(data) and landed
+            elif fmt_type == ContentType.IMAGE_EMF:
+                # Windows-only vector format; the PNG beside it is what a Mac
+                # clipboard can accept.  Not a failure of the formats that did
+                # land (see _write_atomic).
+                logger.debug("fallback write: skipping Windows-only IMAGE_EMF")
+                continue
             else:
                 supported = False
-        return landed and supported and bool(content.types)
+            wrote_any = True
+        return landed and supported and wrote_any
 
     def _write_atomic(self, content: ClipboardContent) -> bool:
         """Write all formats atomically via ctypes NSPasteboard.
@@ -1117,6 +1125,16 @@ class _ClipboardWriter(ClipboardWriter):
                     write_ops.append((b"public.file-url", encoded))
             elif fmt_type == ContentType.URL:
                 write_ops.append((b"public.url", data))
+            elif fmt_type == ContentType.IMAGE_EMF:
+                # EMF is a Windows-only vector format.  The peer that sent one
+                # also sends a PNG preview (the Windows reader renders one when
+                # the clipboard had no bitmap), and macOS cannot put an EMF on
+                # NSPasteboard.  Marking the whole write incomplete here made a
+                # perfectly good TEXT/HTML/RTF/PNG clip report failure on the
+                # Mac, so the sender kept retrying a clip that had already
+                # landed.  Linux's writer already skips it the same way.
+                logger.debug("atomic write: skipping Windows-only IMAGE_EMF")
+                continue
             else:
                 incomplete = True
 

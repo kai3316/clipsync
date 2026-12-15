@@ -437,7 +437,12 @@ class LanRuntime:
     persistence or publication while holding the journal lock.
     """
 
-    STOP_TIMEOUT = 5.0
+    # The clipboard monitor can take a full five-second join while macOS is
+    # sleeping/locked.  At 5.0 the whole budget was gone after `sync.stop`, so
+    # discovery/transport were skipped and the log said "teardown gave up
+    # before transport" (MacBook log, 16:31:55).  Six seconds leaves room for
+    # the remaining stages; the host's Bridge::stop waits twelve.
+    STOP_TIMEOUT = 6.0
     REFRESH_INTERVAL = 0.25
     # How short the gap between two progress events may be.  Progress is
     # reported once per 256 KB chunk and every event costs the desktop a whole
@@ -4473,9 +4478,6 @@ class LanRuntime:
                 raise ApplicationError("LAN_NOT_READY", "LAN runtime cannot be restarted")
             self._state = "starting"
         try:
-            # Seed the local inventory before peers connect so the first
-            # inventory request never receives an empty pre-start snapshot.
-            self.ai_config.collect()
             self.transport.set_on_peer_message(
                 lambda msg, peer_id=None: self._background(self._receive, msg, peer_id)
             )
@@ -4547,6 +4549,21 @@ class LanRuntime:
                 if name == "transport" and self.config.port == 0:
                     # Ephemeral ports are useful for isolated loopback runtimes.
                     self.discovery._port = self.transport._server_sock.getsockname()[1]
+            # The AI-config inventory walk is unbounded filesystem work: it
+            # recursively hashes every watched file, and a slow network volume,
+            # a very large tree or a file being written can hold it for a long
+            # time.  It used to run before the transport started, so the whole
+            # clipboard/LAN service was unavailable while it walked (the 1.4.3
+            # Mac post-update log stops right in this pre-listener window).
+            # Seed it from a daemon thread once the listener and sync are up;
+            # inventory requests read whatever has been collected, and the
+            # panel's own refresh still does a fresh scan.
+            logger.info("LAN start: scheduling AI inventory scan in the background")
+            threading.Thread(
+                target=self._prime_ai_inventory,
+                daemon=True,
+                name="clipsync-ai-inventory",
+            ).start()
             if self.config.internet_sync_enabled:
                 self._open_relay()
             if isinstance(self.discovery, Discovery) and not self.discovery.is_browsing:
@@ -4586,6 +4603,20 @@ class LanRuntime:
         finally:
             self._start_done.set()
         self._publish("sync.state.changed", {"sync_state": self.sync_state})
+
+    def _prime_ai_inventory(self) -> None:
+        """Collect the initial AI-config inventory off the startup path.
+
+        The transport is already listening by the time this runs, so a slow
+        filesystem walk cannot keep clipboard, pairing or the phone service
+        offline.  Failures stay here as a warning: an inventory is a convenience
+        and must never turn a working LAN start into a failed one.
+        """
+        try:
+            entries = self.ai_config.collect()
+            logger.info("LAN start: AI inventory collected (%d entries)", len(entries))
+        except Exception:
+            logger.warning("LAN start: AI inventory collection failed", exc_info=True)
 
     def _watch_clipboard_capture(self) -> None:
         """Notice — and repair once — a clipboard monitor that never came up.

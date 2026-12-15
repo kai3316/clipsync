@@ -367,6 +367,12 @@ class SidecarApplication:
             export_dir=config_dir(),
         )
         self._health = "ready"
+        # Startup used to be silent from the identity log to the first TCP
+        # listener line, so a stall in the history/runtime construction could
+        # not be told apart from a hang before the database opened.  These
+        # two lines bound that window (see also LanRuntime.start's AI-inventory
+        # markers); they are cheap and only run once per launch.
+        logger.info("History opened; constructing LAN runtime")
 
     def _write_favorite(self, content):
         self._prepare_history_restore()
@@ -448,6 +454,7 @@ class SidecarApplication:
         if self.runtime is not None:
             return
         identity = self.identity
+        logger.info("Starting LAN runtime")
         self.runtime = self._runtime_factory(
             self.config,
             identity.pairing,
@@ -488,6 +495,7 @@ class SidecarApplication:
         # already acquired, and a reference dropped here is a half-built
         # runtime nobody can shut down.
         self.internet_pairing = getattr(self.runtime, "internet_pairing", None)
+        logger.info("LAN runtime constructed; starting services")
         self.runtime.start()
 
     # ``LanRuntime.stop()`` documents False as "retain this runtime, history and

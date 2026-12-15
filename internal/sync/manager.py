@@ -600,6 +600,12 @@ class SyncManager:
             # recorded in history and the outcome says retryable: the sender
             # keeps the frame (its ledger requeues an unacked send) and the
             # redelivery applies the clipboard without a second history row.
+            logger.warning(
+                "Remote clipboard write failed from %s (%d format(s): %s)",
+                msg.source_device,
+                len(writable.types),
+                ", ".join(sorted(fmt.name for fmt in writable.types)),
+            )
             cb = self._on_write_error
             if cb is not None:
                 try:
