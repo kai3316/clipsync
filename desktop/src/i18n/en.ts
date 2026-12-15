@@ -479,6 +479,8 @@ export const EN: Record<string, string> = {
   "只读检查：本机是否在发现、广播、端口是否可达；不会修改设置。":
     "Read-only checks: whether this device discovers, advertises and is reachable on its port. Nothing is changed.",
   "发起新对话": "Start a new conversation",
+  "还有 {count} 个会话": "{count} more chats",
+  "收起会话": "Collapse chats",
   "手动连接": "Manual connection",
   "当两台设备不在同一可发现网络时，输入对方设备页显示的地址和端口。连接后仍需核对配对码。":
     "When the two devices cannot discover each other, enter the address and port shown on the other device. You still compare the pairing code afterwards.",
@@ -595,6 +597,8 @@ export const EN: Record<string, string> = {
   "聊天": "Chat",
   // The two update entries, as one sentence.  The direction of the installer is
   // in the words here because it was the one thing the two arrows could not say.
+  "旧版本": "Old version",
+  "新版本": "New version",
   "版本不一致：该设备是 {version}，比本机旧":
     "Version mismatch: that device is on {version}, older than this one",
   "版本不一致：该设备是 {version}，比本机旧；本机没有可发送的安装包，可以让它自己检查更新":
@@ -878,6 +882,11 @@ export const EN: Record<string, string> = {
   "取消传输": "Cancel transfer",
   "暂停传输": "Pause transfer",
   "恢复传输": "Resume transfer",
+  "重新连接并重试": "Reconnect and retry",
+  "传输没有完成。可以重试；如果仍然失败，请确认两台设备在同一网络，或打开「互联网同步」后重试。": "The transfer did not finish. Try again; if it still fails, check that both devices are on the same network, or turn on Internet sync and retry.",
+  "传输没有完成。可以重新选择文件发送；如果仍然失败，请检查网络后重试。": "The transfer did not finish. Pick the file and send it again; if it still fails, check the network and retry.",
+  "传输没有完成。请让对方重新发送，或检查网络后重试。": "The transfer did not finish. Ask the sender to send it again, or check the network and retry.",
+  "已另存为 {name}（同名文件已存在，未覆盖原文件）": "Saved as {name} (a file with the same name was already there, so it was not overwritten)",
   "重试传输": "Retry transfer",
   "删除传输记录": "Delete transfer record",
   "速度测试": "Speed test",
@@ -1100,6 +1109,7 @@ export const EN: Record<string, string> = {
   "未生效": "Not registered",
   "仅同步纯文本": "Sync plain text only",
   "复制后置顶": "Pin after copy",
+  "开机后后台启动，不弹出主窗口；需要时从托盘打开": "Starts in the background at login without opening the main window; open it from the tray when needed",
   "开机自动启动": "Start on login",
   "应用过滤模式": "App filter mode",
   "启用应用过滤": "Enable app filter",
@@ -1735,7 +1745,7 @@ export const EN: Record<string, string> = {
   // they ended, and how much has moved.  The panel wrote the same three clauses
   // with the same omission rule — a part with nothing to say is left out, so a
   // list without failures does not report zero of them.
-  "已完成 {count} 个": "{count} completed",
+  "共 {count} 条": "{count} records",
   "{count} 成功": "{count} succeeded",
   "{count} 失败": "{count} failed",
   "已导出 {count} 条收藏 → {path}": "Exported {count} favorites → {path}",
@@ -1823,7 +1833,7 @@ export const EN: Record<string, string> = {
   "简单（快速）": "Simple (fast)",
   "数据目录": "Data directory",
   "选择目录…": "Choose folder…",
-  "选好的目录会填进上面；能不能写入要等保存后侧车试过才知道。":
+  "选好的目录会填进上面；能不能写入要等保存后系统试写一次才知道。":
     "The folder you pick is put in the field above; whether it is writable is only known after it is saved.",
   "配置 / 历史 / 收藏的存储位置。重启后生效。": "Where config / history / favorites are stored. Applies after restart.",
   "部分更改将在重启后生效。": "Some changes take effect after a restart.",
@@ -2048,6 +2058,10 @@ export const EN: Record<string, string> = {
   "只显示最近 {count} 条消息|other": "Showing the newest {count} messages only",
   "已取消 {count} 个传输|one": "Cancelled {count} transfer",
   "已取消 {count} 个传输|other": "Cancelled {count} transfers",
+  "共 {count} 条|one": "{count} record",
+  "共 {count} 条|other": "{count} records",
+  "还有 {count} 个会话|one": "{count} more chat",
+  "还有 {count} 个会话|other": "{count} more chats",
   "已清除 {count} 条传输记录|one": "Cleared {count} transfer record",
   "已清除 {count} 条传输记录|other": "Cleared {count} transfer records",
   "已拖入 {count} 个文件|one": "{count} file dropped",
@@ -2277,6 +2291,7 @@ export const EN: Record<string, string> = {
 
   // ── Which kinds of clip leave this machine (1.3.0 next iteration) ─────
   "同步内容类型": "Synced content types",
+  "两台设备几乎同时复制时，以本机较新的复制为准；对方的版本仍会保存在历史里，不会被丢弃。": "When two devices copy at almost the same time, the newer copy on this device wins; the other version is still kept in history, not discarded.",
   "关闭的类型只保留在本机历史，不再发送给其他设备；接收对方内容不受影响。":
     "A type switched off stays in this machine's history and is no longer sent to other devices; receiving from them is not affected.",
 
@@ -2300,6 +2315,7 @@ export const EN: Record<string, string> = {
     "Synced to {name}: {sent} sent, {applied} applied, {skipped} skipped",
   "同步失败：{message}": "Sync failed: {message}",
   "同步失败": "Sync failed",
+  "已配对的设备会直接合并收藏，不需要对方再确认；通过互联网配对的设备同样可以同步。": "A paired device merges the favourites directly without asking again; devices paired over the internet can sync too.",
   "把收藏发送到另一台已配对的设备；对方需要在线。":
     "Send the favorites to another paired device; the device has to be online.",
   "已配对的设备": "Paired devices",

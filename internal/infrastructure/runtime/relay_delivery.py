@@ -262,6 +262,9 @@ class RelayDelivery:
                         if (entry.get("deadline") or 0.0) > now:
                             continue
                         self._mark_timeout(peer_id, msg_id)
+                        # _mark_timeout may have refunded a timed-out attempt;
+                        # use the row as it stands now, not the pre-timeout copy.
+                        row = dict(self.queue.items(peer_id)).get(msg_id, row)
                 if not force and float(row.get("next_retry_at") or 0.0) > now:
                     continue
                 if int(row.get("retries") or 0) >= self.max_retries:
@@ -323,7 +326,13 @@ class RelayDelivery:
             if peer_id:
                 return {
                     "pending": len(self._pending_ids(peer_id)),
-                    "items": self._render(self._ledger.get(peer_id) or {}, peer_id),
+                    # The per-peer answer is what the window folds its pending
+                    # count from.  It used to share the 20-row display cap, so
+                    # a peer with more than 20 queued rows drifted as those
+                    # rows settled: the hidden ids were never in the map the
+                    # fold looked them up in.  Per-peer is bounded by the
+                    # queue's own per-peer cap, so it can carry them all.
+                    "items": self._render(self._ledger.get(peer_id) or {}, peer_id, limit=None),
                 }
             rows = []
             peer_ids = set(self._ledger) | set(self.queue.counts())
@@ -556,7 +565,7 @@ class RelayDelivery:
             "timeout_retries": timeout_retries,
         }
 
-    def _render(self, ledger, peer_id):
+    def _render(self, ledger, peer_id, limit=STATUS_ROWS):
         queued = {msg_id: row for msg_id, row in self.queue.items(peer_id)}
         rows = []
         for msg_id, entry in ledger.items():
@@ -573,7 +582,7 @@ class RelayDelivery:
                 }
             )
         rows.sort(key=lambda row: float(row.get("ts") or 0.0), reverse=True)
-        return rows[:STATUS_ROWS]
+        return rows if limit is None else rows[:limit]
 
     def _mark_timeout(self, peer_id, msg_id):
         with self._lock:
@@ -589,6 +598,17 @@ class RelayDelivery:
                 status = "failed"
             else:
                 row = dict(self.queue.items(peer_id))[msg_id]
+                # The publish was accepted by the broker; the peer just did
+                # not answer.  Refund the attempt so an offline peer does not
+                # exhaust the retry budget and lose content the queue holds
+                # for days.  Real publish failures stay charged.
+                refund = getattr(self.queue, "refund_attempt", None)
+                if callable(refund):
+                    try:
+                        refund(peer_id, msg_id)
+                        row = dict(self.queue.items(peer_id)).get(msg_id, row)
+                    except Exception:
+                        logger.debug("could not refund delivery attempt", exc_info=True)
                 attempts = int(row.get("retries") or 0)
                 if attempts >= self.max_retries:
                     self.queue.remove(peer_id, msg_id)

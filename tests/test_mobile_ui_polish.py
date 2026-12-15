@@ -212,3 +212,31 @@ def test_redraws_preserve_focus_and_chat_selection_without_forcing_the_end():
     assert "restoreRenderedFocus(historyList, modalReturnFocusState)" in function("closeModal")
     assert "min-height: 44px" in text
     assert ".h-item__more, .search-field__clear, .install-bar__close { width: 44px; height: 44px; }" in text
+
+
+def test_all_seven_tabs_fit_and_the_chat_conversation_fills_the_screen():
+    """Phone layout regressions: clipped tabs, a floating composer and a stale title."""
+    text = source()
+    tabs = text[text.index(".tabs {"):text.index(".tab {")]
+    assert "grid-template-columns: repeat(7, minmax(0, 1fr));" in tabs
+    assert "overflow: visible;" in tabs
+    assert "overflow-x: auto;" not in tabs
+    assert "min-width: 76px;" not in text
+
+    select = function("selectTab")
+    assert "document.body.classList.toggle('chat-conv-open', name === 'chat' && !!chatOpenSession);" in select
+    assert "document.title = (tabTitles[name] || T.title);" in select
+    assert "document.getElementById('titleIcon')" in text
+    assert "history: '\\uD83D\\uDCCB'" in select
+
+    assert "document.body.classList.add('chat-conv-open');" in function("renderChatConversation")
+    assert "document.body.classList.add('chat-conv-open');" in function("renderComputerConversation")
+    assert "document.body.classList.remove('chat-conv-open');" in function("renderChatList")
+    assert "body.chat-conv-open .content { overflow: hidden; display: flex; flex-direction: column;" in text
+    assert "body.chat-conv-open .chat-conv__msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto;" in text
+    assert "body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0;" in text
+
+    scroll = function("scrollChatToBottom")
+    assert "chatView.querySelector('.chat-conv__msgs')" in scroll
+    assert "chatSessions: ZH ? '附近会话' : 'Nearby sessions'," in text
+    assert "chatEmptySessions: ZH ? '暂无附近会话' : 'No nearby sessions'," in text

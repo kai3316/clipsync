@@ -3827,9 +3827,12 @@ describe("history rendering", () => {
       // release number.
       expect(app.get(".device-row").text()).not.toContain("版本 1.0.7");
       const studioRow = app.findAll(".device-row").find(row => row.text().includes("Studio"))!;
-      // The row keeps the hint, not the action: an update line with its own
-      // button made the one mismatched row taller than every neighbour.
-      expect(studioRow.text()).toContain("版本不一致");
+      // The mismatch is a badge on the chip line; the explanation stays in its
+      // tooltip and the row no longer grows a sentence under itself.
+      expect(studioRow.get(".channel--version-old").text()).toBe("旧版本");
+      expect(studioRow.get(".channel--version-old").attributes("title"))
+        .toContain("版本不一致：该设备是 1.0.7，比本机旧");
+      expect(studioRow.find(".device-version-note").exists()).toBe(false);
       expect(buttons(app, "发送更新")).toHaveLength(0);
       await studioRow.trigger("contextmenu");
       await flushPromises();
@@ -3923,7 +3926,9 @@ describe("history rendering", () => {
       // The download mock is shared with the update-page case above and nothing
       // clears it between cases, so the count starts from here.
       vi.mocked(bridge.updateDownload).mockClear();
-      expect(app.find(".device-version-note").text()).toContain("本机没有可发送的安装包");
+      expect(app.find(".device-version-note").exists()).toBe(false);
+      expect(app.find(".channel--version-old").attributes("title"))
+        .toContain("本机没有可发送的安装包");
       expect(buttons(app, "发送更新")).toHaveLength(0);
       expect(bridge.offerDeviceUpdate).not.toHaveBeenCalled();
       expect(bridge.updateDownload).not.toHaveBeenCalled();
@@ -5094,11 +5099,12 @@ describe("the update action on a device row", () => {
     }
   });
 
-  it("says which way the two builds differ in a sentence, and keeps the action in the menu", async () => {
-    // The row used to carry one button per direction, then two icons, and the
-    // sentence was in neither of them.  The sentence is the row's hint now; what
-    // to do about it is an entry in the row's menu, with the version entry it
-    // belongs to.  A row that advertises no version gets neither.
+  it("marks which way the two builds differ with a badge, and keeps the action in the menu", async () => {
+    // The row used to carry one button per direction, then two icons, then a
+    // sentence; the badge says the direction in one word and the explanation
+    // lives in its tooltip.  What to do about it is an entry in the row's menu,
+    // with the version entry it belongs to.  A row that advertises no version
+    // gets neither.
     vi.mocked(bridge.devices).mockResolvedValue({ items: [
       { id: "t", name: "Older", paired: true, connection_state: "online",
         pairing_status: "", pairing_code: null, sas: null,
@@ -5117,13 +5123,17 @@ describe("the update action on a device row", () => {
       const older = rows.find(row => row.text().includes("Older"))!;
       const newer = rows.find(row => row.text().includes("Newer"))!;
 
-      expect(older.get(".device-version-note").text())
+      expect(older.get(".channel--version-old").text()).toBe("旧版本");
+      expect(older.get(".channel--version-old").attributes("title"))
         .toContain("版本不一致：该设备是 1.0.7，比本机旧");
-      expect(newer.get(".device-version-note").text())
+      expect(newer.get(".channel--version-new").text()).toBe("新版本");
+      expect(newer.get(".channel--version-new").attributes("title"))
         .toContain("版本不一致：该设备是 1.1.0，比本机新");
-      // Hint only: the row does not grow an action of its own.
-      expect(older.findAll(".device-version-note button")).toHaveLength(0);
-      expect(newer.findAll(".device-version-note button")).toHaveLength(0);
+      // Badge only: the row does not grow a sentence or an action of its own.
+      expect(older.find(".device-version-note").exists()).toBe(false);
+      expect(newer.find(".device-version-note").exists()).toBe(false);
+      expect(older.findAll(".channel--version-old button")).toHaveLength(0);
+      expect(newer.findAll(".channel--version-new button")).toHaveLength(0);
       // The action is in the row's menu, next to the version it applies to.
       const olderEntries = await rowEntries(app, "Older");
       expect(olderEntries.map(entry => entry.text()).some(text => text.includes("版本 1.0.7"))).toBe(true);
@@ -5570,9 +5580,13 @@ describe("pairing and dialing wiring", () => {
       await connect.trigger("click");
       await flushPromises();
       expect(bridge.connectDevice).toHaveBeenCalledTimes(1);
-      expect(button(app, "连接设备").attributes("disabled")).toBeDefined();
+      // While the dial is in flight the row says what is happening and the
+      // button agrees with the 连接中 chip: it is the same control, relabelled
+      // and held, rather than a live 连接设备 beside a chip saying 连接中.
+      const pending = button(app, "正在连接…");
+      expect(pending.attributes("disabled")).toBeDefined();
       // A second click inside the dial's window is refused, not another dial.
-      await button(app, "连接设备").trigger("click");
+      await pending.trigger("click");
       await flushPromises();
       expect(bridge.connectDevice).toHaveBeenCalledTimes(1);
     } finally {

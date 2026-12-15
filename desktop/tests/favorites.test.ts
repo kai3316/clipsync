@@ -769,6 +769,7 @@ describe("favorites sync to a device", () => {
   const devices = [
     { id: "laptop", name: "Laptop", paired: true, connection_state: "offline" },
     { id: "phone", name: "Phone", paired: true, connection_state: "online" },
+    { id: "tablet", name: "Tablet", paired: true, connection_state: "online" },
     { id: "stranger", name: "Stranger", paired: false, connection_state: "online" },
     { id: "archived", name: "Archived", paired: true, archived: true, connection_state: "online" },
   ] as unknown as Device[];
@@ -818,15 +819,17 @@ describe("favorites sync to a device", () => {
       await view.get('[aria-label="同步到设备"]').trigger("click");
       await flushPromises();
       const rows = view.findAll(".sync-target-list li button");
-      expect(rows).toHaveLength(2);
+      expect(rows).toHaveLength(3);
       // Connected first: the row a reader is most likely to want is at the top.
       expect(rows[0].text()).toContain("Phone");
       expect(rows[0].text()).toContain("在线");
-      expect(rows[1].text()).toContain("Laptop");
-      expect(rows[1].text()).toContain("离线");
+      expect(rows[1].text()).toContain("Tablet");
+      expect(rows[1].text()).toContain("在线");
+      expect(rows[2].text()).toContain("Laptop");
+      expect(rows[2].text()).toContain("离线");
       // An offline device is shown and refused, rather than hidden with no word
       // about why it cannot be picked.
-      expect((rows[1].element as HTMLButtonElement).disabled).toBe(true);
+      expect((rows[2].element as HTMLButtonElement).disabled).toBe(true);
       const listed = view.get(".sync-target-list").text();
       expect(listed).not.toContain("Stranger");
       expect(listed).not.toContain("Archived");
@@ -846,6 +849,27 @@ describe("favorites sync to a device", () => {
       await flushPromises();
       expect(view.text()).toContain("设备需要在线才能同步");
       expect((view.get(".sync-target-list li button").element as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      view.unmount();
+      store.dispose();
+    }
+  });
+
+  it("syncs straight to the only online paired device without opening the picker", async () => {
+    const notify = vi.fn();
+    syncFavorites().mockResolvedValueOnce({ ok: true, sent: 1, applied: 0, skipped: 0 });
+    const oneOnline = [
+      { id: "phone", name: "Phone", paired: true, connection_state: "online" },
+      { id: "laptop", name: "Laptop", paired: true, connection_state: "offline" },
+    ] as unknown as Device[];
+    const { store, view } = await mounted({ devices: oneOnline, notify });
+    try {
+      await view.get('[aria-label="同步到设备"]').trigger("click");
+      await flushPromises();
+      // No second confirmation: a paired, online device is already trusted.
+      expect(view.find(".sync-target-list").exists()).toBe(false);
+      expect(syncFavorites()).toHaveBeenCalledExactlyOnceWith("phone");
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("已同步到 Phone"));
     } finally {
       view.unmount();
       store.dispose();

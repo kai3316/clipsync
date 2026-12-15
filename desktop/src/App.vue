@@ -863,7 +863,7 @@ const companionRemoteQrMessage = ref("");
 
 function remoteLastSeenLabel(): string {
   const seen = companion.value?.remote?.last_seen;
-  return seen ? new Date(seen * 1000).toLocaleString() : t("暂无");
+  return seen ? dateTime(seen) : t("暂无");
 }
 
 /* One broker per line or comma-separated — both are what a pasted list looks
@@ -2556,6 +2556,15 @@ const archivedDevices = computed(() => state.devices.filter((device) => device.a
  * card above; drawing them in both places was two copies of one device with
  * two different sets of actions. */
 const lanDevices = computed(() => activeDevices.value.filter((device) => !device.relay));
+// A LAN device can have pending clipboard rows too: the delivery queue is
+// keyed by peer, not by route.  The internet card loaded its own peers; this
+// gives the device rows the same 待补发 fact instead of leaving it to a page the
+// reader may never open.
+watch(lanDevices, (rows) => {
+  for (const device of rows) {
+    if (!delivery.peer(device.id)?.loaded) void delivery.load(device.id);
+  }
+}, { immediate: true });
 const native = inDesktop();
 const ready = computed(() => state.status?.health === "ready");
 /** The boot frame leaves when there is a first page to look at, not merely a
@@ -4126,22 +4135,35 @@ async function loadDiscovery() {
   const state = await store.discovery();
   if (state) discoveryState.value = state;
 }
-async function toggleDiscovery(enabled: boolean) {
-  if (discoveryBusy.value) return;
+async function toggleDiscovery(enabled: boolean, input?: HTMLInputElement) {
+  if (discoveryBusy.value) {
+    if (input) input.checked = !!discoveryState.value?.enabled;
+    return;
+  }
   discoveryBusy.value = true;
   try {
     const state = await store.setDiscoveryEnabled(enabled);
     if (state) discoveryState.value = state;
+    // A switch that could not be written goes back to the value the runtime
+    // still holds.  Vue only patches `:checked` when the bound boolean changes,
+    // and a failed write leaves it at the value it already had — so the box
+    // would stay flipped over a setting that was never changed.
+    if (input) input.checked = !!(state ?? discoveryState.value)?.enabled;
   } finally {
     discoveryBusy.value = false;
   }
 }
-async function toggleVisibility(hidden: boolean) {
-  if (discoveryBusy.value) return;
+async function toggleVisibility(hidden: boolean, input?: HTMLInputElement) {
+  if (discoveryBusy.value) {
+    if (input) input.checked = discoveryState.value ? !discoveryState.value.visible : false;
+    return;
+  }
   discoveryBusy.value = true;
   try {
     const state = await store.setDiscoveryVisible(!hidden);
     if (state) discoveryState.value = state;
+    const actual = state ?? discoveryState.value;
+    if (input) input.checked = actual ? !actual.visible : false;
   } finally {
     discoveryBusy.value = false;
   }
@@ -5715,7 +5737,14 @@ async function refreshInternetPairing(): Promise<boolean> {
     ));
     // The ledger is per peer, so the peers list is what the send state is
     // fetched against — and a peer that has gone away takes its line with it.
-    const known = new Set(internetPairing.value.peers.map((peer: any) => String(peer.peer_id)));
+    // A device on this network has a ledger too (the queue is keyed by peer,
+    // not by route), so the known set is the internet peers UNION the device
+    // rows.  Forgetting everything outside the internet list dropped the
+    // 待补发 chips from LAN-only rows whenever this card refreshed.
+    const known = new Set<string>([
+      ...internetPairing.value.peers.map((peer: any) => String(peer.peer_id)),
+      ...state.devices.map((device) => String(device.id)),
+    ]);
     for (const peerId of Object.keys(delivery.state.peers)) {
       if (!known.has(peerId)) delivery.forget(peerId);
     }
@@ -6301,7 +6330,7 @@ async function translateText() {
         <button v-else class="icon-button" :title="t('关闭')" :aria-label="t('关闭提示')" @click="store.dismissError()"><X :size="18" /></button>
       </div>
 
-      <div class="content" ref="contentEl" :class="{ 'content--fixed': ['favorites', 'transfers', 'history', 'devices', 'ai', 'chat'].includes(tab) }">
+      <div class="content" ref="contentEl" :class="{ 'content--fixed': ['favorites', 'transfers', 'history', 'devices', 'ai', 'chat', 'companion', 'internet'].includes(tab) }">
         <form v-if="state.status?.health === 'locked'" class="unlock" @submit.prevent="unlock">
           <LockKeyhole :size="34" /><h2>{{ t("解锁 ClipSync") }}</h2>
           <label for="password">{{ t("加密密码") }}</label>
@@ -6488,13 +6517,13 @@ async function translateText() {
                 <fieldset>
                   <legend>{{ t("启动与提示") }}</legend>
                   <label class="setting setting--check">
-                    <span class="setting-control"><input v-model="settings.auto_start" type="checkbox" /><span>{{ t("开机自动启动") }}</span></span>
+                    <span class="setting-control"><input v-model="settings.auto_start" type="checkbox" /><span>{{ t("开机自动启动") }}<span class="note setting-inline-note">{{ t("开机后后台启动，不弹出主窗口；需要时从托盘打开") }}</span></span></span>
                   </label>
                   <label class="setting setting--check">
                     <span class="setting-control"><input v-model="settings.sound_enabled" type="checkbox" /><span>{{ t("启用声音") }}</span></span>
                   </label>
                   <label class="setting setting--check">
-                    <span class="setting-control"><input v-model="settings.ui_animation_enabled" type="checkbox" @change="previewMotion" /><span>{{ t("启用动画") }}</span><span class="note setting-inline-note">{{ t("选完立即生效") }}</span></span>
+                    <span class="setting-control"><input v-model="settings.ui_animation_enabled" type="checkbox" @change="previewMotion" /><span>{{ t("启用动画") }}<span class="note setting-inline-note">{{ t("选完立即生效") }}</span></span></span>
                   </label>
                 </fieldset>
               </section>
@@ -6558,6 +6587,7 @@ async function translateText() {
                 <fieldset class="sync-types">
                   <legend>{{ t("同步内容类型") }}</legend>
                   <p class="note setting-note">{{ t("关闭的类型只保留在本机历史，不再发送给其他设备；接收对方内容不受影响。") }}</p>
+                  <p class="note setting-note">{{ t("两台设备几乎同时复制时，以本机较新的复制为准；对方的版本仍会保存在历史里，不会被丢弃。") }}</p>
                   <label class="setting setting--check">
                     <span class="setting-control"><input v-model="settings.sync_text" type="checkbox" /><span>{{ t("文本") }}</span></span>
                   </label>
@@ -6830,7 +6860,7 @@ async function translateText() {
                 </fieldset>
                 <fieldset>
                   <legend>{{ t("接收位置") }}</legend>
-                  <label class="setting">
+                  <label class="setting setting--inline-control">
                     <span class="setting-name">{{ t("文件接收目录") }}</span>
                     <span class="setting-control">
                       <input v-model="settings.file_receive_dir" :aria-label="t('文件接收目录')" :placeholder="t('留空使用默认的下载目录')" />
@@ -6850,12 +6880,12 @@ async function translateText() {
                 <label class="setting setting--check">
                   <span class="setting-control"><input type="checkbox" :aria-label="t('启用局域网发现')"
                     :checked="!!discoveryState?.enabled" :disabled="!discoveryAvailable || discoveryBusy"
-                    @change="toggleDiscovery(($event.target as HTMLInputElement).checked)" /><span>{{ t("启用局域网发现") }}</span></span>
+                    @change="toggleDiscovery(($event.target as HTMLInputElement).checked, $event.target as HTMLInputElement)" /><span>{{ t("启用局域网发现") }}</span></span>
                 </label>
                 <label class="setting setting--check">
                   <span class="setting-control"><input type="checkbox" :aria-label="t('隐藏本机')"
                     :checked="discoveryState ? !discoveryState.visible : false" :disabled="!discoveryAvailable || discoveryBusy"
-                    @change="toggleVisibility(($event.target as HTMLInputElement).checked)" /><span>{{ t("隐藏本机（附近设备看不到此设备）") }}</span></span>
+                    @change="toggleVisibility(($event.target as HTMLInputElement).checked, $event.target as HTMLInputElement)" /><span>{{ t("隐藏本机（附近设备看不到此设备）") }}</span></span>
                 </label>
                 <p v-if="!discoveryAvailable" class="note setting-note">{{ t("同步引擎未运行，无法修改发现设置。") }}</p>
                 <!-- Who may reach this device is the same question the two rows
@@ -6965,7 +6995,7 @@ async function translateText() {
                      out on save — this only removes the typing. -->
                 <div class="setting-actions setting-actions--card">
                   <button type="button" @click="browseDataDir"><FolderOpen :size="16" />{{ t("选择目录…") }}</button>
-                  <span class="note">{{ t("选好的目录会填进上面；能不能写入要等保存后侧车试过才知道。") }}</span>
+                  <span class="note">{{ t("选好的目录会填进上面；能不能写入要等保存后系统试写一次才知道。") }}</span>
                 </div>
               </section>
               <section v-show="showSettingsCard('translation')" id="settings-translation" class="settings-section">
@@ -7291,7 +7321,8 @@ async function translateText() {
                   :class="{ active: companionTab === 'local' }" @click="companionTab = 'local'">{{ t("同一网络") }}</button>
                 <button type="button" role="tab" :aria-selected="companionTab === 'remote'" :tabindex="companionTab === 'remote' ? 0 : -1"
                   :class="{ active: companionTab === 'remote' }" @click="companionTab = 'remote'">{{ t("远程访问") }}<span
-                    v-if="companion && companion.remote.enabled" class="companion-tab-mark" aria-hidden="true"></span></button>
+                    v-if="companion && companion.remote.enabled" class="companion-tab-mark" role="img"
+                    :title="t('远程访问已开启')" :aria-label="t('远程访问已开启')"></span></button>
               </div>
             </div>
             <section class="settings-section companion-panel">
@@ -7705,7 +7736,16 @@ async function translateText() {
                      row is a list of devices, and the two things one does with a
                      device — pick up the link, type at it — were two of ten
                      identical grey squares.  See U111. -->
-                <button v-if="device.paired && device.connection_state !== 'online'" :title="dialingId === device.id ? t('正在连接 {name}…', { name: deviceLabel(device) }) : t('连接设备')" :disabled="busy || dialingId === device.id" @click="dialDevice(device, () => store.connect(device))"><Plug :size="16" :class="{ spinning: dialingId === device.id }" />{{ t("连接设备") }}</button>
+                <!-- A link that is already being dialled (or auto-retried) is not
+                     an invitation to dial it again: the chip beside it says
+                     连接中, and this button has to agree with the chip.  It keeps
+                     its place, dimmed and saying what is happening, so the row's
+                     other controls do not shift while the retry runs. -->
+                <button v-if="device.paired && device.connection_state !== 'online'"
+                  :title="dialingId === device.id || deviceStatus(device) === 'connecting'
+                    ? t('正在连接 {name}…', { name: deviceLabel(device) }) : t('连接设备')"
+                  :disabled="busy || dialingId === device.id || deviceStatus(device) === 'connecting'"
+                  @click="dialDevice(device, () => store.connect(device))"><Plug :size="16" :class="{ spinning: dialingId === device.id || deviceStatus(device) === 'connecting' }" />{{ deviceStatus(device) === 'connecting' ? t("正在连接…") : t("连接设备") }}</button>
                 <button v-if="device.connection_state === 'online'" :disabled="busy" @click="store.disconnect(device)"><PlugZap :size="16" />{{ t("断开连接") }}</button>
                 <!-- The conversation, offered on whether the device answers
                      rather than on which pairing it holds.  It used to be drawn
@@ -7729,30 +7769,6 @@ async function translateText() {
                      See U112. -->
                 <button class="icon-button icon-button--danger" :aria-label="t('全部：移除设备')" :title="t('全部：移除设备')" :disabled="busy" @click="forgetDevice = device"><Trash2 :size="18" /></button>
               </div>
-              <!-- The version disagreement is a hint only.  The row used to
-                   grow a third line with a 发送更新/获取更新 button on it, which
-                   made the one row that carries a version note noticeably taller
-                   than its neighbours and put an action at the far edge of a
-                   line about text.  What happens next lives in the row's menu,
-                   with the version entry it belongs to; the row keeps the
-                   sentence, because "these two builds disagree" is the fact a
-                   reader needs before opening anything. -->
-              <!-- Two facts about the link, on one line: the build mismatch and
-                   what the last update offer answered.  They used to be two
-                   paragraphs, so every row that had both grew a second line of
-                   muted text under itself for what is one status line. -->
-              <p v-if="deviceVersionNote(device) || updateNotes[device.id]"
-                class="note device-full device-version-note" role="status">
-                <template v-if="deviceVersionNote(device)">
-                  <ArrowUpDown :size="14" class="device-version-note__icon" />
-                  <span>{{ deviceVersionNote(device) }}</span>
-                </template>
-                <template v-if="updateNotes[device.id]">
-                  <span v-if="deviceVersionNote(device)" class="device-note-sep" aria-hidden="true">·</span>
-                  <span class="device-update-note">{{ updateNotes[device.id] }}</span>
-                </template>
-              </p>
-              <p v-if="logNotes[device.id]" class="note device-full" role="status">{{ logNotes[device.id] }}</p>
               <!-- The chips under the name.  One word for the device's state —
                    正在同步 / 已连接 / 已配对 / 离线 — and then one chip per fact the
                    word cannot carry.
@@ -7783,6 +7799,17 @@ async function translateText() {
                 <span class="channel" :class="`channel--${deviceStatusState(device)}`"
                   :title="deviceStatusTitle(device)">
                   <component :is="deviceStatusIcon(device)" :size="12" />{{ deviceStatusLabel(device) }}
+                </span>
+                <!-- A build mismatch is one word, not a sentence under the row:
+                     the detailed "1.4.1 is older than this machine" explanation
+                     stays in the badge's tooltip, while the row reads at a glance. -->
+                <span v-if="device.update_available" class="channel channel--version-old"
+                  :title="deviceVersionNote(device)">
+                  <ArrowUpDown :size="12" />{{ t("旧版本") }}
+                </span>
+                <span v-else-if="device.update_fetchable" class="channel channel--version-new"
+                  :title="deviceVersionNote(device)">
+                  <ArrowUpDown :size="12" />{{ t("新版本") }}
                 </span>
                 <!-- Only on a row that holds an internet pairing.  Every row
                      used to carry 互联网·未配对, which put 未配对 on one row twice
@@ -7819,6 +7846,30 @@ async function translateText() {
                   <Activity :size="12" />{{ probeLabel(probeResults[device.id]) }}
                 </span>
               </span>
+              <!-- The version disagreement is a hint only.  The row used to
+                   grow a third line with a 发送更新/获取更新 button on it, which
+                   made the one row that carries a version note noticeably taller
+                   than its neighbours and put an action at the far edge of a
+                   line about text.  What happens next lives in the row's menu,
+                   with the version entry it belongs to; the row keeps the
+                   sentence, because "these two builds disagree" is the fact a
+                   reader needs before opening anything. -->
+              <!-- Two facts about the link, on one line: the build mismatch and
+                   what the last update offer answered.  They used to be two
+                   paragraphs, so every row that had both grew a second line of
+                   muted text under itself for what is one status line.
+
+                   After the chips, not before them: the state chip and the sync
+                   switches are one statement about the link and share a row
+                   (see the grid rows in styles.css); a note placed ahead of the
+                   chips took that row, put the switches beside the note and
+                   pushed the state chip down a line of its own. -->
+              <!-- The build mismatch now lives in the 旧版本/新版本 badge above.
+                   Only the answer to an update offer still needs a line here. -->
+              <p v-if="updateNotes[device.id]" class="note device-full device-update-note" role="status">
+                {{ updateNotes[device.id] }}
+              </p>
+              <p v-if="logNotes[device.id]" class="note device-full" role="status">{{ logNotes[device.id] }}</p>
               <!-- Whether this machine's clipboard goes to this device.
                    On the row rather than in settings, because the question
                    ("which of these gets what I copy?") occurs to a user while

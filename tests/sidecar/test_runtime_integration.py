@@ -447,3 +447,50 @@ def test_real_rpc_pairing_bidirectional_copy_and_restart_trust(
             raise AssertionError(f"{exc}\n  --- left log tail ---\n{left.log_tail()}") from exc
     assert not (tmp_path / "left" / ".lock").exists()
     assert not (tmp_path / "right" / ".lock").exists()
+
+
+def test_both_sides_starting_pairing_at_once_agree_on_code_and_sas(tmp_path, monkeypatch):
+    """The pairing shown on both screens must come from the surviving link.
+
+    When both machines dial at once there are two handshakes and a tiebreaker.
+    Each used to write its transcript — and generate the shared code — while
+    its own handshake was still in flight, so the connection that lost the race
+    could overwrite the winner's context.  The two screens then showed
+    different codes and SAS for the same pairing.
+    """
+    configure_pair(tmp_path, monkeypatch, False, "")
+    with ExitStack() as cleanup:
+        left = PeerProcess(tmp_path / "left")
+        cleanup.callback(left.close)
+        right = PeerProcess(tmp_path / "right")
+        cleanup.callback(right.close)
+        assert left.call("pairing.start", device_id="right") == {"accepted": True}
+        assert right.call("pairing.start", device_id="left") == {"accepted": True}
+        # The first connection to land may be replaced by the tiebreaker's
+        # winner, so the code can be committed twice on one side during the
+        # race.  Compare the settled state: both screens must agree once the
+        # surviving connection's transcript is in place.
+        deadline = time.monotonic() + 10
+        left_rows = right_rows = None
+        while time.monotonic() < deadline:
+            left_rows = left.call("devices.list")
+            right_rows = right.call("devices.list")
+            left_code = left_rows["items"][0]["pairing_code"] if left_rows["items"] else ""
+            right_code = right_rows["items"][0]["pairing_code"] if right_rows["items"] else ""
+            if left_code and left_code == right_code:
+                break
+            time.sleep(0.05)
+        assert left_rows["items"] and right_rows["items"], (
+            f"a side never showed a pairing row\n--- left ---\n{left.log_tail()}\n--- right ---\n{right.log_tail()}"
+        )
+        assert left_rows["items"][0]["pairing_code"] == right_rows["items"][0]["pairing_code"], (
+            f"codes differ\n--- left ---\n{left.log_tail()}\n--- right ---\n{right.log_tail()}"
+        )
+        code = left_rows["items"][0]["pairing_code"]
+        assert left.call("pairing.confirm", device_id="right", code=code)["paired"] is False
+        right.call("pairing.confirm", device_id="left", code=code)
+        left.wait("devices.list", lambda d: bool(d["items"]) and d["items"][0]["paired"])
+        right.wait("devices.list", lambda d: bool(d["items"]) and d["items"][0]["paired"])
+        assert left_rows["items"][0]["sas"] == right_rows["items"][0]["sas"], (
+            f"sas differ\n--- left ---\n{left.log_tail()}\n--- right ---\n{right.log_tail()}"
+        )

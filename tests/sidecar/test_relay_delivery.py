@@ -19,7 +19,9 @@ import pytest
 from internal.application.events import EventJournal
 from internal.clipboard.format import ClipboardContent, ContentType, SyncMessage
 from internal.config.config import Config, PeerInfo
+from internal.infrastructure.persistence.favorites import FavoritesRepository
 from internal.infrastructure.persistence.relay_delivery import RelayDeliveryQueue
+from internal.infrastructure.runtime import lan as lan_module
 from internal.infrastructure.runtime.internet_pairing import InternetPairingService
 from internal.infrastructure.runtime.lan import LanRuntime
 from internal.infrastructure.runtime.relay_delivery import (
@@ -35,6 +37,7 @@ from internal.protocol.codec import (
 )
 from internal.security.encryption import EncryptionManager
 from internal.security.keyexchange import generate_keypair
+from internal.sync import favorites_sync
 from internal.sync.nearby_chat import ChatManager
 from internal.transport.relay import (
     decode_netpair_code,
@@ -971,6 +974,166 @@ def test_a_relayed_chat_frame_waits_for_its_relay_ack(relay_rig):
         encode_frame({"msg_type": "relay_ack", "msg_id": "c3"}, source_device="remote")
     )
     assert runtime.relay_delivery_status()["items"][0]["status"] == "delivered"
+
+
+def test_favorites_sync_crosses_the_relay_and_merges_without_asking_again(
+    relay_rig, tmp_path, monkeypatch
+):
+    """An internet-paired device is already trusted; favourites follow the same rule.
+
+    The relay route had no favourites sync at all, and a recipient prompt was
+    what the pairing had already answered.  Sending goes over the relay in
+    relay-sized pages; the receiving side merges directly and replies.
+    """
+    monkeypatch.setattr(lan_module, "config_dir", lambda: tmp_path)
+    runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 0.02
+    local = runtime.favorites_repository
+    local.add("Mine over relay", "body", "Work")
+
+    result = runtime.sync_favorites("remote")
+    assert result["sent"] == 1
+    assert transport.sent == [], "the relay-only peer should not need the LAN"
+
+    sent = [decode_message(entry[0]) for entry in relay.published]
+    pages = [row for row in sent if row.msg_type == "favorites_sync"]
+    assert len(pages) == 1
+    assert pages[0]._raw_payload["reply"] is False
+    assert pages[0]._raw_payload["favorites"][0]["title"] == "Mine over relay"
+
+    # The peer sends its own snapshot over the relay.  No accept prompt exists:
+    # the paired channel is the permission, so it lands in the library and
+    # this side answers with an ack and its own reply snapshot.
+    peer = FavoritesRepository(tmp_path / "peer-relay.db")
+    peer.initialize()
+    peer.add("Theirs over relay", "body two", "Travel")
+    groups, favorites = favorites_sync.build_snapshot(peer)
+    for payload in favorites_sync.split_snapshot("relay-sync", groups, favorites, reply=False):
+        runtime._receive_relay(encode_frame(payload, source_device="remote"))
+
+    titles = {row["title"] for row in local.get_all()}
+    assert "Theirs over relay" in titles
+    kinds = [decode_message(entry[0]).msg_type for entry in relay.published]
+    assert "favorites_sync_ack" in kinds
+    replies = [
+        decode_message(entry[0])
+        for entry in relay.published
+        if decode_message(entry[0]).msg_type == "favorites_sync"
+        and decode_message(entry[0])._raw_payload.get("reply") is True
+    ]
+    assert replies, "the receiving side did not send its own snapshot back"
+
+
+def test_favorites_sync_accepts_a_relay_enrolled_peer_absent_from_the_lan_repository(
+    relay_rig, tmp_path, monkeypatch
+):
+    """A relay pairing is its own proof; the LAN repository may not know the peer.
+
+    This is the relay-mode device an online devices row can show: enrolled in
+    `peer_relay_secrets` and in the saved peers, but with no LAN pairing record.
+    Favourites sync used to look only at the LAN repository and answer
+    "该设备已不在列表中" for exactly this online device.
+    """
+    monkeypatch.setattr(lan_module, "config_dir", lambda: tmp_path)
+    runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
+    # Turn the fixture's netpair peer into a relay-enrolled one, and drop the LAN
+    # pairing record the fixture added.
+    runtime.pairing.remove_peer("remote")
+    relay_rig.config.netpair_secrets = {}
+    relay_rig.config.peer_relay_secrets = {"remote": "relay-enrolled-secret"}
+    relay_rig.config.relay_secret = "local-relay-secret"
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 0.01
+    runtime.favorites_repository.add("Relay enrolled", "body", "Work")
+
+    result = runtime.sync_favorites("remote")
+
+    assert result["sent"] == 1
+    assert transport.sent == []
+    pages = [
+        decode_message(entry[0])
+        for entry in relay.published
+        if decode_message(entry[0]).msg_type == "favorites_sync"
+    ]
+    assert len(pages) == 1
+    assert pages[0]._raw_payload["favorites"][0]["title"] == "Relay enrolled"
+
+
+def test_send_url_accepts_a_relay_enrolled_peer_absent_from_the_lan_repository(
+    relay_rig, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(lan_module, "config_dir", lambda: tmp_path)
+    runtime, relay = relay_rig.runtime, relay_rig.relay
+    runtime.pairing.remove_peer("remote")
+    relay_rig.config.netpair_secrets = {}
+    relay_rig.config.peer_relay_secrets = {"remote": "relay-enrolled-secret"}
+    relay_rig.config.relay_secret = "local-relay-secret"
+
+    assert runtime.send_url("remote", "https://example.com/page")["sent"] is True
+    messages = [decode_message(entry[0]) for entry in relay.published]
+    nav = [message for message in messages if message.msg_type == "nav_url"]
+    assert len(nav) == 1
+    assert nav[0]._raw_payload["url"] == "https://example.com/page"
+
+
+def test_favorites_sync_cuts_relay_pages_below_the_broker_limit(relay_rig, tmp_path, monkeypatch):
+    monkeypatch.setattr(lan_module, "config_dir", lambda: tmp_path)
+    runtime, relay = relay_rig.runtime, relay_rig.relay
+    runtime.FAVORITES_SYNC_REPLY_WAIT = 0.01
+    local = runtime.favorites_repository
+    # Each row is valid on its own; together they exceed the relay budget while
+    # fitting one historical 180 KiB LAN page.
+    local.add("Big one", "x" * 40_000, "Work")
+    local.add("Big two", "y" * 40_000, "Work")
+    runtime.sync_favorites("remote")
+
+    pages = [
+        decode_message(entry[0])
+        for entry in relay.published
+        if decode_message(entry[0]).msg_type == "favorites_sync"
+    ]
+    assert len(pages) >= 2
+    limit = runtime._relay_frame_limit()
+    for entry in relay.published:
+        if decode_message(entry[0]).msg_type == "favorites_sync":
+            assert len(entry[0]) <= limit
+
+
+def test_a_dual_route_file_send_falls_back_to_the_relay_when_lan_drops(relay_rig):
+    """A paired device on both routes must not be pinned to the LAN forever.
+
+    Files used to take the LAN-only closure whenever the LAN link was up, with
+    256 KiB chunks; a link that dropped mid-transfer left the retry path on the
+    dead route and chunks the broker refuses.  The route now sizes for the
+    relay and falls back to it.
+    """
+    runtime, transport, relay = relay_rig.runtime, relay_rig.transport, relay_rig.relay
+    transport.connected.add("remote")
+    send, chunk_size = runtime._file_send_route("remote")
+    assert chunk_size > 0, "a dual-route peer was not cut to relay-safe chunks"
+
+    transport.connected.discard("remote")  # the LAN link drops after the offer
+    assert send(b"x") is True
+    assert len(relay.published) == 1
+
+
+def test_a_relayed_chat_send_records_one_receipt_transition(relay_rig):
+    """The chat send closure and the relay publisher both armed the ledger.
+
+    Two `sent` events per frame let a fast ACK sit between them: the second
+    write put the row back to `sent`, it timed out, and a delivered message
+    showed 未送达 with no resend path.
+    """
+    runtime = relay_rig.runtime
+    journal = relay_rig.events
+    assert runtime._chat_send_fn("remote")(
+        chat_frame("chat_text", "c4", session_id="s1", text="one receipt")
+    )
+    changed = [
+        event["data"]
+        for event in journal.since(0)[0]
+        if event["name"] == "relay.delivery.changed" and event["data"].get("msg_id") == "c4"
+    ]
+    assert [row["status"] for row in changed] == ["sent"]
 
 
 def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):

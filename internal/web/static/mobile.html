@@ -172,9 +172,10 @@ body::before {
 /* ── Tab bar ────────────────────────────────────────────────── */
 
 .tabs {
-  display: flex;
-  gap: 4px;
-  margin: 10px 12px 4px;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+  margin: 8px 8px 4px;
   background: rgba(12,16,32,0.6);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -182,12 +183,10 @@ body::before {
   flex-shrink: 0;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  /* Seven tabs won't fit a phone width — keep them at a usable size and
-     scroll the bar horizontally instead of crushing them. */
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  flex-wrap: nowrap;
+  /* Seven two-character labels fit one phone row when each tab is allowed to
+     share the width; the old 76px minimum scrolled 收藏/设置 off the edge, so
+     they looked missing. */
+  overflow: visible;
 }
 
 .tabs::-webkit-scrollbar { display: none; }
@@ -216,17 +215,18 @@ body::before {
 }
 
 .tab {
-  flex: 1 0 auto;
-  min-width: 76px;
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 11px 12px;
-  min-height: 44px; /* ≥44px touch target */
-  border-radius: 10px;
-  font-size: 0.8125rem;
+  gap: 3px;
+  padding: 9px 2px;
+  min-height: 42px;
+  border-radius: 9px;
+  font-size: 0.7500rem;
   font-weight: 600;
+  white-space: nowrap;
   color: var(--fg-muted);
   border: none;
   background: transparent;
@@ -1998,7 +1998,7 @@ html.light .upload-btn {
   }
   .h-item, .f-item, .modal { border-radius: var(--radius) !important; }
   .h-item:active, .f-item:active, .tab:active { background: var(--panel) !important; }
-  .tab { min-width: 64px; padding: 9px 10px; font-size: 0.7500rem; }
+  .tab { min-width: 0; padding: 8px 1px; font-size: 0.6875rem; }
   .tab--active {
     background: var(--accent) !important;
     color: #102018 !important;
@@ -2044,6 +2044,38 @@ html.light .upload-btn {
     .h-item, .f-item, .tab, button { transition: none !important; }
   }
 
+
+/* ── Chat conversation layout ──────────────────────────────────
+   A conversation is a screen of its own: the header stays at the top, the
+   transcript takes the remaining height and scrolls, and the composer sits at
+   the bottom edge.  The old flow layout let a two-message conversation end
+   halfway down the screen with the composer floating in the middle and empty
+   space beneath it. */
+body.chat-conv-open .content { overflow: hidden; display: flex; flex-direction: column; padding-bottom: 0; }
+body.chat-conv-open #panelChat { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+body.chat-conv-open #chatView { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+body.chat-conv-open .chat-conv__hdr { flex: 0 0 auto; }
+body.chat-conv-open .chat-conv__msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding-bottom: 8px; }
+body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+
+/* The in-bubble copy action is a quiet metadata control, not a 44px form
+   button: the global touch-target rule made every short message bubble two
+   lines taller than its text. */
+.chat-bubble__meta { display: flex; align-items: center; justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
+.chat-bubble__meta .chat-bubble__copy,
+.chat-bubble__meta .chat-bubble__retry {
+  min-width: 0;
+  min-height: 22px;
+  padding: 1px 6px;
+  font-size: 0.6875rem;
+  line-height: 16px;
+  border-radius: 8px;
+  opacity: 0.85;
+}
+
+/* Filter chips wrap instead of hiding the last category past a horizontal
+   edge; the fifth history chip used to be cut off mid-label. */
+.chip-rail { flex-wrap: wrap; overflow-x: visible; row-gap: 6px; }
 </style>
 </head>
 <body>
@@ -2051,7 +2083,7 @@ html.light .upload-btn {
 <div class="app">
   <header class="header">
     <div class="header__left">
-      <div class="header__title">&#x1F4CB; <span id="title">ClipSync</span></div>
+      <div class="header__title"><span id="titleIcon">&#x1F4CB;</span> <span id="title">ClipSync</span></div>
       <div class="header__sub" id="subtitle"></div>
     </div>
   </header>
@@ -2422,14 +2454,14 @@ html.light .upload-btn {
     chatDevices: ZH ? '设备' : 'Devices',
     chatFilterDevices: ZH ? '筛选设备' : 'Filter devices',
     chatFilterEmpty: ZH ? '没有匹配的设备' : 'No device matches that',
-    chatSessions: ZH ? '会话' : 'Sessions',
+    chatSessions: ZH ? '附近会话' : 'Nearby sessions',
     chatStart: ZH ? '发起' : 'Start',
     chatPaired: ZH ? '已配对' : 'Paired',
     chatUnpaired: ZH ? '未配对' : 'Unpaired',
     chatConnecting: ZH ? '连接中…' : 'Connecting…',
     chatInviteFailed: ZH ? '邀请失败' : 'Invite failed',
     chatEmptyDevices: ZH ? '没有发现附近设备' : 'No nearby devices',
-    chatEmptySessions: ZH ? '暂无会话' : 'No sessions',
+    chatEmptySessions: ZH ? '暂无附近会话' : 'No nearby sessions',
     chatBack: ZH ? '‹ 返回' : '‹ Back',
     chatInputPlaceholder: ZH ? '输入消息…' : 'Type a message…',
     chatTyping: ZH ? '正在输入…' : 'typing…',
@@ -3060,11 +3092,22 @@ html.light .upload-btn {
       t.tabIndex = t === tab ? 0 : -1;
     });
     tab.classList.add('tab--active');
-    if (tab.scrollIntoView) {
-      tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
     syncTabEdges();
     var name = tab.getAttribute('data-tab');
+    document.body.classList.toggle('chat-conv-open', name === 'chat' && !!chatOpenSession);
+    var tabTitles = {
+      history: T.title, send: T.tabSend, files: T.tabFiles, chat: T.tabChat,
+      transfers: T.tabTransfers, favorites: T.tabFavorites, settings: T.tabSettings
+    };
+    var tabIcons = {
+      history: '\uD83D\uDCCB', send: '\uD83D\uDCE4', files: '\uD83D\uDCC1',
+      chat: '\uD83D\uDCAC', transfers: '\uD83D\uDD04', favorites: '\u2B50', settings: '\u2699\uFE0F'
+    };
+    var titleEl = document.getElementById('title');
+    var iconEl = document.getElementById('titleIcon');
+    if (titleEl) titleEl.textContent = tabTitles[name] || T.title;
+    if (iconEl) iconEl.textContent = tabIcons[name] || '\uD83D\uDCCB';
+    document.title = (tabTitles[name] || T.title);
     panels.forEach(function (p) {
       p.classList.toggle('panel--active', p.id === 'panel' + name.charAt(0).toUpperCase() + name.slice(1));
     });
@@ -5810,6 +5853,7 @@ html.light .upload-btn {
   }
 
   function renderChatList() {
+    document.body.classList.remove('chat-conv-open');
     var chatFocus = saveRenderedFocus(chatView);
     var html = chatErrorHtml(['devices', 'sessions', 'phone']);
     // The local computer is always addressable, even with no peer online.
@@ -5885,6 +5929,7 @@ html.light .upload-btn {
 
   function renderChatConversation() {
     if (chatOpenSession === PHONE_CHAT_ID) { renderComputerConversation(); return; }
+    document.body.classList.add('chat-conv-open');
     var sess = chatOpenSessionObj();
     var name = sess ? (sess.peer_name || sess.peer_id) : '';
     var status = sess ? chatStatusLabel(sess.status) : '';
@@ -5960,6 +6005,7 @@ html.light .upload-btn {
     };
   }
   function renderComputerConversation() {
+    document.body.classList.add('chat-conv-open');
     var prevInput = document.getElementById('chatInput');
     var chatFocus = prevInput ? saveRenderedFocus(chatView) : null;
     var draft = prevInput ? prevInput.value : null;
@@ -5995,6 +6041,11 @@ html.light .upload-btn {
   }
 
   function scrollChatToBottom() {
+    var msgs = chatView ? chatView.querySelector('.chat-conv__msgs') : null;
+    if (msgs) {
+      msgs.scrollTop = msgs.scrollHeight;
+      return;
+    }
     contentEl.scrollTop = contentEl.scrollHeight;
   }
 

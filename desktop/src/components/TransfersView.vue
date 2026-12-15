@@ -244,7 +244,10 @@ const historyStats = computed(() => {
   const records = history.value;
   if (!records.length) return "";
   const succeeded = records.filter((item) => item.status === "completed").length;
-  const parts = [t("已完成 {count} 个", { count: records.length })];
+    // 共 N 条 rather than 已完成 N 个: the count is every finished
+    // record, failures included, so 已完成 4 个 · 2 成功 · 2 失败 said two
+    // different things in one line.
+    const parts = [t("共 {count} 条", { count: records.length })];
   if (succeeded) parts.push(t("{count} 成功", { count: succeeded }));
   if (records.length - succeeded) parts.push(t("{count} 失败", { count: records.length - succeeded }));
   const bytes = records.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
@@ -519,6 +522,72 @@ function rowMenu(event: MouseEvent, item: Transfer) {
 function retryable(item: Transfer): boolean {
   return item.status !== "completed" && item.direction === "up" && !!item.path;
 }
+/** What a failed row tells the reader to do next.
+ *
+ * The row used to carry only the reason and an icon: a failed transfer is the
+ * one place a reader needs a next step, and "retry" alone leaves the network
+ * case — the common one — out of the sentence.
+ */
+function failureGuidance(item: Transfer): string {
+  if (item.status === "completed" || item.status === "cancelled" || item.status === "rejected") return "";
+  if (item.direction === "up") {
+    return retryable(item)
+      ? t("传输没有完成。可以重试；如果仍然失败，请确认两台设备在同一网络，或打开「互联网同步」后重试。")
+      : t("传输没有完成。可以重新选择文件发送；如果仍然失败，请检查网络后重试。");
+  }
+  return t("传输没有完成。请让对方重新发送，或检查网络后重试。");
+}
+/** The name a received file actually landed under, when it differs from the
+ *  offered name because a same-named file was already there. */
+function savedAs(item: Transfer): string {
+  if (item.direction === "up" || item.status !== "completed" || !item.path || !item.filename) return "";
+  const actual = item.path.split(/[\\/]/).pop() || "";
+  return actual && actual !== item.filename ? actual : "";
+}
+/** Wait until the peer reports a live route, or the timeout runs out.
+ *
+ * `connect_device` answers when the dial is accepted, not when the link is up;
+ * a retry sent on the next tick still finds no route and fails the same way the
+ * first attempt did.  Polling the device list is what makes the button mean
+ * "reconnect, then retry" rather than "reconnect and hope".  A read that fails
+ * is one more poll; the deadline is the answer. */
+async function waitForPeerLink(peerId: string, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const page = await bridge.devices();
+      const peer = (page?.items || []).find((row) => String(row.id) === String(peerId));
+      if (peer && fileReachable(peer)) return true;
+    } catch { /* one more poll; the retry reports the real error if it stays down */ }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
+}
+/** Try the current route again after asking the peer to reconnect.
+ *
+ * A failed send is often a link that went away while the file was queued; the
+ * old retry used the same dead send function and failed the same way.  This is
+ * the "change networks, then retry" step without pretending a transfer can
+ * resume bytes the peer never acknowledged.
+ */
+async function reconnectAndRetry(item: Transfer) {
+  if (disposed || busy.value) return;
+  busy.value = true;
+  ++refreshGeneration;
+  error.value = "";
+  bulkMessage.value = "";
+  try {
+    if (item.peer_id) {
+      bulkMessage.value = t("正在连接…");
+      try { await bridge.connectDevice(item.peer_id); } catch { /* retry reports the real error */ }
+      await waitForPeerLink(item.peer_id);
+    }
+    await bridge.transferAction("retry", item.id);
+    await refresh();
+  } catch (reason: any) {
+    error.value = reason?.message || t("操作失败");
+  } finally { bulkMessage.value = ""; busy.value = false; }
+}
 async function cancelAll() {
   if (disposed || busy.value) return;
   busy.value = true;
@@ -665,7 +734,11 @@ onUnmounted(() => {
          that *start* work belong, and every one of them needs a target first.
          It cancels every row at once; the sidecar reads the live list, so a
          transfer that arrived since the last poll is included. -->
-    <div class="transfer-list transfer-list--active card">
+    <!-- With nothing running and nothing in the record either, this card was a
+         216px 暂无进行中的传输 block above the history card's own empty
+         state, pushing that state's explanation and button below the fold.
+         One empty state is enough when there is nothing at all to show. -->
+    <div v-if="initialLoading || active.length || history.length" class="transfer-list transfer-list--active card">
       <div class="transfer-list-header card-head">
         <h2>{{ t("进行中的传输") }}</h2>
         <button class="danger-outline" :disabled="busy || !active.length" @click="cancelAll"><X :size="17" />{{ t("全部取消") }}</button>
@@ -733,13 +806,19 @@ onUnmounted(() => {
         <div class="transfer-main">
           <strong>{{ item.filename || t("未知文件") }}</strong>
           <span class="small" :class="item.status === 'completed' ? 'transfer-ok' : 'transfer-failed'">{{ [historyStatus(item), peerLabel(item), formatSize(item.size), dateTime(item.timestamp || 0)].filter(Boolean).join(" · ") }}</span>
+          <span v-if="savedAs(item)" class="note transfer-renamed">{{ t("已另存为 {name}（同名文件已存在，未覆盖原文件）", { name: savedAs(item) }) }}</span>
         </div>
         <Check v-if="item.status === 'completed'" class="transfer-ok" :size="17" />
         <template v-if="item.direction !== 'up' && item.path">
           <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('打开文件')" :title="t('打开文件')" @click="action('open', item.id)"><ExternalLink :size="16" /></button>
           <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('打开所在文件夹')" :title="t('打开所在文件夹')" @click="action('reveal', item.id)"><FolderOpen :size="16" /></button>
         </template>
-        <button v-if="retryable(item)" class="icon-button icon-button--sm" :aria-label="t('重试传输')" :title="t('重试传输')" @click="action('retry', item.id)"><RefreshCw :size="16" /></button>
+        <!-- A failed upload's retry is the labelled 重新连接并重试 under the row;
+             a plain icon beside it was a second retry that did the wrong thing
+             (dialled nothing) and read as a duplicate control.  Other
+             retryable states — a cancelled upload, say — have no guidance and
+             keep this icon as their one entry. -->
+        <button v-if="retryable(item) && !failureGuidance(item)" class="icon-button icon-button--sm" :aria-label="t('重试传输')" :title="t('重试传输')" @click="action('retry', item.id)"><RefreshCw :size="16" /></button>
         <!-- The fifth thing a failed row can offer, and the only one that
              answers a question rather than repeating the attempt. -->
         <button v-if="item.status !== 'completed'" class="icon-button icon-button--sm"
@@ -748,6 +827,16 @@ onUnmounted(() => {
           :aria-label="t('详情')" :title="t('详情')" @click="toggleDetails(item)"><Info :size="16" /></button>
         <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('删除传输记录')" :title="t('删除传输记录')" @click="action('delete', item.id)"><Trash2 :size="16" /></button>
         <button class="icon-button icon-button--sm" :disabled="busy" :aria-label="t('更多操作')" :title="t('更多操作')" aria-haspopup="menu" @click="rowMenu($event, item)"><MoreHorizontal :size="16" /></button>
+        <!-- The next step spans the row rather than sitting in the name column.
+             Beside the action icons that column is about 530px at 1024, and the
+             sentence plus its button wrapped with the last two characters alone
+             on a second line.  As a full-width line it fits in one, and the
+             action is the only retry entry a failed upload carries. -->
+        <p v-if="failureGuidance(item)" class="note transfer-guidance" role="status">
+          {{ failureGuidance(item) }}
+          <button v-if="retryable(item)" type="button" class="text-button transfer-guidance__action"
+            :disabled="busy" @click="reconnectAndRetry(item)">{{ t("重新连接并重试") }}</button>
+        </p>
         <!-- The account, in the row's own grid but across both columns: five
              labelled lines, then the button that copies them, because what this
              is for is being pasted into a message to somebody who can read the

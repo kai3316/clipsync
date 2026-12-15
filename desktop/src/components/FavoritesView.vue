@@ -53,7 +53,9 @@ const busy = computed(() => !props.enabled || state.pending);
  * The same reading the device list makes: a pairing is what allows a sync, and
  * an offline peer is the one case the picker explains rather than hides. */
 function syncOnline(device: Device) {
-  return device.connection_state === "online";
+  // A dual-paired device can be offline on the LAN while its relay channel is
+  // up; favourites sync now has a relay route, so that device is reachable too.
+  return device.connection_state === "online" || device.relay_online === true;
 }
 /** The peers this page can push to: a completed pairing, connected first.
  *
@@ -72,6 +74,15 @@ const syncMessage = ref("");
 const syncDialog = useDialog(syncOpen, () => { syncMessage.value = ""; });
 function openSyncPicker() {
   syncMessage.value = "";
+  // A paired device is already trusted, so with exactly one online target
+  // there is nothing left to ask: the Sync to device button syncs straight to
+  // it.  With zero or several online targets the picker still names the choice
+  // (and explains why an offline device cannot be picked).
+  const online = onlineSyncTargets.value;
+  if (online.length === 1) {
+    void syncTo(online[0]);
+    return;
+  }
   syncOpen.value = true;
 }
 /** Push the library to one device and report what moved.
@@ -676,13 +687,19 @@ function report(saved: boolean) {
                 <button class="icon-button" :aria-label="t('删除收藏 {title}', { title: favoriteTitle(item) })" :title="t('删除收藏')" :disabled="busy" @click="deleting = item"><Trash2 :size="17" /></button>
               </div>
             </article>
-            <footer class="pagination">
-              <span>{{ state.total ? `${state.offset + 1}–${Math.min(state.offset + state.limit, state.total)}` : '0' }} / {{ state.total }}</span>
-              <button class="icon-button" :aria-label="t('收藏上一页')" :title="t('上一页')" :disabled="busy || state.loading || !state.offset" @click="store.page(-1)"><ChevronLeft :size="18" /></button>
-              <button class="icon-button" :aria-label="t('收藏下一页')" :title="t('下一页')" :disabled="busy || state.loading || state.offset + state.limit >= state.total" @click="store.page(1)"><ChevronRight :size="18" /></button>
-            </footer>
           </section>
         </div>
+        <!-- A footer of the page, not the last row of the list.  Inside the
+             scroller it sat after thirty rows (and after five, on a default
+             library): a reader with a second page had to scroll the whole list
+             to learn there was one.  It also showed "0 / 0" under an empty
+             library.  Same shape as history's footer, and only drawn when
+             there is a page to turn to. -->
+        <footer v-if="state.total > state.limit" class="pagination">
+          <span>{{ state.offset + 1 }}–{{ Math.min(state.offset + state.limit, state.total) }} / {{ state.total }}</span>
+          <button class="icon-button" :aria-label="t('收藏上一页')" :title="t('上一页')" :disabled="busy || state.loading || !state.offset" @click="store.page(-1)"><ChevronLeft :size="18" /></button>
+          <button class="icon-button" :aria-label="t('收藏下一页')" :title="t('下一页')" :disabled="busy || state.loading || state.offset + state.limit >= state.total" @click="store.page(1)"><ChevronRight :size="18" /></button>
+        </footer>
       </div>
 
       <dialog ref="editorDialog" class="modal favorite-editor-dialog"
@@ -742,6 +759,7 @@ function report(saved: boolean) {
     <AppDialog ref="syncDialog" heading-id="favorites-sync-title" :title="t('同步到设备')" @close="syncOpen = false" @cancel="syncOpen = false">
       <template v-if="syncOpen">
         <p class="note">{{ t("把收藏发送到另一台已配对的设备；对方需要在线。") }}</p>
+        <p class="note">{{ t("已配对的设备会直接合并收藏，不需要对方再确认；通过互联网配对的设备同样可以同步。") }}</p>
         <ul class="sync-target-list" :aria-label="t('已配对的设备')">
           <li v-for="device in syncTargets" :key="device.id">
             <button type="button" class="sync-target" :disabled="syncBusy || !syncOnline(device)" @click="syncTo(device)">

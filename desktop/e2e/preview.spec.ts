@@ -461,7 +461,9 @@ test("the transfers page grades its speed and counts its history", async ({ page
   await expect(quality).toHaveText("快速");
   await expect(page.locator(".speed-test")).toContainText("42.5 MB/s");
   // 52 MB + 2 KB + 150 MB, the fixture's three rows; two of them completed.
-  await expect(page.locator(".transfer-history-stats")).toHaveText("已完成 3 个 · 2 成功 · 1 失败 · 200.0 MB");
+  // 共 3 条, not 已完成 3 个: the count is every finished record, failures
+  // included, so "已完成 3 个 · 2 成功 · 1 失败" said two things at once.
+  await expect(page.locator(".transfer-history-stats")).toHaveText("共 3 条 · 2 成功 · 1 失败 · 200.0 MB");
   const tones = await page.evaluate(() => ({
     fast: getComputedStyle(document.querySelector(".speed-quality--fast")!).color,
     page: getComputedStyle(document.querySelector(".transfer-history-stats")!).color,
@@ -1022,7 +1024,13 @@ test("a dialog's buttons are not flush against the field above them", async ({ p
  *  regression showed was its row: the search box grew to its 420px cap and the
  *  import icon fell to a line of its own, which is what a reader sees first. */
 test("the favorites toolbar keeps its actions on one row", async ({ page }) => {
-  const failures = await open(page, 1120);
+  // Two online targets, so the picker is still the right answer; the
+  // single-online-target shortcut has its own test below.
+  const devices = JSON.parse(JSON.stringify(fixtures.list_devices)) as {
+    items: Array<{ connection_state: string }>;
+  };
+  devices.items[1].connection_state = "online";
+  const failures = await open(page, 1120, 900, { list_devices: devices });
   await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
   const bar = page.locator(".favorites-toolbar");
   await expect(bar).toBeVisible();
@@ -1047,6 +1055,54 @@ test("the favorites toolbar keeps its actions on one row", async ({ page }) => {
   expect(await list.evaluate((el) => getComputedStyle(el).listStyleType)).toBe("none");
   expect(await page.locator(".sync-target-list li button").count()).toBeGreaterThan(0);
   await page.keyboard.press("Escape");
+  expect(failures).toEqual([]);
+});
+
+test("one online paired device is synced directly without a second picker", async ({ page }) => {
+  const failures = await open(page, 1120, 900, {
+    sync_favorites: { ok: true, sent: 1, applied: 0, skipped: 0 },
+  });
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  await page.getByRole("button", { name: T("同步到设备", "Sync to device"), exact: true }).click();
+  // No dialog: the paired device is already trusted.
+  await expect(page.locator(".sync-target-list")).toHaveCount(0);
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { peerId?: string } }> })
+          .__PREVIEW_CALLS__.filter((call) => call.cmd === "sync_favorites")
+          .map((call) => call.args.peerId),
+      ),
+    )
+    .toEqual([fixtures.list_devices.items.find((row) => row.connection_state === "online")!.id]);
+  expect(failures).toEqual([]);
+});
+
+test("a relay-online device is a favorites target even when its LAN link is down", async ({ page }) => {
+  const devices = JSON.parse(JSON.stringify(fixtures.list_devices)) as {
+    items: Array<{ connection_state: string; relay_online?: boolean; relay?: boolean; relay_paired?: boolean }>;
+  };
+  const target = devices.items[0];
+  target.connection_state = "offline";
+  target.relay = true;
+  target.relay_paired = true;
+  target.relay_online = true;
+  devices.items = devices.items.filter((row) => row === target);
+  const failures = await open(page, 1120, 900, {
+    list_devices: devices,
+    sync_favorites: { ok: true, sent: 2, applied: 1, skipped: 0 },
+  });
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  await page.getByRole("button", { name: T("同步到设备", "Sync to device"), exact: true }).click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: { peerId?: string } }> })
+          .__PREVIEW_CALLS__.filter((call) => call.cmd === "sync_favorites")
+          .map((call) => call.args.peerId),
+      ),
+    )
+    .toEqual([target.id]);
   expect(failures).toEqual([]);
 });
 
@@ -1295,6 +1351,26 @@ test("the favourites toolbar stays under its tabs while the list scrolls", async
   expect(failures).toEqual([]);
 });
 
+test("a failed transfer says what to do, and a renamed arrival says where it went", async ({ page }) => {
+  const transfers = JSON.parse(JSON.stringify(fixtures.list_transfers));
+  transfers.history[1].path = "C:\\\\Users\\\\sukai\\\\Downloads\\\\ClipSync\\\\notes (1).md";
+  const failures = await open(page, 1280, 760, { list_transfers: transfers });
+  await page.getByRole("button", { name: T("文件传输", "File transfers"), exact: true }).click();
+
+  const failed = page.locator(".transfer-list--history .transfer-row")
+    .filter({ hasText: T("installer.dmg", "installer.dmg") });
+  await expect(failed.locator(".transfer-guidance")).toContainText(
+    T("请让对方重新发送", "Ask the sender to send it again"),
+  );
+  await expect(failed.locator(".transfer-guidance button")).toHaveCount(0);
+
+  const renamed = page.locator(".transfer-list--history .transfer-row")
+    .filter({ hasText: T("notes.md", "notes.md") });
+  await expect(renamed.locator(".transfer-renamed")).toContainText("notes (1).md");
+  await page.screenshot({ path: `test-results/${LANGUAGE}/transfer-failure-guidance.png` });
+  expect(failures).toEqual([]);
+});
+
 /** The transfers toolbar is fixed; everything below it — both cards included —
  *  scrolls as one region.  The cards used to scroll inside themselves, which
  *  squeezed the active card to 45% of the page. */
@@ -1411,7 +1487,42 @@ test("the AI configuration lists start at the card's edge", async ({ page }) => 
  *
  * The inline button made the one mismatched row taller than every neighbour and
  * put an action at the right edge of a line about text. */
-test("a version note is a hint and its action is in the row menu", async ({ page }) => {
+test("the history pager is a slim footer, not a panel", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
+  const pager = page.locator(".pagination");
+  await expect(pager).toBeVisible();
+  const box = await pager.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { height: Math.round(r.height), bottom: Math.round(r.bottom), viewport: window.innerHeight };
+  });
+  // 18px of air above and below a 36px line made a 72px footer that read as a
+  // panel over the end of the list.
+  expect(box.height, "the pager is a thick panel").toBeLessThanOrEqual(52);
+  expect(box.bottom).toBeLessThanOrEqual(box.viewport);
+  expect(failures).toEqual([]);
+});
+
+test("an outgoing bubble's row has no square background behind it", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("附近聊天", "Nearby Chat"), exact: true }).click();
+  const row = page.locator(".chat-message.outgoing").first();
+  await expect(row).toBeVisible();
+  const paint = await row.evaluate((el) => {
+    const bubble = el.querySelector(".chat-bubble")!;
+    return {
+      rowBackground: getComputedStyle(el).backgroundColor,
+      bubbleBackground: getComputedStyle(bubble).backgroundColor,
+      radius: getComputedStyle(bubble).borderTopLeftRadius,
+    };
+  });
+  expect(paint.rowBackground).toBe("rgba(0, 0, 0, 0)");
+  expect(paint.bubbleBackground).not.toBe("rgba(0, 0, 0, 0)");
+  expect(paint.radius).not.toBe("0px");
+  expect(failures).toEqual([]);
+});
+
+test("an old build is a badge on the chip line and its action is in the row menu", async ({ page }) => {
   const devices = {
     items: [{
       id: "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30",
@@ -1433,23 +1544,30 @@ test("a version note is a hint and its action is in the row menu", async ({ page
     offer_device_update: { sent: true, reason: "accepted" },
   });
   await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
-  const note = page.locator(".device-version-note");
-  await expect(note).toBeVisible();
-  await expect(note).toContainText(T("版本不一致", "Version mismatch"));
-  await expect(note.locator("button"), "the note still carries an action").toHaveCount(0);
-  const noteHeight = await note.evaluate((el) => Math.round(el.getBoundingClientRect().height));
-  expect(noteHeight, "the version note wraps to more than one line").toBeLessThan(30);
-
   const row = page.locator(".device-row").filter({ hasText: "Kais-MacBook" });
+  // One short badge instead of a sentence under the row; the explanation is in
+  // its tooltip, and it rides the same chip line as the device state.
+  const badge = row.locator(".channel--version-old");
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveText(T("旧版本", "Old version"));
+  await expect(badge).toHaveAttribute("title", /Version mismatch|版本不一致/);
+  await expect(row.locator(".device-version-note"), "the version sentence is still drawn below").toHaveCount(0);
+  expect(await badge.evaluate((el) => Boolean(el.closest(".device-channels"))), "the badge left the chip line").toBe(true);
+  const badgeHeight = await badge.evaluate((el) => Math.round(el.getBoundingClientRect().height));
+  expect(badgeHeight, "the version badge is taller than a chip").toBeLessThan(30);
+
   await row.click({ button: "right" });
   await expect(page.locator(".context-menu-item").filter({ hasText: T("发送更新", "Send update") }))
     .toBeVisible();
   await page.locator(".context-menu-item").filter({ hasText: T("发送更新", "Send update") }).click();
-  // The offer's answer joins the version sentence on the same status line.
+  // Only the answer to the offer still needs a line below the row.
+  const note = row.locator(".device-update-note");
+  await expect(note).toBeVisible();
   await expect(note).toContainText(T("已把更新发送给", "Sending the update to"));
-  const combinedHeight = await note.evaluate((el) => Math.round(el.getBoundingClientRect().height));
-  expect(combinedHeight, "the two link facts use two lines").toBeLessThan(30);
-  await page.screenshot({ path: `test-results/${LANGUAGE}/device-version-menu-1280x760.png` });
+  await expect(badge).toHaveText(T("旧版本", "Old version"));
+  const noteHeight = await note.evaluate((el) => Math.round(el.getBoundingClientRect().height));
+  expect(noteHeight, "the update answer wraps to more than one line").toBeLessThan(30);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/device-version-badge-1280x760.png` });
   expect(failures).toEqual([]);
 });
 
@@ -1638,5 +1756,628 @@ test("closing a conversation does not reopen it on the next poll", async ({ page
   // The page polls every 1.5s; the closed pane used to come back on that tick.
   await page.waitForTimeout(2200);
   await expect(page.locator(".chat-conversation")).toHaveCount(0);
+  expect(failures).toEqual([]);
+});
+
+/* ── Polish pass (1.4.x follow-up): the layout fixes below each carry the
+ * real-window measurement they exist to hold, at 1024×600 unless a case says
+ * otherwise.  They are the regression half of the audit's P1 list. */
+
+test("the AI tools save row rides the tab bar and stays on screen", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("AI 配置", "AI config"), exact: true }).click();
+  const save = page.locator(".ai-savebar").getByRole("button", { name: T("保存 AI 配置", "Save AI config") });
+  await expect(save).toBeVisible();
+  // It is not inside the scrolling column any more.
+  await expect(page.locator(".ai-page > .page-col").getByRole("button", { name: T("保存 AI 配置", "Save AI config") })).toHaveCount(0);
+  await expect(page.locator(".ai-page > .page-tabs .ai-savebar")).toBeVisible();
+  await page.screenshot({ path: `test-results/${LANGUAGE}/ai-tools-1024x600.png` });
+
+  const box = await page.evaluate(() => {
+    const r = (sel: string) => {
+      const el = document.querySelector(sel) as HTMLElement | null;
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { top: Math.round(b.top), bottom: Math.round(b.bottom), left: Math.round(b.left), right: Math.round(b.right) };
+    };
+    const col = document.querySelector(".ai-page > .page-col") as HTMLElement;
+    return {
+      savebar: r(".ai-savebar"),
+      footerTop: Math.round((document.querySelector(".bottom-status") as HTMLElement).getBoundingClientRect().top),
+      col: { scrollHeight: col.scrollHeight, clientHeight: col.clientHeight, scrollTop: col.scrollTop, bottom: Math.round(col.getBoundingClientRect().bottom) },
+    };
+  });
+  expect(box.savebar, "no save bar").not.toBeNull();
+  expect(box.savebar!.top).toBeGreaterThan(100);
+  expect(box.savebar!.bottom).toBeLessThan(box.footerTop);
+  // The form is longer than the window at 1024×600, which is why the button
+  // cannot live at its foot.
+  expect(box.col.scrollHeight).toBeGreaterThan(box.col.clientHeight);
+
+  // Ticking a tool says so where the save button is.
+  await page.getByRole("checkbox", { name: "Codex", exact: true }).check();
+  await expect(page.locator(".ai-savebar")).toContainText(T("有未保存的更改", "Unsaved changes"));
+  await expect(save).toBeVisible();
+  // Scrolling the form to its end does not take the button with it.
+  await page.evaluate(() => { (document.querySelector(".ai-page > .page-col") as HTMLElement).scrollTop = 9999; });
+  await page.waitForTimeout(250);
+  const after = await page.evaluate(() => {
+    const bar = document.querySelector(".ai-savebar")!.getBoundingClientRect();
+    const btn = [...document.querySelectorAll(".ai-savebar button")].find((b) => (b.textContent || "").includes("保存 AI 配置"))!.getBoundingClientRect();
+    return { barTop: Math.round(bar.top), btnTop: Math.round(btn.top), btnBottom: Math.round(btn.bottom), viewport: window.innerHeight };
+  });
+  expect(after.barTop).toBe(box.savebar!.top);
+  expect(after.btnBottom).toBeLessThan(after.viewport);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/ai-save-bar-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("the companion toolbar and tabs hold while the relay form scrolls", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("跨网手机伴侣", "Phone companion"), exact: true }).first().click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/companion-local-1024x600.png` });
+  const localGeometry = () => page.evaluate(() => {
+    const toolbar = document.querySelector(".companion-toolbar")!.getBoundingClientRect();
+    const tabs = document.querySelector(".companion-tabs")!.getBoundingClientRect();
+    const panel = document.querySelector(".companion-panel") as HTMLElement;
+    return {
+      toolbarTop: Math.round(toolbar.top),
+      toolbarBottom: Math.round(toolbar.bottom),
+      tabsTop: Math.round(tabs.top),
+      panelScrollTop: Math.round(panel.scrollTop),
+      panelScrollable: panel.scrollHeight > panel.clientHeight + 1,
+    };
+  });
+  // The local tab is a little taller than the window too at 1024×600; its
+  // 28px of scroll must not carry the toolbar or the tabs away either.
+  const localBefore = await localGeometry();
+  expect(localBefore.panelScrollable, "the local card does not scroll on its own").toBe(true);
+  await page.evaluate(() => { const p = document.querySelector(".companion-panel") as HTMLElement; p.scrollTop = p.scrollHeight; });
+  await page.waitForTimeout(250);
+  const localAfter = await localGeometry();
+  expect(localAfter.panelScrollTop).toBeGreaterThan(0);
+  expect(localAfter.toolbarTop).toBe(localBefore.toolbarTop);
+  expect(localAfter.tabsTop).toBe(localBefore.tabsTop);
+  expect(localAfter.toolbarBottom).toBeLessThan(560);
+  await page.evaluate(() => { const p = document.querySelector(".companion-panel") as HTMLElement; p.scrollTop = 0; });
+  await page.locator(".companion-tabs button").nth(1).click();
+  await expect(page.locator(".companion-card--remote")).toBeVisible();
+  const geometry = () => page.evaluate(() => {
+    const r = (sel: string) => {
+      const el = document.querySelector(sel) as HTMLElement | null;
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { top: Math.round(b.top), bottom: Math.round(b.bottom) };
+    };
+    const panel = document.querySelector(".companion-panel") as HTMLElement;
+    const content = document.querySelector(".content") as HTMLElement;
+    return {
+      toolbar: r(".companion-toolbar"),
+      tabs: r(".companion-tabs"),
+      panel: r(".companion-panel"),
+      panelScrollTop: Math.round(panel.scrollTop),
+      panelScrollable: panel.scrollHeight > panel.clientHeight + 1,
+      contentScrollable: content.scrollHeight > content.clientHeight + 1,
+      footerTop: Math.round((document.querySelector(".bottom-status") as HTMLElement).getBoundingClientRect().top),
+    };
+  });
+  const before = await geometry();
+  expect(before.contentScrollable, "the whole page still scrolls instead").toBe(false);
+  expect(before.panelScrollable, "the relay form does not scroll on its own").toBe(true);
+  await page.evaluate(() => { const p = document.querySelector(".companion-panel") as HTMLElement; p.scrollTop = p.scrollHeight; });
+  await page.waitForTimeout(250);
+  const after = await geometry();
+  expect(after.panelScrollTop).toBeGreaterThan(0);
+  expect(after.toolbar!.top, "the toolbar scrolled away").toBe(before.toolbar!.top);
+  expect(after.tabs!.top, "the tabs scrolled away").toBe(before.tabs!.top);
+  // Both the power button's bar and the switch are fully in the window.
+  expect(after.toolbar!.top).toBeGreaterThanOrEqual(100);
+  expect(after.toolbar!.bottom).toBeLessThanOrEqual(after.footerTop);
+  await expect(page.locator(".companion-tabs button").nth(1)).toBeVisible();
+  await page.screenshot({ path: `test-results/${LANGUAGE}/companion-remote-scrolled-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("the internet pairing header stays put while the peer list scrolls", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.locator(".sidebar").getByRole("button", { name: T("互联网同步", "Internet sync"), exact: true }).click();
+  await page.waitForTimeout(400);
+  const geometry = () => page.evaluate(() => {
+    const inner = document.querySelector(".internet-page-inner") as HTMLElement;
+    const head = document.querySelector(".internet-head") as HTMLElement;
+    const content = document.querySelector(".content") as HTMLElement;
+    return {
+      headTop: Math.round(head.getBoundingClientRect().top),
+      headBottom: Math.round(head.getBoundingClientRect().bottom),
+      innerTop: Math.round(inner.getBoundingClientRect().top),
+      innerScrollTop: Math.round(inner.scrollTop),
+      innerScrollable: inner.scrollHeight > inner.clientHeight + 1,
+      contentScrollable: content.scrollHeight > content.clientHeight + 1,
+    };
+  });
+  const before = await geometry();
+  expect(before.contentScrollable, "the whole page still scrolls instead").toBe(false);
+  expect(before.innerScrollable, "the peers below do not scroll").toBe(true);
+  await page.evaluate(() => { const inner = document.querySelector(".internet-page-inner") as HTMLElement; inner.scrollTop = inner.scrollHeight; });
+  await page.waitForTimeout(250);
+  const after = await geometry();
+  expect(after.innerScrollTop).toBeGreaterThan(0);
+  // Sticky against the scroll region, not carried off the top with the card.
+  expect(after.headTop, "the pairing header scrolled away").toBeGreaterThanOrEqual(after.innerTop - 2);
+  expect(after.headTop, "the header floats below a strip of scrolled content").toBeLessThanOrEqual(after.innerTop + 6);
+  expect(after.headBottom).toBeLessThan(560);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/internet-scrolled-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("the chat session bar shows full names, aligns its new-chat control and counts hidden chats", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("附近聊天", "Nearby Chat"), exact: true }).click();
+  await page.waitForTimeout(400);
+  const base = await page.evaluate(() => {
+    const strip = document.querySelector(".chat-session-strip") as HTMLElement;
+    const rows = [...document.querySelectorAll(".chat-session")] as HTMLElement[];
+    const summary = document.querySelector(".chat-bar-actions .chat-new-chat summary") as HTMLElement;
+    const first = rows[0].getBoundingClientRect();
+    // Pills share a row; the second *row* is the second distinct top edge.
+    const rowTops = [...new Set(rows.map((row) => Math.round(row.getBoundingClientRect().top)))].sort((a, b) => a - b);
+    const button = summary.getBoundingClientRect();
+    const names = [...document.querySelectorAll(".chat-session strong")].map((el) => {
+      const node = el as HTMLElement;
+      return { text: node.textContent?.trim(), client: node.clientWidth, scroll: node.scrollWidth, maxWidth: getComputedStyle(node).maxWidth };
+    });
+    return {
+      strip: { scrollHeight: strip.scrollHeight, clientHeight: strip.clientHeight, top: Math.round(strip.getBoundingClientRect().top), bottom: Math.round(strip.getBoundingClientRect().bottom) },
+      rows: rows.map((row) => { const b = row.getBoundingClientRect(); return { top: Math.round(b.top), bottom: Math.round(b.bottom) }; }),
+      button: { top: Math.round(button.top), bottom: Math.round(button.bottom), center: Math.round((button.top + button.bottom) / 2) },
+      firstCenter: Math.round((first.top + first.bottom) / 2),
+      secondRowTop: rowTops[1] ?? null,
+      lastRowBottom: Math.round(rows[rows.length - 1].getBoundingClientRect().bottom),
+      names,
+      toggle: document.querySelectorAll(".chat-session-toggle").length,
+      composerResize: getComputedStyle(document.querySelector(".chat-composer textarea")!).resize,
+    };
+  });
+  // Nothing hidden in the default four-session strip: two rows fit inside 84px.
+  expect(base.strip.scrollHeight, "the default strip still overflows its 84px window").toBeLessThanOrEqual(base.strip.clientHeight + 1);
+  expect(base.toggle, "an overflow control appeared when nothing overflows").toBe(0);
+  expect(base.lastRowBottom).toBeLessThanOrEqual(base.strip.bottom + 1);
+  // Names up to 320px, and the fixture's long name is not clipped at 190px.
+  expect(base.names.every((name) => name.maxWidth === "320px")).toBe(true);
+  expect(base.names.every((name) => name.scroll <= name.client + 1), "a session name is still clipped").toBe(true);
+  // 发起新对话 sits on the first row's line, not in the gap between two rows.
+  expect(Math.abs(base.button.center - base.firstCenter), "the new-chat button straddles two rows").toBeLessThanOrEqual(6);
+  expect(base.button.top).toBeGreaterThanOrEqual(base.rows[0].top - 2);
+  expect(base.button.bottom).toBeLessThanOrEqual(base.rows[0].bottom + 2);
+  expect(base.secondRowTop).not.toBeNull();
+  expect(base.button.bottom).toBeLessThanOrEqual(base.secondRowTop! + 1);
+  expect(base.composerResize, "the composer still shows its native resize grip").toBe("none");
+
+  // Seven conversations: the strip keeps two rows, says how many it hides, and
+  // unfolds them on demand.
+  const sessions = (fixtures.list_chat_sessions as { sessions: unknown[] }).sessions;
+  const many = [
+    ...sessions,
+    ...["设计部的 iMac（前台那台）", "家里的 Windows 台式机", "会议室公用电脑", "测试机（Linux）"].map((name, index) => ({
+      ...(sessions[0] as Record<string, unknown>), session_id: `cs-extra-${index}`, peer_name: name, unread: 0,
+    })),
+  ];
+  expect(failures).toEqual([]);
+  await open(page, 1024, 600, { list_chat_sessions: { ...(fixtures.list_chat_sessions as object), sessions: many } });
+  await page.getByRole("button", { name: T("附近聊天", "Nearby Chat"), exact: true }).click();
+  await page.waitForTimeout(500);
+  const toggle = page.locator(".chat-session-toggle");
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle).toContainText(/还有 \d+ 个会话/);
+  const hiddenCount = Number((await toggle.innerText()).match(/\d+/)?.[0] || 0);
+  expect(hiddenCount).toBeGreaterThan(0);
+  const collapsed = await page.evaluate(() => {
+    const strip = document.querySelector(".chat-session-strip") as HTMLElement;
+    const rows = [...document.querySelectorAll(".chat-session")] as HTMLElement[];
+    return { stripBottom: Math.round(strip.getBoundingClientRect().bottom), rowsBelow: rows.filter((row) => row.getBoundingClientRect().bottom > strip.getBoundingClientRect().bottom + 1).length };
+  });
+  expect(collapsed.rowsBelow).toBe(hiddenCount);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/chat-session-overflow-1024x600.png` });
+
+  await toggle.click();
+  await page.waitForTimeout(300);
+  await expect(page.locator(".chat-session-strip--expanded")).toHaveCount(1);
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(toggle).toHaveText(T("收起会话", "Collapse chats"));
+  const expanded = await page.evaluate(() => {
+    const strip = document.querySelector(".chat-session-strip") as HTMLElement;
+    const rows = [...document.querySelectorAll(".chat-session")] as HTMLElement[];
+    return { stripBottom: Math.round(strip.getBoundingClientRect().bottom), rowsOutside: rows.filter((row) => row.getBoundingClientRect().bottom > strip.getBoundingClientRect().bottom + 1).length };
+  });
+  expect(expanded.rowsOutside, "the expanded strip still hides rows").toBe(0);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/chat-session-expanded-1024x600.png` });
+  await toggle.click();
+  await page.waitForTimeout(250);
+  await expect(page.locator(".chat-session-strip--expanded")).toHaveCount(0);
+  await expect(toggle).toContainText(/还有 \d+ 个会话/);
+});
+
+test("the favourites pager is a fixed slim footer and the group row stays compact", async ({ page }) => {
+  const base = JSON.parse(JSON.stringify(fixtures.list_favorites)) as {
+    items: Array<Record<string, unknown>>; groups: string[];
+  };
+  const groups = ["工作", "私人", "临时", "客户项目资料（2026 年第三季度）", "常用命令与脚本", "服务器与账号", "学习笔记", "其他"];
+  const fav = {
+    ...base,
+    items: Array.from({ length: 35 }, (_, index) => ({ ...base.items[index % base.items.length], id: `fx-${index}`, position: index })),
+    groups,
+    group_counts: Object.fromEntries(groups.map((group, index) => [group, index === 0 ? 4 : index === 1 ? 1 : 0])),
+    total: 35,
+    library_total: 35,
+  };
+  const failures = await open(page, 1024, 600, { list_favorites: fav });
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  await page.waitForTimeout(300);
+  // The footer is the page's, outside the scrolling list.
+  await expect(page.locator(".favorites-list .pagination")).toHaveCount(0);
+  const pager = page.locator(".favorites-view > .page-col > .pagination");
+  await expect(pager).toBeVisible();
+  await expect(pager).toContainText("1–30 / 35");
+  const geometry = await page.evaluate(() => {
+    const box = (sel: string) => {
+      const el = document.querySelector(sel) as HTMLElement | null;
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height), left: Math.round(r.left), right: Math.round(r.right) };
+    };
+    const list = document.querySelector(".favorites-list") as HTMLElement;
+    return {
+      topbar: box(".favorites-topbar"),
+      list: { ...box(".favorites-list"), scrollHeight: list.scrollHeight, clientHeight: list.clientHeight },
+      pager: box(".favorites-view > .page-col > .pagination"),
+      footerTop: Math.round((document.querySelector(".bottom-status") as HTMLElement).getBoundingClientRect().top),
+      groupPills: [...document.querySelectorAll(".favorites-groupbar .group-line")].map((el) => Math.round(el.getBoundingClientRect().height)),
+      groupbar: box(".favorites-groupbar"),
+      docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    };
+  });
+  expect(geometry.pager, "no pager").not.toBeNull();
+  expect(geometry.pager!.height, "the pager is a thick panel again").toBeLessThanOrEqual(52);
+  expect(geometry.pager!.bottom).toBeLessThanOrEqual(geometry.footerTop);
+  expect(geometry.list.bottom, "the list runs under the pager").toBeLessThanOrEqual(geometry.pager!.top + 1);
+  // With eight groups the bar is two compact rows; the list keeps real height.
+  expect(Math.max(...geometry.groupPills), "a group pill is still 38px tall").toBeLessThanOrEqual(32);
+  expect(geometry.groupbar!.height, "the group bar is not bounded to two rows").toBeLessThanOrEqual(78);
+  expect(geometry.topbar!.height, "the toolbar eats the list again").toBeLessThanOrEqual(165);
+  expect(geometry.list.height, "the list is squeezed below two rows").toBeGreaterThanOrEqual(200);
+  expect(geometry.docOverflow).toBe(0);
+
+  // Scrolling the list to its last row does not move the footer.
+  await page.evaluate(() => { const list = document.querySelector(".favorites-list") as HTMLElement; list.scrollTop = list.scrollHeight; });
+  await page.waitForTimeout(200);
+  const pagerAfter = await page.evaluate(() => {
+    const r = (document.querySelector(".favorites-view > .page-col > .pagination") as HTMLElement).getBoundingClientRect();
+    return { top: Math.round(r.top), bottom: Math.round(r.bottom) };
+  });
+  expect(pagerAfter).toEqual({ top: geometry.pager!.top, bottom: geometry.pager!.bottom });
+  await page.screenshot({ path: `test-results/${LANGUAGE}/favorites-footer-1024x600.png` });
+  // The fixed footer is also the way to the second page.
+  await pager.getByRole("button", { name: T("收藏下一页", "Favorites next page"), exact: true }).click();
+  await expect(pager).toContainText("31–35 / 35");
+  await expect(pager.getByRole("button", { name: T("收藏下一页", "Favorites next page"), exact: true })).toBeDisabled();
+  await expect(pager.getByRole("button", { name: T("收藏上一页", "Favorites previous page"), exact: true })).toBeEnabled();
+
+  // One page: no footer at all.  Empty: no "0 / 0".
+  await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/favorites-1024x600.png` });
+  await expect(page.locator(".favorites-view .pagination")).toHaveCount(0);
+  await expect(page.locator(".favorites-list .favorite-row").first()).toBeVisible();
+  expect(failures).toEqual([]);
+  await open(page, 1024, 600, {
+    list_favorites: { items: [], total: 0, offset: 0, groups: [], group_counts: {}, library_total: 0, session_id: "s-1", seq: 42 },
+  });
+  await page.getByRole("button", { name: T("收藏库", "Favorites"), exact: true }).click();
+  await expect(page.locator(".favorites-list .empty")).toBeVisible();
+  await expect(page.locator(".favorites-view .pagination")).toHaveCount(0);
+  await expect(page.locator(".favorites-view")).not.toContainText("0 / 0");
+});
+
+test("an empty history shows no 0 / 0 pager", async ({ page }) => {
+  const failures = await open(page, 1024, 600, { preview_history_count: -1 });
+  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
+  await page.waitForTimeout(300);
+  await expect(page.locator(".history-list .empty")).toBeVisible();
+  await expect(page.locator(".history-frame > .pagination")).toHaveCount(0);
+  await expect(page.locator(".history-frame")).not.toContainText("0 / 0");
+  await page.screenshot({ path: `test-results/${LANGUAGE}/history-empty-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("a failed upload offers one retry, full-width guidance and a readable detail block", async ({ page }) => {
+  const transfers = JSON.parse(JSON.stringify(fixtures.list_transfers));
+  transfers.history.push({
+    id: "t-9", filename: "项目资料备份（最终版）.zip", size: 2147483648, direction: "up", status: "failed",
+    progress: 31, speed: 0, peer_id: "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30", timestamp: 1789300000,
+    path: "C:\\Users\\sukai\\Downloads\\ClipSync\\项目资料备份（最终版）.zip", reason: "对端在传输中断开",
+  });
+  const failures = await open(page, 1024, 600, { list_transfers: transfers });
+  await page.getByRole("button", { name: T("文件传输", "File transfers"), exact: true }).click();
+  await page.evaluate(() => { const body = document.querySelector(".transfers-body") as HTMLElement; body.scrollTop = body.scrollHeight; });
+  await page.waitForTimeout(300);
+  await expect(page.locator(".transfer-history-stats")).toContainText("共 4 条");
+  await expect(page.locator(".transfer-history-stats")).toContainText("2 成功");
+  await expect(page.locator(".transfer-history-stats")).toContainText("2 失败");
+
+  const failed = page.locator(".transfer-list--history .transfer-row").filter({ hasText: "项目资料备份" });
+  const geometry = await failed.evaluate((row) => {
+    const r = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { top: Math.round(b.top), bottom: Math.round(b.bottom), left: Math.round(b.left), right: Math.round(b.right), width: Math.round(b.width), height: Math.round(b.height) };
+    };
+    return {
+      row: r(row),
+      guidance: r(row.querySelector(".transfer-guidance")),
+      buttons: [...row.querySelectorAll("button")].map((b) => ({ text: (b.textContent || "").trim(), label: b.getAttribute("aria-label") })),
+    };
+  });
+  // One retry entry: the labelled one in the guidance.  No second retry icon.
+  expect(geometry.buttons.filter((b) => b.text === T("重新连接并重试", "Reconnect and retry"))).toHaveLength(1);
+  expect(geometry.buttons.filter((b) => b.label === T("重试传输", "Retry transfer"))).toHaveLength(0);
+  expect(geometry.guidance, "no guidance").not.toBeNull();
+  expect(geometry.guidance!.width, "the guidance is not full width").toBeGreaterThanOrEqual(geometry.row.width - 60);
+  expect(geometry.guidance!.height, "the guidance still wraps an orphan line").toBeLessThanOrEqual(26);
+  expect(geometry.row.height, "the failed row grew into a tower").toBeLessThanOrEqual(130);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/transfers-failed-guidance-1024x600.png` });
+
+  // 详情 is a full-width block under the row, not a 153px tower at its right edge.
+  const down = page.locator(".transfer-list--history .transfer-row").filter({ hasText: "installer.dmg" });
+  await down.getByRole("button", { name: T("详情", "Details") }).click();
+  await page.waitForTimeout(250);
+  const detail = await page.evaluate(() => {
+    const row = [...document.querySelectorAll(".transfer-list--history .transfer-row")].find((el) => (el.textContent || "").includes("installer.dmg"))!;
+    const box = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { top: Math.round(b.top), left: Math.round(b.left), width: Math.round(b.width), height: Math.round(b.height) };
+    };
+    const body = document.querySelector(".transfers-body") as HTMLElement;
+    return {
+      row: box(row),
+      detail: box(row.querySelector(".transfer-detail")),
+      bodyOverflow: body.scrollWidth - body.clientWidth,
+    };
+  });
+  expect(detail.detail, "no detail block").not.toBeNull();
+  expect(detail.detail!.width, "the detail block is squeezed into a column").toBeGreaterThanOrEqual(detail.row!.width - 60);
+  expect(detail.detail!.left).toBe(detail.row!.left);
+  expect(detail.row!.height).toBeLessThan(320);
+  expect(detail.bodyOverflow).toBe(0);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/transfers-failed-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("reconnect and retry waits for the peer link before asking for the retry", async ({ page }) => {
+  const transfers = JSON.parse(JSON.stringify(fixtures.list_transfers));
+  transfers.history.push({
+    id: "t-9", filename: "项目资料备份（最终版）.zip", size: 2147483648, direction: "up", status: "failed",
+    progress: 31, speed: 0, peer_id: "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30", timestamp: 1789300000,
+    path: "C:\\Users\\sukai\\Downloads\\ClipSync\\项目资料备份（最终版）.zip", reason: "对端在传输中断开",
+  });
+  const failures = await open(page, 1024, 600, { list_transfers: transfers });
+  // The reconnect answers when the dial is accepted, not when the link is up.
+  // Make the peer report offline for one poll after connect_device and online
+  // on the next, so a retry sent too early would be visible in the call order.
+  await page.evaluate(() => {
+    const tauri = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const real = tauri.invoke;
+    let polls = 0;
+    let dialled = false;
+    tauri.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
+      if (cmd === "connect_device") dialled = true;
+      const result = await real(cmd, args);
+      if (cmd === "list_devices" && dialled) {
+        polls += 1;
+        const pageResult = (result || {}) as { items?: Array<Record<string, unknown>> };
+        return {
+          ...pageResult,
+          items: (pageResult.items || []).map((row) => String(row.id) === "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30"
+            ? { ...row, connection_state: polls >= 2 ? "online" : "offline" } : row),
+        };
+      }
+      return result;
+    };
+  });
+  await page.getByRole("button", { name: T("文件传输", "File transfers"), exact: true }).click();
+  await page.evaluate(() => { const body = document.querySelector(".transfers-body") as HTMLElement; body.scrollTop = body.scrollHeight; });
+  await page.waitForTimeout(300);
+  const failed = page.locator(".transfer-list--history .transfer-row").filter({ hasText: "项目资料备份" });
+  await failed.getByRole("button", { name: T("重新连接并重试", "Reconnect and retry") }).click();
+  await expect.poll(() => page.evaluate(() => {
+    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }> }).__PREVIEW_CALLS__;
+    return calls.some((call) => call.cmd === "transfer_action" && call.args.action === "retry");
+  }), { timeout: 6000 }).toBe(true);
+  const order = await page.evaluate(() => {
+    const calls = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }> }).__PREVIEW_CALLS__;
+    const connect = calls.findIndex((call) => call.cmd === "connect_device");
+    const retry = calls.findIndex((call) => call.cmd === "transfer_action" && call.args.action === "retry");
+    const polls = calls.slice(connect + 1, retry).filter((call) => call.cmd === "list_devices").length;
+    return { connect, retry, polls, retryArgs: calls[retry]?.args };
+  });
+  expect(order.connect).toBeGreaterThanOrEqual(0);
+  expect(order.retry).toBeGreaterThan(order.connect);
+  expect(order.polls, "the retry was sent before the peer came up").toBeGreaterThanOrEqual(2);
+  expect(order.retryArgs).toMatchObject({ action: "retry", transferId: "t-9" });
+  expect(failures).toEqual([]);
+});
+
+test("the settings hint, folder picker and copy are fixed", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("设置", "Settings"), exact: true }).click();
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/settings-1024x600.png` });
+  await page.evaluate(() => {
+    const legend = [...document.querySelectorAll(".settings-section legend")].find((el) => (el.textContent || "").includes("启动与提示")) as HTMLElement | undefined;
+    legend?.scrollIntoView({ block: "center" });
+  });
+  await page.waitForTimeout(250);
+  const hintBox = await page.evaluate(() => {
+    const row = [...document.querySelectorAll(".setting--check")].find((el) => (el.textContent || "").includes("启用动画")) as HTMLElement;
+    const hint = row.querySelector(".setting-inline-note") as HTMLElement;
+    const label = hint.parentElement as HTMLElement;
+    const rowRect = row.getBoundingClientRect();
+    const hintRect = hint.getBoundingClientRect();
+    const labelRect = label.getBoundingClientRect();
+    return {
+      hintFromLeft: Math.round(hintRect.left - rowRect.left),
+      hintFromLabel: Math.round(hintRect.left - labelRect.left),
+      sameLine: Math.abs(Math.round(hintRect.top) - Math.round(labelRect.top)) < 8,
+      hintText: hint.textContent?.trim(),
+    };
+  });
+  // It used to start 335px from the row's left edge — in the middle of the row,
+  // detached from the label by the flex-grow on every span child.
+  expect(hintBox.hintText).toBe(T("选完立即生效", "Applies as soon as it is picked"));
+  expect(hintBox.hintFromLabel, "the hint is no longer beside its label").toBeLessThan(120);
+  expect(hintBox.hintFromLeft, "the hint drifted back to the middle of the row").toBeLessThan(160);
+  expect(hintBox.sameLine, "the hint fell under its label").toBe(true);
+
+  // The receive-folder picker shares the input's line instead of stretching
+  // across the field as a 510px strip.
+  await openSettingsCard(page, T("文件", "Files"));
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll(".setting")].find((el) => (el.textContent || "").includes("文件接收目录")) as HTMLElement;
+    row?.scrollIntoView({ block: "center" });
+  });
+  await page.waitForTimeout(250);
+  const picker = await page.evaluate(() => {
+    const row = [...document.querySelectorAll(".setting")].find((el) => (el.textContent || "").includes("文件接收目录")) as HTMLElement;
+    const input = row.querySelector("input:not([type=checkbox])") as HTMLElement;
+    const button = row.querySelector("button") as HTMLElement;
+    const card = row.closest(".settings-section") as HTMLElement;
+    const ir = input.getBoundingClientRect();
+    const br = button.getBoundingClientRect();
+    const cr = card.getBoundingClientRect();
+    return {
+      input: { left: Math.round(ir.left), right: Math.round(ir.right), top: Math.round(ir.top), width: Math.round(ir.width) },
+      button: { left: Math.round(br.left), right: Math.round(br.right), top: Math.round(br.top), width: Math.round(br.width), height: Math.round(br.height) },
+      cardRight: Math.round(cr.right),
+    };
+  });
+  expect(picker.button.width, "the folder button is stretched across the field again").toBeLessThanOrEqual(48);
+  expect(picker.button.left, "the folder button is below the input, not beside it").toBeGreaterThanOrEqual(picker.input.right + 2);
+  expect(Math.abs(picker.button.top - picker.input.top), "the picker is not on the input's line").toBeLessThanOrEqual(4);
+  expect(picker.button.right).toBeLessThanOrEqual(picker.cardRight);
+  await page.screenshot({ path: `test-results/${LANGUAGE}/settings-files-1024x600.png` });
+
+  // The internal word for the backend is gone from user-facing copy.
+  await openSettingsCard(page, T("网络与高级", "Network & advanced"));
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll(".setting")].find((el) => (el.textContent || "").includes("数据目录")) as HTMLElement;
+    row?.scrollIntoView({ block: "center" });
+  });
+  await page.waitForTimeout(250);
+  const advanced = page.locator("#settings-advanced");
+  await expect(advanced).not.toContainText("侧车");
+  await expect(advanced).toContainText(T("选好的目录会填进上面；能不能写入要等保存后系统试写一次才知道。", "The folder you pick is put in the field above; whether it is writable is only known after it is saved."));
+  expect(failures).toEqual([]);
+});
+
+test("a reconnecting device holds its connect button instead of offering a second dial", async ({ page }) => {
+  const failures = await open(page, 1024, 600);
+  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
+  const retrying = page.locator(".device-row").filter({ hasText: T("家里的台式机", "Home desktop") }).first();
+  await expect(retrying.locator(".channel").first()).toHaveText(T("连接中", "Connecting"));
+  const pending = retrying.getByRole("button", { name: T("正在连接…", "Connecting…"), exact: true });
+  await expect(pending).toBeVisible();
+  await expect(pending).toBeDisabled();
+  await expect(retrying.getByRole("button", { name: T("连接设备", "Connect device"), exact: true })).toHaveCount(0);
+  expect(failures).toEqual([]);
+});
+
+test("an old-version badge rides the state row and adds no sentence below", async ({ page }) => {
+  const devices = {
+    items: [{
+      id: "3a91f0c4-77b2-4d5e-8f01-6b2c9d4e7a30", name: "Kais-MacBook", note: T("客厅", "Living room"),
+      paired: true, connection_state: "online", pairing_status: "paired", pairing_code: null, sas: null,
+      version: "1.3.9", update_available: true, update_cached: false, update_fetchable: false,
+    }],
+  };
+  const failures = await open(page, 1024, 600, { list_devices: devices });
+  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
+  const row = page.locator(".device-row").filter({ hasText: "Kais-MacBook" }).first();
+  const badge = row.locator(".channel--version-old");
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveText(T("旧版本", "Old version"));
+  await expect(badge).toHaveAttribute("title", /Version mismatch|版本不一致/);
+  const geometry = await row.evaluate((el) => {
+    const box = (sel: string) => {
+      const node = el.querySelector(sel) as HTMLElement | null;
+      if (!node) return null;
+      const b = node.getBoundingClientRect();
+      return { top: Math.round(b.top), bottom: Math.round(b.bottom), center: Math.round((b.top + b.bottom) / 2) };
+    };
+    return {
+      channels: box(".device-channels"),
+      sync: box(".device-sync-group"),
+      badge: box(".channel--version-old"),
+      note: box(".device-version-note"),
+    };
+  });
+  expect(geometry.channels).not.toBeNull();
+  expect(geometry.sync).not.toBeNull();
+  expect(geometry.badge).not.toBeNull();
+  // The state chip, the badge and the sync switches are one line; the version
+  // mismatch no longer adds a sentence under the row.
+  expect(Math.abs(geometry.badge!.center - geometry.channels!.center), "the badge left the chip line").toBeLessThanOrEqual(2);
+  expect(Math.abs(geometry.sync!.center - geometry.channels!.center), "the sync switches left the state's line").toBeLessThanOrEqual(14);
+  expect(geometry.note, "the version sentence is still drawn below the row").toBeNull();
+  await page.screenshot({ path: `test-results/${LANGUAGE}/devices-version-badge-1024x600.png` });
+  expect(failures).toEqual([]);
+});
+
+test("a discovery switch that cannot be written goes back to the runtime's value", async ({ page }) => {
+  const failures = await open(page, 1024, 600, { set_discovery_enabled: null, set_discovery_visible: null });
+  await page.getByRole("button", { name: T("设置", "Settings"), exact: true }).click();
+  await openSettingsCard(page, T("局域网发现", "LAN discovery"));
+  const enabled = page.getByRole("checkbox", { name: T("启用局域网发现", "Enable LAN discovery"), exact: true });
+  await expect(enabled).toBeChecked();
+  // click(), not uncheck(): Playwright's uncheck() insists the box stay
+  // unchecked, and this one is meant to spring back.
+  await enabled.click();
+  await page.waitForTimeout(300);
+  // The write answered nothing, so the box returns to the value the runtime
+  // still holds instead of staying flipped.
+  await expect(enabled).toBeChecked();
+  const hidden = page.getByRole("checkbox", { name: T("隐藏本机", "Hide this device"), exact: true });
+  await expect(hidden).not.toBeChecked();
+  await hidden.click();
+  await page.waitForTimeout(300);
+  await expect(hidden).not.toBeChecked();
+  expect(failures).toEqual([]);
+});
+
+test("refreshing the internet card keeps a LAN-only device's delivery state", async ({ page }) => {
+  const devices = JSON.parse(JSON.stringify(fixtures.list_devices)) as { items: Array<Record<string, unknown>> };
+  devices.items.push({
+    id: "lan-only-1", name: "Lan Only", note: "", paired: true, connection_state: "online",
+    pairing_status: "paired", pairing_code: null, sas: null,
+  });
+  const failures = await open(page, 1024, 600, { list_devices: devices });
+  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
+  const lanRow = page.locator(".device-row").filter({ hasText: "Lan Only" }).first();
+  await expect(lanRow.locator(".channel--pending")).toContainText(T("待补发", "Waiting to resend"));
+  const before = await page.evaluate(() => (window as unknown as { __PREVIEW_CALLS__: unknown[] }).__PREVIEW_CALLS__.length);
+  await page.locator(".sidebar").getByRole("button", { name: T("互联网同步", "Internet sync"), exact: true }).click();
+  await page.waitForTimeout(600);
+  const calls = await page.evaluate((from) => {
+    const all = (window as unknown as { __PREVIEW_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }> }).__PREVIEW_CALLS__;
+    return all.slice(from).filter((call) => call.cmd === "relay_delivery_status").map((call) => String(call.args.peerId ?? ""));
+  }, before);
+  // The ledger is per peer and the queue is keyed by peer, not by route: a
+  // LAN-only device is as real a peer as an internet one, and forgetting it
+  // here dropped its 待补发 chip.
+  expect(calls, "the internet refresh forgot the LAN-only peer").toContain("lan-only-1");
+  await page.getByRole("button", { name: T("设备", "Devices"), exact: true }).click();
+  await expect(page.locator(".device-row").filter({ hasText: "Lan Only" }).first().locator(".channel--pending")).toBeVisible();
   expect(failures).toEqual([]);
 });

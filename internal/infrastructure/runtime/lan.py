@@ -1,6 +1,7 @@
 """Owned LAN discovery, two-sided pairing and clipboard sync without a GUI."""
 
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -105,7 +106,7 @@ from internal.transport.connection import (
     PortInUseError,
     TransportManager,
 )
-from internal.transport.discovery import Discovery
+from internal.transport.discovery import Discovery, get_all_local_addresses
 from internal.transport.endpoints import merge_endpoints, normalize_endpoints, parse_endpoint
 from internal.transport.ids import peer_id_hash
 from internal.transport.peer_id import expand_id_forms
@@ -954,19 +955,22 @@ class LanRuntime:
         self._restore_timed_pause()
         self._refresh(publish=False)
 
-    def _restore_timed_pause(self):
-        deadline = float(getattr(self.config, "timed_pause_until", 0.0) or 0.0)
-        if deadline <= time.time():
-            if deadline:
-                self.config.timed_pause_until = 0.0
-            return
-        self.sync.set_enabled(False)
+    def _arm_pause_resume(self, deadline: float) -> None:
+        """Wake at ``deadline`` and resume, unless something superseded it.
 
+        The deadline is re-read from config before resuming, so a manual
+        resume, a new pause or a settings save that cleared the field turns
+        this timer into a no-op.  Both the startup restore and the live
+        ``pause_sync_for`` path arm this same thread — previously only startup
+        did, so pausing from the desktop or tray never resumed by itself.
+        """
         def resume_when_due():
             delay = max(0.0, deadline - time.time())
             if self._stop_event.wait(delay):
                 return
             if float(getattr(self.config, "timed_pause_until", 0.0) or 0.0) != deadline:
+                return
+            if self.config.sync_enabled:
                 return
             self.resume_sync()
 
@@ -979,6 +983,25 @@ class LanRuntime:
             target=resume_when_due, daemon=True, name="clipsync-pause-resume"
         )
         self._pause_thread.start()
+
+    def _restore_timed_pause(self):
+        deadline = float(getattr(self.config, "timed_pause_until", 0.0) or 0.0)
+        if deadline <= time.time():
+            if deadline:
+                # The app was closed while paused and the deadline passed
+                # before this launch.  The pause was a timed one, so put sync
+                # back on instead of leaving it off until the user notices.
+                with config_lock:
+                    self.config.timed_pause_until = 0.0
+                    self.config.sync_enabled = True
+                self.sync.set_enabled(True)
+                try:
+                    self._save_config()
+                except Exception:
+                    logger.debug("Could not persist expired timed-pause resume", exc_info=True)
+            return
+        self.sync.set_enabled(False)
+        self._arm_pause_resume(deadline)
 
     def _restore_peers(self):
         # Hash aliases are identified only by the protocol hash, never by a
@@ -1226,6 +1249,38 @@ class LanRuntime:
         # in here, which is as long as the selection is big.
         return self._command(lambda: self._send_files(picked, device_id), blocking=True)
 
+    def _file_send_route(self, pid):
+        """Pick the send closure and chunk size for a file offer to *pid*.
+
+        A device that is both on the LAN and internet-paired gets the same
+        route policy chat already had: relay-safe chunk sizing and a LAN-first
+        closure that falls back to the relay.  Sending fixed to the LAN with
+        256 KiB chunks meant a link that dropped mid-transfer left the retry
+        path trying the dead LAN route with chunks the broker refuses.
+        """
+        if not pid:
+            return self.transport.broadcast, 0
+        connected = pid in (self.transport.get_connected_peers() or [])
+        reachable = self._peer_is_internet_reachable(pid)
+        if reachable:
+            chunk_size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
+            chunk_size = min(
+                chunk_size, max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE)
+            )
+            relay_send = lambda data, pid=pid: self._relay_publish_to_peer(data, pid)  # noqa: E731
+            if not connected:
+                return relay_send, chunk_size
+
+            def send(data, pid=pid, relay_send=relay_send):
+                if self.transport.send_to_peer(pid, data):
+                    return True
+                return relay_send(data)
+
+            return send, chunk_size
+        if connected:
+            return (lambda data, pid=pid: self.transport.send_to_peer(pid, data)), 0
+        raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+
     def _send_files(self, picked, device_id):
         """Start the send *picked* describes.  The caller holds the runtime.
 
@@ -1266,27 +1321,7 @@ class LanRuntime:
                 transfer_id = self._send_file_or_refuse(subject, self.transport.broadcast, **extra)
             else:
                 pid = self._resolve(device_id)
-                if pid in (self.transport.get_connected_peers() or []):
-                    # The LAN path: this build's chunk size and no relay pacing.
-                    send_fn = lambda data, pid=pid: self.transport.send_to_peer(pid, data)  # noqa: E731
-                    chunk_size = 0
-                elif self._peer_is_internet_reachable(pid):
-                    # Files to an internet-paired device cross the relay, cut to the
-                    # broker's size.  The protocol already supports this -- the
-                    # receiver slices by the `chunk_size` in the offer and its own
-                    # replies ride the route-aware closure -- but the transfers page
-                    # used to hide these devices (and this call raised NOT_CONNECTED
-                    # for them), so a user with only a code pairing had to send the
-                    # file as a chat attachment instead.
-                    send_fn = lambda data, pid=pid: self._relay_publish_to_peer(data, pid)  # noqa: E731
-                    chunk_size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
-                    # The chunk itself has to fit one relay message beside its
-                    # binary header; the same narrowing the chat chunk sender does.
-                    chunk_size = min(
-                        chunk_size, max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE)
-                    )
-                else:
-                    raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+                send_fn, chunk_size = self._file_send_route(pid)
                 send_kwargs = dict(extra)
                 if chunk_size:
                     # Only when the offer is cut for the relay: a fake/older
@@ -1369,12 +1404,12 @@ class LanRuntime:
                 origin = entry.get("origin_paths") or []
                 if origin:
                     return self._send_files(list(origin), peer_id)
-                send_fn = (
-                    (lambda data: self.transport.send_to_peer(peer_id, data))
-                    if peer_id
-                    else self.transport.broadcast
-                )
-                return self._send_file_or_refuse(entry["source_path"], send_fn)
+                # Use the same route policy as a fresh send: an
+                # internet-paired peer gets relay-safe chunks and a LAN→relay
+                # fallback, instead of always re-dialling the dead LAN route.
+                send_fn, chunk_size = self._file_send_route(peer_id)
+                send_kwargs = {"chunk_size": chunk_size} if chunk_size else {}
+                return self._send_file_or_refuse(entry["source_path"], send_fn, **send_kwargs)
             raise ApplicationError("INVALID_ARGUMENT", "Unknown transfer action")
 
         # Blocking: a retry re-archives its selection, and that is the slow half
@@ -3925,11 +3960,11 @@ class LanRuntime:
                 # belong to sends that actually took the relay; the LAN path
                 # reports delivery the way it always did, by succeeding.
                 return True
-            sent = self._relay_publish_to_peer(data, peer_id)
-            if sent:
-                # Only a relayed send needs a receipt to call itself delivered.
-                self._note_chat_sent(peer_id, self._decode_frame(data))
-            return sent
+            # `_relay_publish_to_peer` arms the receipt row for chat frames
+            # itself.  Arming it a second time here produced two `sent`
+            # events per frame; an ACK landing between them was overwritten
+            # back to `sent`, then timed out into a false 未送达.
+            return self._relay_publish_to_peer(data, peer_id)
 
         if self._peer_is_internet_reachable(peer_id):
             # A peer that *can* be reached over the relay is chunked relay-safe
@@ -6703,6 +6738,34 @@ class LanRuntime:
 
         return self._command(run)
 
+    def _address_is_this_device(self, address) -> bool:
+        """Whether typing *address* would make this machine dial itself.
+
+        Loopback, ``localhost`` and any address this host currently owns are
+        all self-dials.  A manual connect to one used to be accepted, putting
+        this device into its own peer list and starting a pairing with itself.
+        """
+        host = str(address or "").strip().strip("[]")
+        if not host:
+            return False
+        host = host.split("%", 1)[0]
+        if host.lower() in {"localhost", "localhost.localdomain", "ip6-localhost"}:
+            return True
+        try:
+            candidate = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if candidate.is_loopback or candidate.is_unspecified:
+            return True
+        try:
+            own = {
+                ipaddress.ip_address(str(value).split("%", 1)[0])
+                for value in get_all_local_addresses()
+            }
+        except Exception:
+            own = set()
+        return candidate in own
+
     def manual_connect(self, address: str, port: int):
         """Dial an address the user typed, without mDNS.
 
@@ -6737,6 +6800,10 @@ class LanRuntime:
             address = endpoint.host
         elif ":" in address:
             raise ApplicationError("INVALID_ARGUMENT", "Put the port in its own field")
+        if self._address_is_this_device(address):
+            raise ApplicationError(
+                "INVALID_ARGUMENT", "That address belongs to this device itself"
+            )
 
         before = set(self.transport.get_connected_peers() or ())
         dial_id = f"manual-{uuid.uuid4().hex[:12]}"
@@ -8001,6 +8068,29 @@ class LanRuntime:
             return self.transport.send_pairing_to_peer(pid, data)
         return self.transport.send_to_peer(pid, data)
 
+    def _release_after_unpair(self, pid):
+        """Drop the link and reconnect timers, without holding the peer out.
+
+        ``hold_peer`` refuses inbound connections as well as auto-reconnects,
+        which is why a hold on both ends made re-pairing impossible from either
+        side.  ``disconnect_peer(..., reject=False)`` stops this connection and
+        cancels the timers; an explicit pairing request can then arrive
+        immediately, and trust is still gated by the unpaired state.
+        """
+        disconnect = getattr(self.transport, "disconnect_peer", None)
+        if callable(disconnect):
+            try:
+                disconnect(pid, False)
+            except Exception:
+                logger.debug("Could not disconnect unpaired peer", exc_info=True)
+            return
+        forget = getattr(self.transport, "forget_peer", None)
+        if callable(forget):
+            try:
+                forget(pid)
+            except Exception:
+                logger.debug("Could not forget unpaired peer", exc_info=True)
+
     def reject_pairing(self, device_id):
         return self._command(self._end_pairing, device_id, False)
 
@@ -8026,19 +8116,14 @@ class LanRuntime:
             notice_sent = self._send_pairing(pid, kind)
         finally:
             if unpair:
-                # A deliberate break installs a *temporary* hold, not the
-                # permanent blacklist: the peer still has to be able to come back
-                # and re-pair, and a permanent inbound refusal on both sides at
-                # once is what made "pair again" impossible from the side that
-                # ended it (only this machine's own dial lifted the blacklist, and
-                # the peer's fresh request arrives inbound).  The hold keeps a
-                # reconnect loop from immediately re-offering the shared code
-                # while the two ends are still tearing the pairing down.
-                hold = getattr(self.transport, "hold_peer", None)
-                if hold is not None:
-                    hold(pid, self.UNPAIR_HOLD_SECONDS)
-                else:
-                    self.transport.forget_peer(pid)
+                # A declared break ends the link on both routes, but it must
+                # not put a hold on both ends: each side used to hold the other
+                # for 180 seconds, so clicking 配对 again on either machine was
+                # refused with no explanation until the timer expired.  Drop the
+                # connection and its reconnect timers; the unpaired state is
+                # what refuses trust, and an explicit pairing request from
+                # either side can arrive immediately.
+                self._release_after_unpair(pid)
                 # ...and a deliberate break is a break on both routes.  The
                 # dialog behind this button says the device will no longer sync
                 # and needs pairing again on both sides; a device that kept its
@@ -8214,6 +8299,7 @@ class LanRuntime:
             self.config.sync_enabled = False
         self.sync.set_enabled(False)
         self._save_config()
+        self._arm_pause_resume(deadline)
         self._publish("sync.state.changed", {"sync_state": self.sync_state, "until": deadline})
         return {"enabled": False, "until": deadline}
 
@@ -8874,12 +8960,13 @@ class LanRuntime:
             self.ai_config.handle_message(kind, getattr(msg, "_raw_payload", {}), pid)
             return
         if kind in FAVORITES_SYNC_MSG_TYPES:
-            # A favourites union exchange.  Paired-only, and LAN-only in v1:
-            # nothing sends one over the relay (see
-            # ``codec.FAVORITES_SYNC_MSG_TYPES``), so a relayed frame is
-            # dropped even from an internet-reachable peer rather than handing
-            # the user's library to the public channel's trust model.
-            if trusted and not via_relay:
+            # A favourites union exchange, for a paired device on either route.
+            # The LAN side is pinned by the TLS certificate; a relayed frame is
+            # bound to a channel derived from the netpair secret, and `trusted`
+            # above is exactly that reachability.  Pairing is the permission:
+            # the receiver merges directly and answers with its own snapshot,
+            # with no second accept prompt for a device already synced.
+            if trusted:
                 self._handle_favorites_sync_frame(
                     kind, getattr(msg, "_raw_payload", {}) or {}, pid
                 )
@@ -9004,22 +9091,16 @@ class LanRuntime:
                     with self._lock:
                         self._deferred.pop(pid, None)
             if kind == "pairing_unpair":
-                # Only a declared break holds the peer off.  ``pairing_reject``
-                # is the peer turning down one prompt, and a permanent
-                # blacklist for it is what made a single "no" stick from both
-                # ends at once.  The hold is temporary for the same reason the
-                # local unpair's is: the peer must be able to re-pair, and only
-                # one side's dial may not be needed to make that possible.
+                # The peer declared the break.  Drop the link and its reconnect
+                # timers without holding the peer: a hold on this side as well
+                # as on the declaring side left both ends refusing each other's
+                # next 配对 request for the whole hold window.
                 with self._lock:
                     # The pairing this prompt was about no longer exists; a
                     # "trust again" answered afterwards used to revive it.
                     self._pending_certs.pop(pid, None)
                     self._cert_alert_seen.pop(pid, None)
-                hold = getattr(self.transport, "hold_peer", None)
-                if hold is not None:
-                    hold(pid, self.UNPAIR_HOLD_SECONDS)
-                else:
-                    self.transport.forget_peer(pid)
+                self._release_after_unpair(pid)
                 # The peer declared the break, and it ends the same trust this
                 # side ends with its own 撤销信任 — the code pairing included,
                 # which the peer's side of this frame has just dropped too.
@@ -9243,21 +9324,26 @@ class LanRuntime:
         if not isinstance(device_id, str) or not 0 < len(device_id) <= 128:
             raise ApplicationError("INVALID_ARGUMENT", "Invalid device id")
         pid = self._resolve(device_id)
-        if pid not in {peer.device_id for peer in self.pairing.get_known_peers()}:
+        internet_paired = self._peer_is_internet_reachable(pid)
+        known = pid in {peer.device_id for peer in self.pairing.get_known_peers()}
+        # An internet-paired peer lives on the relay route, not in the LAN
+        # pairing repository; the netpair secret is its proof of a completed
+        # pairing.  Requiring the LAN row here made the favourites button on a
+        # relay-only device fail with NOT_FOUND/NOT_PAIRED even though the
+        # devices page offered it as paired.
+        if not known and not internet_paired:
             raise ApplicationError("NOT_FOUND", "Device not found")
-        if not self.pairing.is_peer_paired(pid):
+        if not (self.pairing.is_peer_paired(pid) or internet_paired):
             raise ApplicationError("NOT_PAIRED", "Device is not paired")
-        try:
-            connected = set(self.transport.get_connected_peers() or ())
-        except Exception:
-            logger.debug("Favorites sync: connected peers unavailable", exc_info=True)
-            connected = set()
-        if pid not in connected:
-            raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+        page_bytes = self._favorites_page_budget(pid)
         try:
             groups, favorites = favorites_sync.build_snapshot(self.favorites_repository)
             payloads = favorites_sync.split_snapshot(
-                uuid.uuid4().hex, groups, favorites, reply=False
+                uuid.uuid4().hex,
+                groups,
+                favorites,
+                reply=False,
+                page_max_bytes=page_bytes,
             )
         except favorites_sync.SyncValidationError as exc:
             # The click cannot be fulfilled, and the reason is the library's
@@ -9275,7 +9361,7 @@ class LanRuntime:
             "skipped": 0,
             "done": False,
             "created": time.monotonic(),
-            "deadline": time.monotonic() + self.FAVORITES_SYNC_TIMEOUT,
+            "deadline": self._favorites_sync_deadline(page_bytes, favorites),
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record
@@ -9299,17 +9385,79 @@ class LanRuntime:
             "skipped": int(record["skipped"]),
         }
 
+    def _favorites_sync_deadline(self, page_bytes, favorites) -> float:
+        """When an exchange must be swept; relay sends pay for their own time.
+
+        A relay-fed snapshot is paced by ``relay_max_bytes_per_second`` (64 KiB/s
+        by default).  A large library therefore spends most of its exchange
+        waiting on the broker, and a fixed 60s deadline swept the outbound
+        record before the peer's reply could be matched.  The estimate covers
+        that pacing, with the historical window still there for LAN.
+        """
+        timeout = self.FAVORITES_SYNC_TIMEOUT
+        if page_bytes < favorites_sync.PAGE_MAX_BYTES:
+            try:
+                rate = max(1, int(getattr(self.config, "relay_max_bytes_per_second", 0)))
+                timeout += int(favorites_sync.snapshot_bytes(favorites) / rate) + 5
+            except Exception:
+                logger.debug("Favorites sync: relay deadline estimate failed", exc_info=True)
+        return time.monotonic() + timeout
+
+    def _favorites_page_budget(self, pid) -> int:
+        """Largest favourites page the reachable route to *pid* can carry.
+
+        LAN frames have room for the historical 180 KiB pages; a relay message
+        does not (the default broker ceiling is 64 KiB), so a relayed page is
+        cut to fit one message.  A device reachable both ways gets the relay
+        budget, because the send closure falls back to the relay when the LAN
+        link drops mid-exchange.
+        """
+        try:
+            connected = pid in (self.transport.get_connected_peers() or ())
+        except Exception:
+            logger.debug("Favorites sync: connected peers unavailable", exc_info=True)
+            connected = False
+        relay_ready = False
+        if (
+            self.config.internet_sync_enabled
+            and self.relay is not None
+            and self._peer_is_internet_reachable(pid)
+        ):
+            try:
+                relay_ready = self.relay_state() == "online"
+            except Exception:
+                relay_ready = False
+        if not connected and not relay_ready:
+            raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+        if connected and not relay_ready:
+            return favorites_sync.PAGE_MAX_BYTES
+        budget = max(4096, self._relay_frame_limit() - 8192)
+        return min(favorites_sync.PAGE_MAX_BYTES, budget)
+
     def _send_favorites_frame(self, pid, payload) -> bool:
-        """Encode and hand one favourites frame to the transport."""
+        """Encode and hand one favourites frame to the reachable route.
+
+        LAN first, then the relay for an internet-paired device.  Both routes
+        are already trust-gated by the pairing: the LAN certificate is pinned
+        and the relay channel derives from the netpair secret, so a successful
+        pairing is the permission — no extra per-sync confirmation is asked.
+        """
         try:
             frame = encode_frame(payload, source_device=self.config.device_id)
         except Exception:
             logger.debug("Favorites sync: could not encode a frame", exc_info=True)
             return False
         try:
-            return bool(self.transport.send_to_peer(pid, frame))
+            if self.transport.send_to_peer(pid, frame):
+                return True
         except Exception:
-            logger.debug("Favorites sync: send to %s failed", str(pid)[:12], exc_info=True)
+            logger.debug("Favorites sync: LAN send to %s failed", str(pid)[:12], exc_info=True)
+        if not self._peer_is_internet_reachable(pid):
+            return False
+        try:
+            return bool(self._relay_publish_to_peer(frame, pid))
+        except Exception:
+            logger.debug("Favorites sync: relay send to %s failed", str(pid)[:12], exc_info=True)
             return False
 
     def _handle_favorites_sync_frame(self, kind, payload, pid):
@@ -9406,6 +9554,11 @@ class LanRuntime:
         if record["peer_id"] != pid or record["parts"] != parts:
             self._send_favorites_ack(pid, payload, error="sync_mismatch")
             return
+        # Each page arriving proves the exchange is alive; a big relay-fed
+        # snapshot can take minutes, so the idle window restarts per page.
+        record["deadline"] = max(
+            record["deadline"], time.monotonic() + self.FAVORITES_SYNC_TIMEOUT
+        )
         previous = record["seen"].get(part)
         if previous is not None:
             # A retransmitted page is acked again, never merged twice.
@@ -9504,10 +9657,19 @@ class LanRuntime:
     def _send_favorites_reply(self, pid):
         """Answer a peer's snapshot with this machine's own, marked as a reply."""
         try:
+            page_bytes = self._favorites_page_budget(pid)
+        except ApplicationError:
+            logger.debug("Favorites sync: no route for reply to %s", str(pid)[:12])
+            return
+        try:
             groups, favorites = favorites_sync.build_snapshot(self.favorites_repository)
             sync_id = uuid.uuid4().hex
             payloads = favorites_sync.split_snapshot(
-                sync_id, groups, favorites, reply=True
+                sync_id,
+                groups,
+                favorites,
+                reply=True,
+                page_max_bytes=page_bytes,
             )
         except favorites_sync.SyncValidationError as exc:
             logger.warning(
@@ -9530,7 +9692,7 @@ class LanRuntime:
             "skipped": 0,
             "done": False,
             "created": now,
-            "deadline": now + self.FAVORITES_SYNC_TIMEOUT,
+            "deadline": self._favorites_sync_deadline(page_bytes, favorites),
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record

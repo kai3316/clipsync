@@ -320,7 +320,10 @@ describe("transfer controls", () => {
     const view = mount(TransfersView);
     try {
       await flushPromises();
-      expect(view.get(".transfer-list--active button.danger-outline").attributes("disabled")).toBeDefined();
+      // Neither list has a row, so the running card itself is not drawn: one
+      // empty state for the page, not two stacked ones.  There is no cancel-all
+      // control to press, which is the point of the case.
+      expect(view.find(".transfer-list--active").exists()).toBe(false);
       expect(bridge.cancelAllTransfers).not.toHaveBeenCalled();
     } finally { view.unmount(); }
   });

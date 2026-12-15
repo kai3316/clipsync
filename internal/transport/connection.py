@@ -979,6 +979,45 @@ class TransportManager:
         except Exception:
             logger.warning("on_connect_failed callback failed", exc_info=True)
 
+    def _commit_pairing_exchange(
+        self,
+        peer_id: str,
+        exchange,
+        *,
+        auto_pair: bool,
+        proved: bool,
+    ) -> None:
+        """Publish the pairing transcript of the connection that actually won.
+
+        Both ends can dial at once and build two connections.  Writing the
+        pairing context (and generating the shared code) while each handshake
+        was still in flight let the connection that *lost* the tiebreaker
+        overwrite the winner's transcript: the two screens then showed
+        different codes/SAS for the same pairing.  This is called only after
+        the tiebreaker has kept this connection.
+        """
+        if not peer_id or exchange is None:
+            return
+        try:
+            self._pairing_mgr.set_pairing_context(
+                peer_id, pairing_transcript(exchange)
+            )
+            self._pairing_mgr.set_pairing_code_context(
+                peer_id, pairing_code_transcript(exchange)
+            )
+        except Exception:
+            logger.debug("Could not commit pairing context", exc_info=True)
+            return
+        if not auto_pair or not proved:
+            return
+        try:
+            self._pairing_mgr.generate_shared_pairing_code(peer_id)
+            # No part of the code in the log: logs are exportable and travel
+            # to the peer.
+            logger.info("Pairing code ready for %s — verify on both devices", peer_id[:12])
+        except Exception as exc:
+            logger.debug("Could not generate shared pairing code: %s", exc)
+
     def set_on_crypto_mismatch(self, callback: Callable):
         """Set a callback fired when a connected peer's app-layer key does not work.
 
@@ -1708,6 +1747,10 @@ class TransportManager:
         API compatibility; discovery, wake recovery and reconnect timers pass
         False so their background dials cannot lift a manual-disconnect hold.
         """
+        if peer_id == self._device_id:
+            logger.warning("[%s] refusing to connect this device to itself", peer_name)
+            self._notify_connect_failed(peer_name, peer_id, "self")
+            return
         with self._lock:
             if not self._running:
                 return
@@ -1976,6 +2019,19 @@ class TransportManager:
                 except Exception:
                     pass
 
+                if real_peer_id and real_peer_id == self._device_id:
+                    # The identity frame is the truth; a temporary manual-* id
+                    # or a hashed sighting cannot be screened before this point.
+                    # A dial back to ourselves must never become a peer row, a
+                    # pairing request or a reconnect loop.
+                    logger.warning(
+                        "[%s] the dialled peer is this device itself — refusing the connection",
+                        peer_name,
+                    )
+                    self._notify_connect_failed(peer_name, peer_id, "self")
+                    ssl_sock.close()
+                    return
+
                 if server_device_name:
                     # What the peer calls itself now, which is the name it
                     # is listed under here — the label this dial carried was
@@ -1995,22 +2051,9 @@ class TransportManager:
                     paired,
                     peer_id[:12],
                 )
-                context = pairing_transcript(exchange)
-                self._pairing_mgr.set_pairing_context(real_peer_id, context)
-                self._pairing_mgr.set_pairing_code_context(
-                    real_peer_id, pairing_code_transcript(exchange)
-                )
-                if not paired and not no_auto_pairing and exchange["proved"]:
-                    try:
-                        self._pairing_mgr.generate_shared_pairing_code(real_peer_id)
-                        # No part of the code in the log: logs are exportable
-                        # and travel to the peer.
-                        logger.info(
-                            "[%s] pairing code ready — verify on both devices",
-                            peer_name,
-                        )
-                    except Exception as e:
-                        logger.debug("Could not generate shared pairing code: %s", e)
+                # The pairing transcript is committed after the tiebreaker
+                # below, and only if this connection is the one that survives;
+                # see `_commit_pairing_exchange`.
 
                 # Resolve peer fingerprint for app-layer encryption
                 peer_fp = (
@@ -2180,6 +2223,16 @@ class TransportManager:
                     to_stop.append(conn)
                 for c in to_stop:
                     c.stop()
+
+                with self._lock:
+                    kept = self._peers.get(real_peer_id) is conn
+                if kept:
+                    self._commit_pairing_exchange(
+                        real_peer_id,
+                        exchange,
+                        auto_pair=not paired and not no_auto_pairing,
+                        proved=bool(exchange.get("proved")),
+                    )
 
                 # Success ends the outage: clear the backoff, the failure
                 # streak and any stale cert-pin block for both the hashed and
@@ -3466,6 +3519,12 @@ class TransportManager:
                 )
                 # Refuse connections from peers the user has explicitly
                 # rejected or forgotten.
+                if peer_id and peer_id == self._device_id:
+                    logger.warning(
+                        "incoming connection carrying this device's own identity — refusing"
+                    )
+                    ssl_sock.close()
+                    return
                 if peer_id and peer_id in self._rejected_peer_ids:
                     logger.warning(
                         "[%s] incoming connection from a peer this device removed — refusing; "
@@ -3491,23 +3550,10 @@ class TransportManager:
                     peer_name,
                     peer_cert_pem,
                 )
-                context = pairing_transcript(exchange)
-                self._pairing_mgr.set_pairing_context(peer_id, context)
-                self._pairing_mgr.set_pairing_code_context(
-                    peer_id, pairing_code_transcript(exchange)
-                )
-                if not paired and peer_id and not peer_no_auto_pairing and proved:
-                    try:
-                        self._pairing_mgr.generate_shared_pairing_code(peer_id)
-                        # The code itself (even a prefix) stays out of the log:
-                        # logs are exportable and travel to the peer.
-                        logger.info(
-                            "[%s] pairing code ready — verify on both devices",
-                            peer_name or peer_id,
-                        )
-                    except Exception as e:
-                        logger.debug("Could not generate shared pairing code: %s", e)
-                elif not paired and peer_id:
+                # Transcript + shared code are committed after the tiebreaker
+                # keeps this connection (`_commit_pairing_exchange`), so a
+                # losing handshake cannot replace the winner's pairing code.
+                if not paired and peer_id and (peer_no_auto_pairing or not proved):
                     # No code when the dialer declined auto-pairing or the
                     # application-layer identity did not prove key possession.
                     logger.info(
@@ -3687,6 +3733,17 @@ class TransportManager:
                 to_stop.append(conn)
             for c in to_stop:
                 c.stop()
+
+            if peer_id and exchange is not None:
+                with self._lock:
+                    kept = self._peers.get(peer_id) is conn
+                if kept:
+                    self._commit_pairing_exchange(
+                        peer_id,
+                        exchange,
+                        auto_pair=not paired and not peer_no_auto_pairing,
+                        proved=bool(proved),
+                    )
 
             logger.info(
                 "Accepted connection from %s:%d [%s]",

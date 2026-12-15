@@ -125,7 +125,8 @@ def test_a_requeued_send_survives_a_restart_with_its_budget_and_backoff(tmp_path
 
     persisted = dict(rig.queue.items("peer"))["m1"]
     assert persisted["next_retry_at"] == first_attempt_at + RETRY_INTERVAL
-    assert rig.unit.status()["items"][0]["retries"] == 1
+    # The broker accepted the publish; the missing ACK is not charged.
+    assert rig.unit.status()["items"][0]["retries"] == 0
 
     reopened_published = []
     reopened = RelayDelivery(
@@ -140,7 +141,7 @@ def test_a_requeued_send_survives_a_restart_with_its_budget_and_backoff(tmp_path
     row = reopened.status()["items"][0]
     assert row["content_hash"] == "hash-1"
     assert row["preview"] == "hello"
-    assert row["retries"] == 1
+    assert row["retries"] == 0
     restored = dict(reopened.queue.items("peer"))["m1"]
     assert restored["next_retry_at"] == persisted["next_retry_at"]
 
@@ -152,7 +153,7 @@ def test_a_requeued_send_survives_a_restart_with_its_budget_and_backoff(tmp_path
     assert reopened_published == [("peer", b"frame-bytes")]
     assert statuses(reopened) == ["sent"]
     assert reopened.status()["pending"] == 1
-    assert reopened.status()["items"][0]["retries"] == 2
+    assert reopened.status()["items"][0]["retries"] == 1
 
 
 def test_a_row_expiring_before_publication_is_failed_not_reported_delivered(tmp_path):
@@ -186,29 +187,47 @@ def test_a_chat_send_without_a_frame_still_fails_at_the_window(tmp_path):
     assert [event[2] for event in rig.events] == ["sent", "failed"]
 
 
-def test_a_peer_that_never_acks_fails_after_the_retry_budget(tmp_path):
+def test_a_peer_that_never_acks_stays_queued_instead_of_burning_the_budget(tmp_path):
+    """A sleeping peer is not a failed send.
+
+    The broker accepted every publish; the acknowledgement is what is missing.
+    Those attempts used to consume the five-retry budget, so after about four
+    minutes the durable queue dropped a clip and reported 未送达 — even though
+    the queue itself is kept for days and the UI promises 待补发 until the peer
+    returns.
+    """
     rig = delivery_rig(tmp_path)  # publish succeeds, but no ack ever arrives
     assert rig.unit.send_clipboard("peer", "m1", "hash-1", "hello", b"frame") == "sent"
     assert len(rig.published) == 1
 
-    # The first publish already spent attempt one; MAX_RETRIES is the total
-    # attempt budget, including that initial send.
-    for _ in range(MAX_RETRIES - 1):
+    for _ in range(MAX_RETRIES + 1):
         rig.clock.advance(ACK_WINDOW + 1)
         rig.unit.scan()
         assert statuses(rig.unit) == ["queued"]
         rig.unit.retry_peer("peer")
         assert statuses(rig.unit) == ["sent"]
 
-    rig.clock.advance(ACK_WINDOW + 1)
-    rig.unit.scan()
+    assert rig.unit.status()["pending"] == 1
+    assert rig.queue.has("peer", "m1")
+    assert rig.queue.maybe_row("peer", "m1")["retries"] <= 1
+    assert "failed" not in [event[2] for event in rig.events]
+    assert len(rig.published) == MAX_RETRIES + 2
 
-    assert statuses(rig.unit) == ["failed"]
-    assert rig.unit.status()["pending"] == 0
-    assert not rig.queue.has("peer", "m1")
-    assert len(rig.published) == MAX_RETRIES
-    # The transition into "failed" is reported once, not on every sweep after.
-    assert [event[2] for event in rig.events].count("failed") == 1
+
+def test_per_peer_status_lists_every_pending_row_beyond_the_display_cap(tmp_path):
+    """The window folds its pending count from these items.
+
+    Sharing the 20-row display cap with the global list left older queued ids
+    out of the fold: when they later settled, the count could not find them
+    and drifted until the next reload.
+    """
+    rig = delivery_rig(tmp_path, available=False)
+    for index in range(25):
+        rig.unit.enqueue("peer", f"m{index:02d}", f"hash-{index}", "", b"frame")
+    answer = rig.unit.status("peer")
+    assert answer["pending"] == 25
+    assert len(answer["items"]) == 25
+    assert {row["msg_id"] for row in answer["items"]} == {f"m{index:02d}" for index in range(25)}
 
 
 def test_an_acked_send_is_not_requeued(tmp_path):

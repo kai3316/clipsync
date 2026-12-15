@@ -1166,14 +1166,28 @@ defineExpose({ enter, saveIfDirty });
                in one scroll, so the peer's list — the half the page exists for,
                since it is the one with 拉取 on it — sat below everything this
                machine has. -->
-          <div class="page-tabs" role="tablist" :aria-label="t('AI 配置分区')">
-            <button v-for="section in aiSections" :key="section.id" type="button" role="tab"
-              :id="`ai-tab-${section.id}`" :data-tab-id="section.id"
-              :aria-selected="aiTab === section.id" :aria-controls="`ai-panel-${section.id}`"
-              :tabindex="aiTab === section.id ? 0 : -1"
-              :class="{ 'page-tab--active': aiTab === section.id }"
-              @click="aiTab = section.id"
-              @keydown="tabKeydown($event, AI_SECTIONS, aiTab, (id) => { aiTab = id as AiSection })">{{ section.label }}</button>
+          <div class="page-tabs ai-topbar">
+            <div class="ai-tabs" role="tablist" :aria-label="t('AI 配置分区')">
+              <button v-for="section in aiSections" :key="section.id" type="button" role="tab"
+                :id="`ai-tab-${section.id}`" :data-tab-id="section.id"
+                :aria-selected="aiTab === section.id" :aria-controls="`ai-panel-${section.id}`"
+                :tabindex="aiTab === section.id ? 0 : -1"
+                :class="{ 'page-tab--active': aiTab === section.id }"
+                @click="aiTab = section.id"
+                @keydown="tabKeydown($event, AI_SECTIONS, aiTab, (id) => { aiTab = id as AiSection })">{{ section.label }}</button>
+            </div>
+            <!-- The tools form's save button and its saved/dirty word live in
+                 this bar, outside the scrolling column: at 1024×600 the form is
+                 taller than the window, so the button at its foot was below the
+                 fold and a reader could tick a tool, see no way to save, and
+                 leave.  The bar is the page's fixed surface, like the settings
+                 page's save row. -->
+            <div v-if="aiTab === 'tools'" class="ai-savebar">
+              <span v-if="aiProfilesDirty" class="settings-save-status" role="status">{{ t("有未保存的更改") }}</span>
+              <span v-else-if="aiProfilesLoaded" class="settings-save-status" role="status">{{ t("所有更改都已保存") }}</span>
+              <button v-if="aiLocalRoots.length" type="button" @click="aiTab = 'local'">{{ t("查看本机配置（{count}）", { count: aiItemCount(aiLocalItems) }) }}</button>
+              <button type="button" class="primary" :disabled="aiProfilesBusy || !aiProfilesLoaded" @click="saveAiProfiles"><Save :size="16" />{{ t("保存 AI 配置") }}</button>
+            </div>
           </div>
 
           <div v-if="aiTab === 'tools'" class="page-col" role="tabpanel" id="ai-panel-tools" aria-labelledby="ai-tab-tools">
@@ -1228,16 +1242,6 @@ defineExpose({ enter, saveIfDirty });
                      that tool, and walking it again would advertise every file
                      under it twice. -->
                 <p v-if="aiCoveredPaths.length" class="note setting-note" role="status">{{ t("这些路径已由勾选的工具包含，不会重复同步：{list}", { list: aiCoveredPaths.join("、") }) }}</p>
-                <div class="setting-actions setting-actions--card">
-                  <button type="button" class="primary" :disabled="aiProfilesBusy || !aiProfilesLoaded" @click="saveAiProfiles"><Save :size="16" />{{ t("保存 AI 配置") }}</button>
-                  <span v-if="aiProfilesDirty" class="settings-save-status" role="status">{{ t("有未保存的更改") }}</span>
-                  <span v-else-if="aiProfilesLoaded" class="settings-save-status" role="status">{{ t("所有更改都已保存") }}</span>
-                  <!-- Saving walks, and what the walk found is on the next tab —
-                       so the button that changed everything is also the one
-                       that says where the answer went, with the count so the
-                       reader knows whether to go. -->
-                  <button v-if="aiLocalRoots.length" type="button" @click="aiTab = 'local'">{{ t("查看本机配置（{count}）", { count: aiItemCount(aiLocalItems) }) }}</button>
-                </div>
               </section>
           </div>
 

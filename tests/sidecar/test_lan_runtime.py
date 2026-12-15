@@ -1435,12 +1435,13 @@ def test_local_reject_unpair_notify_before_forget(rig, method, kind):
     assert getattr(runtime, method)("remote") == {"accepted": True}
     assert transport.sent[-1][1].msg_type == kind
     assert not runtime.config.peers["remote"].paired
-    # Declining a prompt and breaking with a device are different answers.  Only
-    # the break stops inbound connections -- and even that is a *temporary* hold
-    # now: the peer must be able to come back and re-pair, which a permanent
-    # blacklist made impossible from the side that ended the pairing.
+    # Declining a prompt and breaking with a device are different answers.  A
+    # break disconnects and cancels the reconnect timers, but must not hold the
+    # peer out: holding both ends made an immediate re-pair impossible from
+    # either side until the hold expired.
     if kind == "pairing_unpair":
-        assert transport.held[-1][0] == "remote"
+        assert ("remote", False) in transport.disconnected
+        assert not transport.held
         assert "remote" not in transport.forgotten
     else:
         assert not transport.held
@@ -1563,11 +1564,11 @@ def test_remote_reject_unpair_persist_revocation(rig, kind):
     assert not runtime.config.peers["remote"].paired
     # The receiving half of the same rule: a peer that turned our prompt down
     # gets the same standing as one that broke with us only if it declared a
-    # break.  Blacklisting on a plain reject is what let one "no" strand both
-    # machines at once -- neither side would accept the other's next request.
-    # A declared break holds the peer off only for the teardown window.
+    # break.  Neither a reject nor a break blacklists the peer; a break drops
+    # the link without holding the peer out, so re-pairing can happen at once.
     if kind == "pairing_unpair":
-        assert transport.held and transport.held[-1][0] == "remote"
+        assert ("remote", False) in transport.disconnected
+        assert not transport.held
         assert "remote" not in transport.forgotten
     else:
         assert not transport.held
@@ -1775,6 +1776,18 @@ def test_manual_connect_and_disconnect_validate_known_devices(rig):
     assert runtime.disconnect_device("remote") == {"disconnected": True}
     assert transport.disconnected[-1] == ("remote", True)
     assert "remote" not in transport.connected
+
+
+def test_manual_connect_refuses_this_devices_own_addresses(rig, monkeypatch):
+    """Typing your own address must not add this machine to its own peer list."""
+    runtime, pairing, transport, *_ = rig
+    monkeypatch.setattr(lan, "get_all_local_addresses", lambda: ["10.9.8.7"])
+    for address in ("127.0.0.1", "localhost", "::1", "10.9.8.7"):
+        with pytest.raises(ApplicationError) as caught:
+            runtime.manual_connect(address, 19990)
+        assert caught.value.code == "INVALID_ARGUMENT"
+    assert transport.dials == []
+    assert runtime.devices()["items"] == []
 
 
 @pytest.mark.parametrize(
@@ -2029,6 +2042,47 @@ def test_apply_settings_clears_a_pending_timed_pause(rig):
     runtime.config.timed_pause_until = time.time() + 600
     runtime.apply_settings({"device_name": "Renamed"})
     assert runtime.config.timed_pause_until > 0.0
+
+
+def test_timed_pause_arms_its_own_resume_and_expired_pause_restores_on_start(rig):
+    """A pause selected from the desktop must have a timer behind it.
+
+    ``pause_sync_for`` used to persist the deadline and disable sync without
+    arming the wake-up thread; only startup restore did that.  A 15-minute
+    pause therefore never ended, and a deadline that expired while the app was
+    closed came back paused forever.
+    """
+    runtime, *_ = rig
+    armed = []
+    original_arm = runtime._arm_pause_resume
+    runtime._arm_pause_resume = lambda deadline: armed.append(deadline)
+    result = runtime.pause_sync_for(1)
+    assert result["enabled"] is False
+    assert armed == [result["until"]]
+    assert runtime.config.timed_pause_until == result["until"]
+    assert runtime.sync._enabled is False
+    runtime._arm_pause_resume = original_arm
+
+    # Short-deadline arm: the helper itself wakes and resumes.
+    runtime.config.timed_pause_until = time.time() + 0.05
+    runtime.config.sync_enabled = False
+    runtime.sync.set_enabled(False)
+    runtime._arm_pause_resume(runtime.config.timed_pause_until)
+    deadline = time.time() + 2.0
+    while time.time() < deadline and not runtime.config.sync_enabled:
+        time.sleep(0.02)
+    assert runtime.config.sync_enabled is True
+    assert runtime.sync._enabled is True
+    assert runtime.config.timed_pause_until == 0.0
+
+    # Deadline passed while the app was closed: restore, do not stay paused.
+    runtime.config.timed_pause_until = time.time() - 5.0
+    runtime.config.sync_enabled = False
+    runtime.sync.set_enabled(False)
+    runtime._restore_timed_pause()
+    assert runtime.config.timed_pause_until == 0.0
+    assert runtime.config.sync_enabled is True
+    assert runtime.sync._enabled is True
 
 
 class _RelayStub:
@@ -5661,14 +5715,24 @@ def test_terminal_pairing_states_are_announced_and_cleared(rig):
     assert [row for row in runtime.devices()["items"] if row["id"] == "remote"] == []
 
 
-def test_unpairing_holds_the_peer_instead_of_blacklisting_it_for_good(rig):
-    """Both sides' permanent blacklists made "pair again" impossible."""
+def test_unpairing_releases_both_sides_without_a_mutual_hold(rig):
+    """Both sides' holds made "pair again" impossible until they expired.
+
+    A break must stop the current link and its reconnect timers, not refuse the
+    peer's next explicit pairing request.  Neither side blacklists or holds.
+    """
     runtime, pairing, transport, *_ = rig
     pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
 
     runtime.unpair_device("remote")
 
-    assert transport.held and transport.held[-1][0] == "remote"
+    assert ("remote", False) in transport.disconnected
+    assert not transport.held
+    assert "remote" not in transport.forgotten
+
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.message(frame("pairing_unpair"), "remote")
+    assert not transport.held
     assert "remote" not in transport.forgotten
 
 

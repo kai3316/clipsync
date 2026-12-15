@@ -419,6 +419,31 @@ class RelayDeliveryQueue:
     def bump_retries(self, peer_id: str, msg_id: str) -> int:
         return self.note_attempt(peer_id, msg_id, self._clock())
 
+    def refund_attempt(self, peer_id: str, msg_id: str) -> int:
+        """Undo the budget charge for a publish the broker accepted.
+
+        A frame the broker took but the peer never acknowledged is not a
+        failed attempt: the peer may simply be asleep.  Charging those against
+        the retry budget made a five-minute absence drop queued clipboard
+        content and report 未送达, even though the durable queue is kept for
+        seven days.  Publish *failures* remain charged; the queue's own TTL is
+        what eventually retires a peer that never comes back.
+        """
+        with self._lock:
+            state = self._snapshot_locked()
+            try:
+                self._expire_for_read()
+                row = self._peers.get(peer_id, {}).get(msg_id)
+                if row is None:
+                    return 0
+                if row["retries"] > 0:
+                    row["retries"] -= 1
+                self.persist()
+                return row["retries"]
+            except BaseException:
+                self._restore_locked(state)
+                raise
+
     def counts(self) -> dict[str, int]:
         self._expire_for_read()
         with self._lock:

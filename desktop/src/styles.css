@@ -816,6 +816,10 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
    colour (it is not a working link) nor grey (it is not settled), and it wears
    the warning hue until it resolves one way or the other. */
 .channel--connecting { border-color: var(--warn); color: var(--warn-text); }
+/* A build mismatch is a badge on the row's chip line, not a sentence under it.
+   Amber for the device being behind, the accent for one that is ahead. */
+.channel--version-old { border-color: var(--warn); color: var(--warn-text); }
+.channel--version-new { border-color: var(--accent-line); color: var(--accent-text); }
 /* This row used to pin itself to the top of the scroll, the way the history
    page's toolbar does.  It cannot any more: the tab strip sits at that offset
    now, and where a second pinned row's own top would have to be is the strip's
@@ -3298,3 +3302,115 @@ button.danger-outline:hover:not(:disabled),
    both visibly taller than every neighbour for two short sentences. */
 .device-version-note .device-note-sep { color: var(--line-strong); }
 .device-version-note .device-update-note { color: var(--muted); }
+/* History's pager is a footer, not a panel: 18px above and below a 36px row
+   made it 72px tall and visibly ate the last line of history.  Favourites'
+   footer is the same footer now — outside the scrolling list, and the same
+   slim height — because inside the list it sat after thirty rows. */
+.content--fixed .history-frame > .pagination { padding: 6px var(--page-gutter); }
+.content--fixed .favorites-view > .page-col > .pagination { flex: 0 0 auto; padding: 6px 0; }
+/* A failed transfer's next step, and the name a same-named arrival was saved
+   under, belong in the row's own text column rather than in a second panel. */
+.transfer-list--history .transfer-main .transfer-renamed { color: var(--accent-text); }
+
+/* ── AI tools: the save row rides the tab bar ───────────────────────────────
+   At 1024×600 the tools form is taller than the window.  Its save button and
+   saved/dirty word used to sit at the foot of the form, below the fold, so a
+   reader could tick a tool, see no way to save, and leave.  The row lives in
+   the fixed tab bar now, the way the settings page's save row lives in its
+   navigation.  These rules come after the generic `.page-tabs button` ones so
+   the save button keeps its own primary/secondary chrome. */
+.ai-topbar { align-items: center; justify-content: space-between; gap: 4px 10px; }
+.ai-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.ai-savebar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px; margin-left: auto; min-width: 0; }
+.ai-savebar .settings-save-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.page-tabs .ai-savebar button {
+  width: auto;
+  min-height: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  font-size: 13px;
+}
+.page-tabs .ai-savebar button:hover:not(:disabled) { background: var(--raised); border-color: var(--line-strong); color: inherit; }
+.page-tabs .ai-savebar button.primary { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
+.page-tabs .ai-savebar button.primary:hover:not(:disabled) { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); filter: brightness(1.06); }
+
+/* ── Phone companion: a fixed toolbar over its own scroll region ────────────
+   The toolbar carries the service state, the power button and the local/remote
+   switch.  It was part of the page scroll, so on the remote tab — 188px taller
+   than the window — scrolling to the relay form and its save button took the
+   toolbar and the tabs out of the viewport.  The page is now a fixed frame:
+   toolbar, then one scrolling panel holding the active card. */
+.content--fixed > .companion-page { flex: 1 1 auto; min-height: 0; margin-bottom: 16px; }
+.content--fixed .companion-toolbar { flex: 0 0 auto; }
+.content--fixed .companion-panel { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 0 16px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+
+/* ── Internet sync: the pairing card's head stays put ───────────────────────
+   Its master switch and its refresh live in the card head, and they were the
+   first thing to scroll away on a page whose peers list is the thing below.
+   The card body scrolls; the head is sticky against that scroll region. */
+.content--fixed > .internet-page { flex: 1 1 auto; min-height: 0; }
+.content--fixed .internet-page-inner { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-top: 0; padding-bottom: 16px; }
+/* The 16px above the card is the card's own margin now, not the scroller's
+   padding: sticky `top: 0` then pins the head to the top of the scroll region
+   instead of leaving a strip of scrolled card content visible above it. */
+.content--fixed .internet-card { margin-top: 16px; }
+.content--fixed .internet-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0 calc(var(--card-pad) * -1);
+  padding: 17px var(--card-pad) 11px;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--card-bg);
+}
+
+/* ── Favourites: compact group pills and a bounded group bar ────────────────
+   A group pill was a stacked row + menu with 38px of height, so eight groups
+   wrapped into four rows and the toolbar took 203px of a 461px content area,
+   leaving the list two rows.  The pills are one 28px line now, with the rest
+   of the bar scrollable once two rows are full. */
+.favorites-groupbar { gap: 5px 7px; padding-top: 7px; max-height: 74px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+/* `min-height` on every button is 36px; a pill that only sets `height` still
+   measures 36, and the menu button beside it was 36 tall for the same reason.
+   Both opt out here, which is what makes the 28px row real. */
+.favorites-groupbar .group-line .group-row { min-height: 0; padding: 4px 9px 4px 10px; font-size: 13px; line-height: 1.4; }
+.favorites-groupbar .group-line .group-more { width: 22px; height: 22px; min-height: 0; flex-basis: 22px; margin-right: 1px; }
+.favorites-groupbar > .icon-button { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
+.favorites-groupbar .group-input { width: 150px; min-height: 28px; height: 28px; padding: 3px 8px; }
+
+/* ── Transfer history: next step, diagnosis and renamed note across the row ─
+   The guidance used to sit in the name column, ~530px wide beside the action
+   icons at 1024; its sentence plus the retry button wrapped with the last two
+   characters alone on a second line.  The 详情 block was a flex child of the
+   same row and, with `flex: 0 0 auto`, squeezed into a 153px column at the far
+   right — five monospace lines wrapped into a 211px-tall tower.  Both span the
+   row under the name and its buttons now. */
+.transfer-list--history .transfer-row { flex-wrap: wrap; row-gap: 4px; }
+.transfer-list--history .transfer-row > .transfer-guidance,
+.transfer-list--history .transfer-row > .transfer-detail { flex: 1 1 100%; width: 100%; }
+.transfer-list--history .transfer-row > .transfer-guidance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+}
+.transfer-list--history .transfer-row > .transfer-guidance .transfer-guidance__action { font-size: 12px; }
+.transfer-list--history .transfer-row > .transfer-detail { grid-column: auto; margin-top: 4px; }
+
+/* ── A path field and its picker share a line ───────────────────────────────
+   `.setting-control` is a one-column grid, so the inline choose button under
+   the receive-folder input took a row of its own and stretched across the
+   field (a 510px empty button with a folder glyph in the middle).  The row
+   gets a flex control: input fills what is left, the button keeps its 36px
+   square, the hint goes underneath. */
+.setting--inline-control .setting-control { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.setting--inline-control .setting-control > input:not([type="checkbox"]) { flex: 1 1 260px; width: auto; min-width: 0; max-width: 100%; }
+.setting--inline-control .setting-control > .icon-button--inline { flex: 0 0 auto; margin-left: 0; }
+.setting--inline-control .setting-control > .note { flex: 1 1 100%; }

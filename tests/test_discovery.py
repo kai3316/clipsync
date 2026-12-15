@@ -1317,6 +1317,34 @@ def test_a_healthy_advertisement_is_left_alone():
     assert calls == [], "the repair ran while the device was advertising"
 
 
+def test_a_hidden_address_change_is_acted_on_once_not_every_tick():
+    """Hidden means no registration success will ever advance the watched set.
+
+    The old watcher compared against the *advertised* set, which stays empty
+    while hidden, so every 30 s tick rebuilt Zeroconf — resetting the browse
+    clock each time and starving the presence sweep, so peers that left were
+    never reported lost.
+    """
+    discovery, _ = a_discovery()
+    discovery._watched_ips = frozenset({"192.168.1.5"})
+    discovery._advertise_wanted = False
+
+    assert discovery._address_change_needs_rebuild(frozenset({"192.168.0.7"})) is True
+    assert discovery._watched_ips == frozenset({"192.168.0.7"})
+    assert discovery._address_change_needs_rebuild(frozenset({"192.168.0.7"})) is False
+
+    # While advertising the watched set waits for a successful registration,
+    # so a failed re-register is retried on the next tick.
+    discovery._advertise_wanted = True
+    discovery._watched_ips = frozenset({"192.168.0.7"})
+    assert discovery._address_change_needs_rebuild(frozenset({"192.168.2.9"})) is True
+    assert discovery._watched_ips == frozenset({"192.168.0.7"})
+    assert discovery._address_change_needs_rebuild(frozenset({"192.168.2.9"})) is True
+
+    discovery._watched_ips = frozenset({"192.168.2.9"})
+    assert discovery._address_change_needs_rebuild(frozenset({"192.168.2.9"})) is False
+
+
 def test_nothing_is_repaired_while_stopping():
     """A registration that loses the race with shutdown is not a fault to report."""
     discovery, _ = a_discovery(stopping=True)

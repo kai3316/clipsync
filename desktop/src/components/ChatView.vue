@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { Bell, BellOff, Check, ChevronDown, ChevronUp, Clock, Copy, MessageCircle, Paperclip, Plus, RefreshCw, Send, Smartphone, Trash2, X } from "@lucide/vue";
 import { bridge, type PhoneChatMessage } from "../api/bridge";
-import { t } from "../i18n";
+import { currentLocale, t } from "../i18n";
 import { systemText } from "../i18n/chat";
 import { dayLabel, shortTime, size } from "../i18n/format";
 import { isMenuKey, keyboardMenuPoint, openContextMenu } from "../lib/context-menu";
@@ -1123,17 +1123,52 @@ function wake() {
   // while the window was away shows that at once.
   if (awake) void refresh();
 }
+/** The session strip shows two rows; the rest is behind an explicit control.
+ *
+ * The bar is fixed height on purpose — it sits above the conversation and must
+ * not push the transcript down as conversations accumulate.  But a clipped
+ * third row was a silent loss: nothing on screen said there were more
+ * conversations, and reaching them meant scrolling inside an 84px box.  The
+ * strip now counts the rows it hides and offers 还有 N 个会话 to unfold them.
+ * The count is read from the laid-out rows rather than from the data, because
+ * how many fit depends on name length and window width; a headless or jsdom
+ * mount has no layout, and there the count stays zero. */
+const sessionStripEl = ref<HTMLElement | null>(null);
+const sessionsExpanded = ref(false);
+const hiddenSessions = ref(0);
+function measureSessionOverflow() {
+  const strip = sessionStripEl.value;
+  if (!strip || sessionsExpanded.value) { hiddenSessions.value = 0; return; }
+  const bottom = strip.getBoundingClientRect().bottom;
+  if (!bottom) { hiddenSessions.value = 0; return; }
+  hiddenSessions.value = [...strip.querySelectorAll<HTMLElement>(".chat-session")]
+    .filter((row) => row.getBoundingClientRect().bottom > bottom + 1).length;
+}
+watch(
+  [
+    () => sessions.value.length,
+    () => sessions.value.map((session) => session.peer_name).join("\u0001"),
+    phoneChatAvailable,
+    sessionsExpanded,
+    currentLocale,
+  ],
+  () => { void nextTick(measureSessionOverflow); },
+  { immediate: true, flush: "post" },
+);
 onMounted(() => {
   document.addEventListener("visibilitychange", wake);
   document.addEventListener("pointerdown", closeNewChatMenus);
   document.addEventListener("keydown", onNewChatKeydown);
+  window.addEventListener("resize", measureSessionOverflow);
   void refresh();
+  void nextTick(measureSessionOverflow);
   timer = setInterval(() => { if (awake) void refresh(); }, 1500);
 });
 onUnmounted(() => {
   document.removeEventListener("visibilitychange", wake);
   document.removeEventListener("pointerdown", closeNewChatMenus);
   document.removeEventListener("keydown", onNewChatKeydown);
+  window.removeEventListener("resize", measureSessionOverflow);
   if (timer) clearInterval(timer);
   if (typingTimer) clearTimeout(typingTimer);
 });
@@ -1153,7 +1188,8 @@ onUnmounted(() => {
           <h2>{{ t("会话") }}</h2>
           <button class="icon-button" :aria-label="t('刷新聊天')" :title="t('刷新聊天')" @click="refreshNow"><RefreshCw :size="17" /></button>
         </div>
-        <div class="chat-session-strip">
+        <div ref="sessionStripEl" class="chat-session-strip"
+          :class="{ 'chat-session-strip--expanded': sessionsExpanded }">
         <div v-if="phoneChatAvailable" class="chat-session phone-chat-row"
           :class="{ active: phoneSelected }" data-session-id="__phone__">
           <button type="button" class="chat-session__open"
@@ -1183,22 +1219,34 @@ onUnmounted(() => {
              those, and the empty state belongs in the pane below, not as a
              placeholder wedged into the session strip. -->
         </div>
-        <!-- The devices that can start a new conversation are a menu in the
-             toolbar: as a second list under the sessions they pushed the
-             messages down before the reader had even chosen a conversation. -->
-        <details class="chat-new-chat">
-          <summary @click="closeOtherNewChatMenus"><Plus :size="15" />{{ t("发起新对话") }}</summary>
-          <div class="chat-new-menu">
-            <button class="chat-device" v-for="device in nearby" :key="`chat-${device.id}`"
-              :disabled="busy || phoneSending || !reachable(device)"
-              :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
-              @click="inviteDevice(device)">
-              <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
-              <small>{{ reachable(device) ? nearbyRoute(device) : t("离线") }}</small>
-            </button>
-            <p v-if="!nearby.length" class="note chat-nearby-empty">{{ t("附近没有可聊天的设备。") }}</p>
-          </div>
-        </details>
+        <!-- The new-chat menu and the overflow control sit in one column at
+             the bar's right edge, aligned with the first row of pills.  The
+             overflow control is the strip's own disclosure: the bar keeps its
+             two-row height, but the conversations it hides are counted and
+             unfoldable instead of being reachable only by scrolling inside an
+             84px window. -->
+        <div class="chat-bar-actions">
+          <details class="chat-new-chat">
+            <summary @click="closeOtherNewChatMenus"><Plus :size="15" />{{ t("发起新对话") }}</summary>
+            <div class="chat-new-menu">
+              <button class="chat-device" v-for="device in nearby" :key="`chat-${device.id}`"
+                :disabled="busy || phoneSending || !reachable(device)"
+                :title="reachable(device) ? undefined : t('{name} 当前不在线', { name: deviceLabel(device) })"
+                @click="inviteDevice(device)">
+                <MessageCircle :size="16" /><span>{{ deviceLabel(device) }}</span>
+                <small>{{ reachable(device) ? nearbyRoute(device) : t("离线") }}</small>
+              </button>
+              <p v-if="!nearby.length" class="note chat-nearby-empty">{{ t("附近没有可聊天的设备。") }}</p>
+            </div>
+          </details>
+          <button v-if="sessionsExpanded || hiddenSessions > 0" type="button" class="chat-session-toggle"
+            :aria-expanded="sessionsExpanded"
+            :title="sessionsExpanded ? t('收起会话') : t('还有 {count} 个会话', { count: hiddenSessions })"
+            @click="sessionsExpanded = !sessionsExpanded">
+            <component :is="sessionsExpanded ? ChevronUp : ChevronDown" :size="14" />
+            {{ sessionsExpanded ? t("收起会话") : t("还有 {count} 个会话", { count: hiddenSessions }) }}
+          </button>
+        </div>
       </aside>
 
       <div class="chat-conversation" v-if="selected">
@@ -1583,7 +1631,7 @@ onUnmounted(() => {
    of the chrome the rest of the window gives a field: it was a bare area of the
    page's own surface with a caret in it, and nothing on screen said where a
    message could be typed or how long a box it had. */
-.chat-composer textarea { flex: 1; min-height: 44px; max-height: 40vh; resize: vertical; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 10px 12px; line-height: 1.55; }
+.chat-composer textarea { flex: 1; min-height: 44px; max-height: 40vh; resize: none; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); padding: 10px 12px; line-height: 1.55; }
 .chat-composer textarea::placeholder { color: var(--muted); }
 .chat-empty { min-height: 100%; }
 /* Narrow: the session list goes above the conversation rather than beside it.
@@ -1873,4 +1921,37 @@ onUnmounted(() => {
 .chat-sessions > .chat-heading { flex: 0 0 auto; }
 .chat-new-menu { max-height: min(55vh, 360px); overflow-y: auto; }
 .chat-new-chat--welcome .chat-new-menu { position: fixed; left: 50%; top: 50%; right: auto; transform: translate(-50%, -50%); width: min(320px, calc(100vw - 32px)); max-height: min(60vh, 420px); z-index: 60; }
+/* The old message card had its own outgoing background.  It sits on the row,
+   not on the bubble, so once the bubble became rounded the row's square fill
+   showed around it at every corner. */
+.chat-message.outgoing { background: none; border: 0; border-radius: 0; padding: 0; }
+/* ── Session bar: full-enough names, top-aligned actions, counted overflow ──
+   The strip stays two rows tall so the bar's height does not jump as
+   conversations accumulate.  A third row was hidden by `overflow: auto` with
+   no visible affordance; the count and the 还有 N 个会话 control beside the
+   new-chat button are that affordance now.  The bar's own children align to
+   the first row rather than centre across both, so 发起新对话 no longer
+   floats in the gap between two rows. */
+.chat-sessions { align-items: flex-start; }
+.chat-sessions > .chat-heading { margin-top: 5px; }
+.chat-bar-actions { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 5px; }
+.chat-session-strip { gap: 6px; max-height: 84px; overflow: hidden; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.chat-session-strip--expanded { max-height: min(46vh, 320px); overflow-y: auto; }
+.chat-session-strip .chat-session { margin: 0; }
+.chat-session__open strong { max-width: 320px; }
+.chat-session-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.chat-session-toggle:hover { color: var(--accent-text); border-color: var(--accent-line); }
 </style>

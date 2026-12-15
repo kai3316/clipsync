@@ -222,18 +222,35 @@ def build_snapshot(repository):
     return cleaned_groups, checked
 
 
-def split_snapshot(sync_id, groups, favorites, *, reply=False):
+def split_snapshot(
+    sync_id,
+    groups,
+    favorites,
+    *,
+    reply=False,
+    page_max_items=PAGE_MAX_ITEMS,
+    page_max_bytes=PAGE_MAX_BYTES,
+):
     """Cut one snapshot into the ``favorites_sync`` payloads that carry it.
 
     Page boundaries are chosen by both count and encoded size: a page holds at
-    most ``PAGE_MAX_ITEMS`` rows and at most ``PAGE_MAX_BYTES`` of JSON.  A
+    most ``page_max_items`` rows and at most ``page_max_bytes`` of JSON.  A
     single row larger than the byte budget is refused rather than sent as a
     frame of its own — the LAN ceiling is far away, but a page that large is a
     shape this version does not promise.  An empty library still produces one
     (empty) page: that page is what asks the peer for its own snapshot.
+
+    The byte budget is a parameter because the route decides it: a LAN page can
+    be 180 KiB, while a frame carried by the public relay has to fit the
+    broker's message ceiling.  The caller passes the budget the chosen route
+    can actually carry.
     """
     if not isinstance(sync_id, str) or not 0 < len(sync_id) <= MAX_SYNC_ID:
         raise SyncValidationError("invalid_payload", "Invalid sync id")
+    if not isinstance(page_max_items, int) or page_max_items < 1:
+        raise SyncValidationError("invalid_payload", "Invalid page item limit")
+    if not isinstance(page_max_bytes, int) or page_max_bytes < 1:
+        raise SyncValidationError("invalid_payload", "Invalid page byte limit")
     cleaned_groups = _checked_groups(groups)
     checked = [checked_row(row) for row in favorites]
     if len(checked) > MAX_ROWS:
@@ -264,11 +281,11 @@ def split_snapshot(sync_id, groups, favorites, *, reply=False):
     for row in checked:
         size = row_bytes(row) + 1  # the comma between elements
         if current and (
-            len(current) >= PAGE_MAX_ITEMS or current_bytes + size + base > PAGE_MAX_BYTES
+            len(current) >= page_max_items or current_bytes + size + base > page_max_bytes
         ):
             pages.append(current)
             current, current_bytes = [], 0
-        if not current and base + size > PAGE_MAX_BYTES:
+        if not current and base + size > page_max_bytes:
             raise SyncValidationError(
                 "too_large", "A favorite is too large to sync"
             )

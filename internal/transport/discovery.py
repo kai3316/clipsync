@@ -1092,6 +1092,12 @@ class Discovery:
         # plus a stop signal for the light poll in _network_watch_loop.
         self._netmon_stop = threading.Event()
         self._advertised_ips: frozenset[str] = frozenset()
+        # What the network watcher last acted on.  Kept apart from
+        # ``_advertised_ips``: while this machine is hidden ``_publish`` never
+        # registers, so the advertised set stayed empty and every 30s tick
+        # rebuilt Zeroconf forever — resetting the browse clock each time and
+        # starving the presence sweep, so departed peers never went lost.
+        self._watched_ips: frozenset[str] = frozenset()
         # Set while the registration worker is inside register_service().
         # start_advertising() reads it so a hide/show toggle that lands during
         # startup cannot race the first registration into a second one.
@@ -1655,6 +1661,7 @@ class Discovery:
                     self._our_ip = local_ip
                     self._our_prefix = _local_network_prefixes().get(local_ip)
                     self._advertised_ips = frozenset(all_ips)
+                    self._watched_ips = frozenset(all_ips)
                     self._virtual_ips = virtual
                 self._address_policy = {
                     "addresses": list(all_ips),
@@ -1690,21 +1697,39 @@ class Discovery:
                 # monitor kept going either way; now the reason is recorded.
                 logger.warning("Could not read local addresses", exc_info=True)
                 continue
-            if not current or current == self._advertised_ips:
+            previous = self._watched_ips
+            if not self._address_change_needs_rebuild(current):
                 # An empty set is a transient disconnection — keep the old
                 # registration rather than re-register with no address record.
                 continue
             logger.info(
                 "Local addresses changed (%s -> %s) — rebuilding mDNS",
-                sorted(self._advertised_ips),
+                sorted(previous),
                 sorted(current),
             )
-            # Do NOT record `current` here: start_advertising() stamps
+            # Do NOT record a *visible* change here: start_advertising() stamps
             # _advertised_ips only when zeroconf actually accepts the new
             # registration.  Claiming it up front made a failed re-register
             # permanent -- the next tick saw current == _advertised_ips and
             # never tried again, leaving peers pointed at the dead address.
             self._restart_zeroconf("an address change")
+
+    def _address_change_needs_rebuild(self, current: frozenset[str]) -> bool:
+        """Whether the watcher should rebuild for *current* addresses.
+
+        While hidden there is no registration to wait for, so the watched set
+        advances at once.  Leaving it stale made every 30 s tick rebuild again
+        and reset the browse clock, which starved the presence sweep and kept
+        departed peers on the list.  While advertising, the watched set only
+        advances when registration succeeds, so a failed re-register is tried
+        again on the next tick.
+        """
+        with self._lock:
+            if not current or current == self._watched_ips:
+                return False
+            if not self._advertise_wanted:
+                self._watched_ips = current
+            return True
 
     # ── Presence ───────────────────────────────────────────────
 

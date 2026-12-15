@@ -1053,7 +1053,9 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
     </article>
     </template>
   </section>
-  <footer class="pagination">
+  <!-- No pages, no pager: an empty history showed "0 / 0" and two dead arrows
+       under its empty state, which is a control for a list that is not there. -->
+  <footer v-if="state.total > 0" class="pagination">
     <span>{{ state.total ? `${state.offset + 1}–${Math.min(state.offset + state.limit, state.total)}` : '0' }} / {{ state.total }}</span>
     <button class="icon-button" :aria-label="t('上一页')" :title="t('上一页')" :disabled="state.offset === 0 || historyBusy" @click="turnPage(-1)"><ChevronLeft :size="18" /></button>
     <button class="icon-button" :aria-label="t('下一页')" :title="t('下一页')" :disabled="state.offset + state.limit >= state.total || historyBusy" @click="turnPage(1)"><ChevronRight :size="18" /></button>

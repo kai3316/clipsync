@@ -4238,6 +4238,24 @@ async fn cancel_paste_entry(
         .await
 }
 
+/// Whether this process was started by the login item rather than by the user.
+///
+/// The login item passes `--from-autostart`; the first launch keeps the window
+/// hidden and only the tray is visible.  A manual launch (including a second
+/// instance of an already-running background app) has no such argument and
+/// shows the window as before.
+fn is_autostart_launch<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == "--from-autostart")
+}
+
+fn launched_from_autostart() -> bool {
+    is_autostart_launch(std::env::args_os().skip(1))
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     // macOS: the Dock tile is put away while the window is (see the close
     // handler), and it has to come back before the window does — a window with
@@ -4594,13 +4612,19 @@ fn main() {
         .on_page_load(|webview, payload| {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
+                && !launched_from_autostart()
             {
                 let window = webview.window();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
         })
-        .plugin(tauri_plugin_autostart::Builder::new().app_name("ClipSync").build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("ClipSync")
+                .args(["--from-autostart"])
+                .build(),
+        )
         // Registered for the Rust side only: this window is given no updater
         // permission, so the plugin's own commands stay unreachable from the
         // WebView and every update goes through `update_install` below.
@@ -4708,16 +4732,23 @@ fn main() {
             // timeout is a safety net for a page that never gets there, because
             // the tray is then the only way back in.
             if let Some(main) = app.get_webview_window("main") {
-                // Safety net only: the app-level page-load hook shows the window
-                // as soon as its page has painted; a page that never finishes
-                // would otherwise leave the process running with nothing but a
-                // tray, and no window to ask about it.
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(4)).await;
-                    if !main.is_visible().unwrap_or(true) {
-                        let _ = main.show();
-                    }
-                });
+                // A login item is a background start: no window, no Dock tile.
+                // The tray and the single-instance callback are the way back in.
+                if launched_from_autostart() {
+                    #[cfg(target_os = "macos")]
+                    let _ = app.handle().set_dock_visibility(false);
+                } else {
+                    // Safety net only: the app-level page-load hook shows the window
+                    // as soon as its page has painted; a page that never finishes
+                    // would otherwise leave the process running with nothing but a
+                    // tray, and no window to ask about it.
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        if !main.is_visible().unwrap_or(true) {
+                            let _ = main.show();
+                        }
+                    });
+                }
             }
             let icon = app.default_window_icon().cloned()
                 .ok_or_else(|| std::io::Error::other("Missing ClipSync tray icon"))?;
@@ -5439,6 +5470,14 @@ mod tests {
         assert_eq!((wide, tall), (760.0, 520.0));
         assert_eq!((narrow, short), (480.0, 340.0));
         assert!(narrow < wide && short < tall);
+    }
+
+    #[test]
+    fn autostart_flag_is_the_login_item_worth_hiding_for() {
+        assert!(is_autostart_launch(["--from-autostart"]));
+        assert!(is_autostart_launch(["--other", "--from-autostart"]));
+        assert!(!is_autostart_launch(Vec::<&str>::new()));
+        assert!(!is_autostart_launch(["--from-autostart-typo"]));
     }
 
     #[test]

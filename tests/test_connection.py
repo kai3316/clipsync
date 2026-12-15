@@ -121,6 +121,16 @@ def test_send_to_peer_unknown_peer_returns_false():
     assert tm.send_to_peer("nobody", b"data") is False
 
 
+def test_connect_to_self_is_refused_without_dialing():
+    """A manual address that resolves back to this device must not become a peer."""
+    tm = TransportManager("dev-1", "Device 1", 9999, MockPairingManager())
+    failed = []
+    tm.set_on_connect_failed(lambda *args: failed.append(args))
+    tm.connect_to_peer("dev-1", "Self", "127.0.0.1", 9999)
+    assert failed and failed[0][2] == "self"
+    assert tm.get_connected_peers() == []
+
+
 class TestConstants:
     """Protocol constants are what the rest of the stack expects."""
 
