@@ -925,13 +925,20 @@ def test_a_chat_frame_takes_the_relay_only_when_the_lan_send_fails(relay_rig):
     runtime, relay, transport = relay_rig.runtime, relay_rig.relay, relay_rig.transport
     send = runtime._chat_send_fn("remote")
     frame_bytes = chat_frame("chat_text", "c1", session_id="s1", text="hi")
+    # Built before the link came up: the closure starts out relay-only.
+    assert send.lan_connected is False
 
     transport.connected.add("remote")
     assert send(frame_bytes) is True
+    # A frame the LAN carried says so, so the transfer may use the LAN window.
+    assert send.lan_connected is True
     assert relay.published == []  # LAN delivered it — no duplicate mirror
 
     transport.connected.discard("remote")
     assert send(frame_bytes) is True  # the relay carried it instead
+    # The LAN refusal must reach the transfer before the broker does: a
+    # mid-file fallback then drops back to the relay's window and pace.
+    assert send.lan_connected is False
     assert [route[3] for route in relay.published] == [0]
 
 
@@ -1117,10 +1124,42 @@ def test_a_dual_route_file_send_falls_back_to_the_relay_when_lan_drops(relay_rig
     transport.connected.add("remote")
     send, chunk_size = runtime._file_send_route("remote")
     assert chunk_size > 0, "a dual-route peer was not cut to relay-safe chunks"
+    assert send.lan_connected is True
 
     transport.connected.discard("remote")  # the LAN link drops after the offer
     assert send(b"x") is True
+    assert send.lan_connected is False, "the fallback must be visible to the transfer"
     assert len(relay.published) == 1
+
+
+def test_the_relay_only_file_route_is_marked_not_on_the_lan(relay_rig):
+    """A peer reachable only through the broker never claims a direct link."""
+    runtime = relay_rig.runtime
+    send, chunk_size = runtime._file_send_route("remote")
+    assert chunk_size > 0
+    assert send.lan_connected is False
+
+
+def test_a_lan_only_file_route_reports_the_direct_link_and_its_loss(relay_rig):
+    """Without a relay credential the closure is LAN-only and still honest.
+
+    Nothing falls back to the broker on this route, so a refused LAN send is
+    the end of it — and ``lan_connected`` flips to False so the transfer keeps
+    its retransmit/settle behaviour instead of taking the fast LAN exit.
+    """
+    runtime, transport = relay_rig.runtime, relay_rig.transport
+    runtime.config.netpair_secrets = {}
+    runtime.config.peer_relay_secrets = {}
+    transport.connected.add("remote")
+    send, chunk_size = runtime._file_send_route("remote")
+    assert chunk_size == 0, "a LAN-only route keeps the existing wire shape"
+    assert send.lan_connected is True
+    assert send(b"x") is True
+    assert send.lan_connected is True
+
+    transport.send_result = False
+    assert send(b"y") is False
+    assert send.lan_connected is False
 
 
 def test_a_relayed_chat_send_records_one_receipt_transition(relay_rig):
@@ -1160,6 +1199,12 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     assert send.chunk_ack is True
     assert send.relay_rate == runtime.config.relay_max_bytes_per_second
     assert not hasattr(send, "internet_cap")
+    # Built before the LAN link is up: it is relay-only until a direct send
+    # succeeds, and the LAN ceiling rides beside (not instead of) the relay one.
+    assert send.lan_connected is False
+    assert send.lan_rate == max(
+        runtime.config.relay_max_bytes_per_second, runtime.LAN_CHAT_FILE_RATE
+    )
 
     # ...and it has to be a number the relay will actually take.  Asserting it
     # equals the constant does not say that, and did not: it was 224 KiB, every
@@ -1216,8 +1261,13 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     # The ack protocol stays armed for a possible relay fallback, but its
     # initial pace must not be the relay's 64 KiB/s on a live LAN link.
     assert lan_send.chunk_ack is True
-    assert lan_send.relay_rate == runtime.LAN_CHAT_FILE_RATE
-    assert lan_send.relay_rate > runtime.config.relay_max_bytes_per_second
+    # Two ceilings, two jobs: the relay rate stays the configured broker pace
+    # (what a fallback returns to), and the LAN rate is the higher direct-link
+    # ceiling the transfer may use only while `lan_connected` holds.
+    assert lan_send.lan_connected is True
+    assert lan_send.relay_rate == runtime.config.relay_max_bytes_per_second
+    assert lan_send.lan_rate == runtime.LAN_CHAT_FILE_RATE
+    assert lan_send.lan_rate > lan_send.relay_rate
 
     # A peer with no relay credential is untouched: it has no fallback to size
     # for, and keeps the LAN wire format peers already speak.

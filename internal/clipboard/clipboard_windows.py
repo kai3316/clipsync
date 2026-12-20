@@ -100,6 +100,8 @@ kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 
 user32.OpenClipboard.argtypes = [ctypes.c_void_p]
 user32.OpenClipboard.restype = ctypes.c_int
+user32.GetClipboardSequenceNumber.argtypes = []
+user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
 user32.CloseClipboard.argtypes = []
 user32.CloseClipboard.restype = ctypes.c_int
 user32.EmptyClipboard.argtypes = []
@@ -325,6 +327,20 @@ class _BITMAPINFO(ctypes.Structure):
 
 
 class _ClipboardReader(ClipboardReader):
+    def revision(self):
+        """Win32 clipboard sequence number — a no-copy "has it changed?" token.
+
+        Incremented by the system on every clipboard write, so an unchanged
+        value between two retry rounds proves the payload is identical without
+        reading (copying) it again.  ``None`` on any failure, which sends the
+        retry loop back to read+compare.
+        """
+        try:
+            return int(user32.GetClipboardSequenceNumber())
+        except Exception:
+            logger.debug("GetClipboardSequenceNumber failed", exc_info=True)
+            return None
+
     def read(self) -> ClipboardContent:
         content = ClipboardContent(timestamp=time.time())
         self._image_fmt = ""

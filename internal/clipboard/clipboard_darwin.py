@@ -584,6 +584,20 @@ def _as_utf8(raw: bytes) -> bytes:
 
 
 class _ClipboardReader(ClipboardReader):
+    def revision(self):
+        """NSPasteboard changeCount — a no-copy "has it changed?" token.
+
+        Same probe the changeCount monitor polls: it increments on every
+        pasteboard write and never on a read.  ``None`` when the ctypes bridge
+        is unavailable, which sends the retry loop back to read+compare.
+        """
+        try:
+            count = _pb_change_count()
+        except Exception:
+            logger.debug("NSPasteboard changeCount probe failed", exc_info=True)
+            return None
+        return count if isinstance(count, int) and not isinstance(count, bool) else None
+
     def read(self) -> ClipboardContent:
         content = ClipboardContent(timestamp=time.time())
         self._image_fmt = ""

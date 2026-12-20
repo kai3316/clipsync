@@ -14,6 +14,20 @@ class ClipboardReader(ABC):
     def read(self) -> ClipboardContent:
         """Read all available formats from the clipboard."""
 
+    def revision(self):
+        """Cheap token that changes whenever the clipboard content may change.
+
+        Backs the capture retry's "nothing changed since the last snapshot"
+        short-cut: an unchanged token lets a stable round be recognised
+        without copying and comparing the whole payload again.  The contract
+        is what ``read()`` sees: the token must be sampled *before* a read and
+        must change whenever any format's content or presence changes (a
+        superset is fine — a spurious change only costs one extra read).
+        Return ``None`` when the platform has no cheap, reliable probe; callers
+        then fall back to read-and-compare, which gives the same result.
+        """
+        return None
+
 
 class ClipboardWriter(ABC):
     """Write content to clipboard."""

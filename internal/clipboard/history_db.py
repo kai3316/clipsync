@@ -172,6 +172,40 @@ def _map_type_to_label(content_type: ContentType) -> str:
     return CONTENT_TYPE_LABELS.get(content_type, "TEXT")
 
 
+def _plain_json_string(value) -> bool:
+    """True when json.dumps would emit *value* unchanged between quotes."""
+    if not isinstance(value, str) or not value.isascii() or not value.isprintable():
+        return False
+    return '"' not in value and "\\" not in value
+
+
+def _dump_types_json(types: dict) -> str:
+    """Serialize a ``{label: base64}`` mapping exactly as json.dumps would.
+
+    The persisted ``types`` column is a JSON object of base64 strings; on a real
+    history an 8 MB image is ~10.7 MB of ASCII in that one value.  ``json.dumps``
+    escape-checks every character and builds the text through the generic
+    encoder.  Base64 text contains nothing JSON has to escape, so when every
+    key and value is a plain printable ASCII string (checked in C with
+    ``isascii``/``isprintable`` plus a substring scan) the identical text is
+    assembled by joining the existing strings: one output allocation instead
+    of a full escape pass and intermediate copies.  Anything else (a hand-built
+    row, a non-ASCII label) falls back to ``json.dumps`` with exactly the old
+    behaviour.
+    """
+    if types and all(
+        _plain_json_string(key) and _plain_json_string(value) for key, value in types.items()
+    ):
+        parts: list[str] = []
+        for index, (key, value) in enumerate(types.items()):
+            parts.append(('{"' if index == 0 else ', "') + key + '": "')
+            parts.append(value)
+            parts.append('"')
+        parts.append("}")
+        return "".join(parts)
+    return json.dumps(types, ensure_ascii=False)
+
+
 class _LazyTypes(dict):
     """A row's format payloads, fetched when something asks for them.
 
@@ -656,7 +690,7 @@ class ClipboardHistoryDB:
             e.get("timestamp", 0.0),
             e.get("content_type", ""),
             e.get("text_preview", ""),
-            json.dumps(self.payloads_for_write(e), ensure_ascii=False),
+            _dump_types_json(self.payloads_for_write(e)),
             e.get("source_device", ""),
             e.get("source_app", ""),
             e.get("source_title", ""),
@@ -964,14 +998,19 @@ class ClipboardHistoryDB:
                     return top.get("entry_id")
 
             preview = _build_preview(content.types)
+            encoded_types: dict[str, str] = {}
+            for fmt, data in content.types.items():
+                encoded = base64.b64encode(data).decode("ascii")
+                encoded_types[_map_type_to_label(fmt)] = encoded
+                # Remember the encoding for the wire encoder, which runs later
+                # in this capture and would otherwise base64 the same multi-MB
+                # payload a second time (see ClipboardContent.cached_b64).
+                content.remember_b64(fmt, data, encoded)
             entry: dict = {
                 "timestamp": captured_at,
                 "content_type": _map_type_to_label(best_type),
                 "text_preview": preview,
-                "types": {
-                    _map_type_to_label(t): base64.b64encode(data).decode("ascii")
-                    for t, data in content.types.items()
-                },
+                "types": encoded_types,
                 "source_device": content.source_device,
                 "source_app": (source_app.get("name") if source_app else ""),
                 "source_title": (source_app.get("title") if source_app else ""),
@@ -1082,10 +1121,15 @@ class ClipboardHistoryDB:
         existing_ct = labels_to_types(merged.get("types"))
         merged_ct, changed = merge_types(existing_ct, content.types)
         if changed:
-            merged["types"] = {
-                _map_type_to_label(t): base64.b64encode(d).decode("ascii")
-                for t, d in merged_ct.items()
-            }
+            merged_types: dict[str, str] = {}
+            for t, d in merged_ct.items():
+                encoded = base64.b64encode(d).decode("ascii")
+                merged_types[_map_type_to_label(t)] = encoded
+                if content.types.get(t) is d:
+                    # This format's payload came from the current capture, so
+                    # the wire encoder can reuse its encoding below.
+                    content.remember_b64(t, d, encoded)
+            merged["types"] = merged_types
             best = ClipboardContent(types=merged_ct).best_format()
             if best is not None:
                 merged["content_type"] = _map_type_to_label(best[0])
@@ -1142,7 +1186,7 @@ class ClipboardHistoryDB:
         fields["source_device"] = enc["source_device"]
         fields["source_app"] = enc["source_app"]
         fields["source_title"] = enc["source_title"]
-        fields["types"] = json.dumps(self.payloads_for_write(enc), ensure_ascii=False)
+        fields["types"] = _dump_types_json(self.payloads_for_write(enc))
         self._update_row(entry.get("entry_id"), **fields)
 
     def get_all(self) -> list[dict]:

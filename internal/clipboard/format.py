@@ -311,18 +311,77 @@ class ClipboardContent:
     # resolve to.  Empty for a clip that was never stored, and for one that
     # arrived from a peer (its id belongs to the other machine's history).
     entry_id: str = ""
+    # Caches derived from ``types`` (the only field ``hash_key`` and the wire
+    # base64 encoding read).  Both are deliberately excluded from construction,
+    # repr and equality:
+    #
+    # * ``_hash_cache`` / ``_hash_cache_inputs``: the dedup digest and the
+    #   exact payload objects it was computed from.  ``hash_key()`` is called
+    #   on several paths for the same capture (capture retry, SyncManager
+    #   dedup, relay/delivery metadata); SHA-256 over an 8 MB image is not
+    #   free.  The cache is validated by *identity* against the payload objects
+    #   it was built from, and the cache holds a reference to those objects so
+    #   their ``id`` cannot be recycled while the cached digest is live.  If a
+    #   caller replaces a format in place (``content.types[t] = new_bytes``) the
+    #   identity check fails and the digest is recomputed — a cache can never
+    #   return a digest for bytes the content no longer holds.
+    # * ``_b64_cache``: base64 text of a raw format payload, filled by the
+    #   history store (which already encodes every format for the row) so the
+    #   wire encoder can reuse it instead of encoding the same 8 MB image a
+    #   second time.  Keyed by ``(type value, id(data))`` and validated by
+    #   identity; only raw bytes that were actually encoded are ever returned,
+    #   so a compressed/transformed wire payload (or mutated content) misses
+    #   the cache and is encoded normally.
+    _hash_cache: str | None = field(default=None, init=False, repr=False, compare=False)
+    _hash_cache_inputs: tuple = field(default=(), init=False, repr=False, compare=False)
+    _b64_cache: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _ordered_types(self) -> tuple:
+        """The (format, payload) pairs ``hash_key`` hashes, in canonical order."""
+        return tuple(sorted(self.types.items(), key=lambda item: item[0].value))
 
     def hash_key(self) -> str:
         """Content-based dedup key with unambiguous type and payload framing."""
+        ordered = self._ordered_types()
+        if self._hash_cache is not None and len(ordered) == len(self._hash_cache_inputs):
+            cached_inputs = self._hash_cache_inputs
+            if all(
+                current[0] is previous[0] and current[1] is previous[1]
+                for current, previous in zip(ordered, cached_inputs, strict=True)
+            ):
+                return self._hash_cache
         h = hashlib.sha256()
         h.update(b"clipsync-content-v2\x00")
         h.update(struct.pack(">I", len(self.types)))
-        for t in sorted(self.types.keys(), key=lambda x: x.value):
-            payload = self.types[t]
+        for t, payload in ordered:
             h.update(struct.pack(">I", t.value))
             h.update(struct.pack(">Q", len(payload)))
             h.update(payload)
-        return h.hexdigest()
+        digest = h.hexdigest()
+        self._hash_cache = digest
+        self._hash_cache_inputs = ordered
+        return digest
+
+    def cached_b64(self, content_type: ContentType, data: bytes) -> str | None:
+        """The base64 text already computed for this exact raw payload, if any.
+
+        ``data`` must be the object stored in ``types``; identity is what makes
+        the cache safe to share between history and the wire encoder.
+        """
+        entry = self._b64_cache.get((content_type.value, id(data)))
+        if entry is not None and entry[0] is data:
+            return entry[1]
+        return None
+
+    def remember_b64(self, content_type: ContentType, data: bytes, encoded: str) -> None:
+        """Remember *encoded* as the base64 text of *data* for reuse.
+
+        Called by the history store right after it encodes a format for the
+        persisted row.  The raw payload object is kept alongside its encoding
+        so the identity check in :meth:`cached_b64` stays valid for as long as
+        the cached encoding lives.
+        """
+        self._b64_cache[(content_type.value, id(data))] = (data, encoded)
 
     def is_empty(self) -> bool:
         return len(self.types) == 0

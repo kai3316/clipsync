@@ -62,6 +62,7 @@ from internal.protocol.clipboard_limits import (
     peer_clipboard_limit,
 )
 from internal.protocol.codec import (
+    _TYPE_NAME_MAP,
     BINARY_HEADER_SIZE,
     CLIP_FILE_MSG_TYPES,
     ENCODE_REASON_FILE_UNSERVABLE,
@@ -335,6 +336,24 @@ class _Reader:
             self._owner._error("CLIPBOARD_READ_FAILED")
             return None
 
+    def revision(self):
+        """Delegate the cheap clipboard-change token to the real reader.
+
+        ``SyncManager`` receives this wrapper rather than the platform reader,
+        so without this delegation ``capture_with_retry`` sees no revision
+        probe and silently keeps the old 40 ms/multi-round read path on every
+        real capture -- the fast path would work only in unit tests that hand
+        the manager a bare reader.  A reader without a probe (or a failing
+        one) reports None, which is the safe read-and-compare fallback.
+        """
+        probe = getattr(self._reader, "revision", None)
+        if not callable(probe):
+            return None
+        try:
+            return probe()
+        except Exception:
+            return None
+
 
 class _Writer:
     def __init__(self, owner, writer):
@@ -444,11 +463,30 @@ class LanRuntime:
     # the remaining stages; the host's Bridge::stop waits twelve.
     STOP_TIMEOUT = 6.0
     # Chat-file transfers between two relay-enrolled devices still use the
-    # relay's ack window and relay-safe chunk size (so a mid-file LAN drop can
-    # fall back), but a LAN-connected peer must not be paced at the broker's
-    # configured bytes/s: that turned a same-Wi-Fi 100 MB send into minutes.
-    LAN_CHAT_FILE_RATE = 8 * 1024 * 1024
+    # relay-safe chunk size (so a mid-file LAN drop can fall back), but a
+    # LAN-connected peer must not be paced at the broker's configured bytes/s:
+    # that turned a same-Wi-Fi 100 MB send into minutes.  8 MiB/s was already
+    # far below what Wi-Fi carries, so the LAN ceiling is raised to 64 MiB/s --
+    # a ceiling, not a target: TCP backpressure and the sender's ack window are
+    # what actually pace the bytes, and the configured relay rate still governs
+    # the moment a frame falls back to the broker (see `_chat_send_fn`).
+    LAN_CHAT_FILE_RATE = 64 * 1024 * 1024
     REFRESH_INTERVAL = 0.25
+    # Idle maintenance backoff.  The state loop wakes `REFRESH_INTERVAL` apart
+    # while something on the tick has a sub-second deadline (a pending pairing,
+    # a deferred pairing notice, a favourites union exchange, an internet
+    # pairing hello, a dial in flight -- see `_maintenance_busy`), and
+    # `REFRESH_INTERVAL * IDLE_REFRESH_FACTOR` apart when nothing does: 1 s at
+    # the shipped 0.25 s, so an idle machine wakes four times less often while
+    # a 30 s LAN heartbeat, a 5 s clipboard-chunk stall or a 60 s disconnect
+    # grace still lands within a second of its deadline.  Scaling with
+    # `REFRESH_INTERVAL` keeps a test that parks the loop (`REFRESH_INTERVAL =
+    # 60`) parked instead of waking it once a second.
+    IDLE_REFRESH_FACTOR = 4
+    # How long the device rows' `update_cached` answer is reused.  It only says
+    # whether an installer sits in the update cache, which changes when this
+    # machine caches or deletes one -- not between maintenance ticks.
+    UPDATE_CACHE_TTL = 2.0
     # How short the gap between two progress events may be.  Progress is
     # reported once per 256 KB chunk and every event costs the desktop a whole
     # snapshot refresh plus a WebSocket frame to the phone, so the events are
@@ -672,6 +710,11 @@ class LanRuntime:
         self._asked_at = {}
         self._dirty = threading.Event()
         self._persist_dirty = False
+        # Memoized answer to "is an update installer cached?" for the device
+        # rows.  `_refresh` asks once per tick instead of once per row, and the
+        # directory listing behind it is reused for UPDATE_CACHE_TTL seconds.
+        self._update_cache_checked = float("-inf")
+        self._update_cache_cached = False
         # When a progress event was last published (see _progress_ready).
         self._progress_at = 0.0
         # Presence and pairing transitions the legacy host detected by polling.
@@ -720,6 +763,12 @@ class LanRuntime:
             self._delivery_changed,
             available=self._delivery_route_available,
             admissible=self._delivery_frame_admissible,
+            # Optional for the queue: whether *peer_id* is on the direct LAN
+            # link right now.  The transport is built later in this
+            # constructor, so the callback is lazy and exception-safe (see
+            # `_delivery_lan_connected`); a queue without this callback keeps
+            # the conservative durable-first order.
+            lan_connected=self._delivery_lan_connected,
         )
         self.internet_pairing.on_unpair = self._internet_unpaired
         self.internet_pairing.send_enroll = self._send_relay_enroll
@@ -1279,6 +1328,13 @@ class LanRuntime:
         closure that falls back to the relay.  Sending fixed to the LAN with
         256 KiB chunks meant a link that dropped mid-transfer left the retry
         path trying the dead LAN route with chunks the broker refuses.
+
+        The closure carries ``lan_connected`` for the transfer manager: True
+        while frames are actually going out over the direct link, False on a
+        relay-only route and flipped to False the moment a LAN send fails and
+        the frame is handed to the broker.  A LAN-only transfer uses that to
+        skip the fixed post-send settle wait; a transfer that ever fell back
+        keeps it, and the chunk size stays relay-safe for a dual-route peer.
         """
         if not pid:
             return self.transport.broadcast, 0
@@ -1289,18 +1345,34 @@ class LanRuntime:
             chunk_size = min(
                 chunk_size, max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE)
             )
-            relay_send = lambda data, pid=pid: self._relay_publish_to_peer(data, pid)  # noqa: E731
+
+            def relay_send(data, pid=pid):
+                return self._relay_publish_to_peer(data, pid)
+
+            relay_send.lan_connected = False
             if not connected:
                 return relay_send, chunk_size
 
             def send(data, pid=pid, relay_send=relay_send):
                 if self.transport.send_to_peer(pid, data):
+                    send.lan_connected = True
                     return True
+                # The LAN link is gone (or refused this frame): say so before
+                # the broker carries it, so the transfer sees the route change.
+                send.lan_connected = False
                 return relay_send(data)
 
+            send.lan_connected = True
             return send, chunk_size
         if connected:
-            return (lambda data, pid=pid: self.transport.send_to_peer(pid, data)), 0
+
+            def send(data, pid=pid):
+                delivered = self.transport.send_to_peer(pid, data)
+                send.lan_connected = bool(delivered)
+                return delivered
+
+            send.lan_connected = True
+            return send, 0
         raise ApplicationError("NOT_CONNECTED", "Device is not connected")
 
     def _send_files(self, picked, device_id):
@@ -3965,12 +4037,25 @@ class LanRuntime:
         frame sender tests, so an internet-only peer (LAN send fails, relay
         succeeds) still counts as delivered.  Broadcast (no peer) stays
         LAN-only: internet peers are always paired.
+
+        For a relay-reachable peer the closure also carries the transfer tags
+        ChatManager reads on its ack path:
+
+        * ``relay_rate`` — the configured relay ceiling, never overwritten with
+          a LAN value;
+        * ``lan_rate`` — the higher ceiling a direct link may use;
+        * ``lan_connected`` — True while frames are actually going out over the
+          LAN, False for a relay-only peer and flipped to False the moment a LAN
+          send fails and the frame falls back to the broker, so the ack window
+          and pace drop back to the relay's own limits mid-file.  A later LAN
+          success flips it back to True.
         """
         if not peer_id:
             return self.transport.broadcast
 
         def send(data):
             if self.transport.send_to_peer(peer_id, data):
+                send.lan_connected = True
                 # Delivered on the local link: that is the whole receipt.  A
                 # ledger row here used to be armed as well, on the reasoning
                 # that an internet-reachable peer acks every chat frame -- but
@@ -3986,6 +4071,10 @@ class LanRuntime:
             # itself.  Arming it a second time here produced two `sent`
             # events per frame; an ACK landing between them was overwritten
             # back to `sent`, then timed out into a false 未送达.
+            # The direct route just refused this frame: tell the transfer
+            # before the broker carries it, so the next round sizes itself for
+            # the relay instead of pacing at the LAN ceiling.
+            send.lan_connected = False
             return self._relay_publish_to_peer(data, peer_id)
 
         if self._peer_is_internet_reachable(peer_id):
@@ -4023,24 +4112,30 @@ class LanRuntime:
             #
             # The relay-safe chunk size is kept even when a LAN link is up (so
             # a mid-transfer fallback can still use the relay), but the relay
-            # rate must not throttle a LAN transfer to 64 KiB/s.  When the peer
-            # is connected directly, start at a LAN-sized ceiling; the ack
-            # mode's loss-halving still walks it down if the route falls back
-            # to a broker mid-file.  Without this a 100 MB file between two
-            # internet-paired devices on the same Wi-Fi took minutes even
-            # though every chunk actually crossed the LAN.
+            # rate must not throttle a LAN transfer to 64 KiB/s.  The closure
+            # therefore carries two ceilings: `relay_rate` is always the
+            # configured broker pace, and `lan_rate` is the higher LAN ceiling
+            # the transfer may hold only while `lan_connected` is True.  A
+            # fallback flips that flag inside `send` before the relay frame is
+            # published, so a mid-file route change drops straight back to the
+            # relay's pace and window instead of waiting for loss-halving to
+            # walk the LAN rate down.  Without a LAN ceiling a 100 MB file
+            # between two internet-paired devices on the same Wi-Fi took
+            # minutes even though every chunk actually crossed the LAN.
             lan_connected = False
             try:
                 lan_connected = peer_id in (self.transport.get_connected_peers() or ())
             except Exception:
                 lan_connected = False
-            if lan_connected:
-                send.relay_rate = max(
-                    int(self.config.relay_max_bytes_per_second),
-                    self.LAN_CHAT_FILE_RATE,
-                )
-            else:
-                send.relay_rate = self.config.relay_max_bytes_per_second
+            send.relay_rate = self.config.relay_max_bytes_per_second
+            # Set even while the route is relay-only: `lan_connected` is what
+            # decides whether it applies, and a link that comes up after the
+            # closure was built then gets the LAN ceiling without rebuilding
+            # the closure.
+            send.lan_rate = max(
+                int(self.config.relay_max_bytes_per_second), self.LAN_CHAT_FILE_RATE
+            )
+            send.lan_connected = lan_connected
         return send
 
     def _note_chat_sent(self, peer_id, msg):
@@ -4920,6 +5015,15 @@ class LanRuntime:
         # it (`_publish` is also gated on the state, this makes it explicit).
         with self._lock:
             self._presence_notices.clear()
+        # A clipboard frame a live LAN link carried within the delivery queue's
+        # deferred window lives only in memory until its grace timer fires.
+        # Stopping the runtime is the end of that window: persist those rows
+        # now and unregister the interpreter-exit hook, or the timer could
+        # write into a torn-down config directory after cleanup returned.
+        try:
+            self.delivery.close()
+        except Exception:
+            logger.debug("Delivery flush on stop failed", exc_info=True)
         with self._idle:
             # A straggling background task holds ownership: say so rather than
             # let the caller report a bare timeout.
@@ -4937,8 +5041,70 @@ class LanRuntime:
     def _maintenance_loop(self):
         while not self._stop_event.is_set():
             self._background(self._tick)
-            self._dirty.wait(self.REFRESH_INTERVAL)
+            if self._stop_event.is_set():
+                # stop() sets the event and `_dirty`; leaving before the wait
+                # keeps teardown from parking on a backoff it no longer needs.
+                break
+            self._dirty.wait(self._maintenance_wait())
             self._dirty.clear()
+
+    def _maintenance_wait(self):
+        """How long the state loop may sleep before its next pass.
+
+        ``_maintenance_busy`` decides between the base cadence and the idle
+        backoff; the multiplication (rather than a fixed second value) keeps a
+        test that sets ``REFRESH_INTERVAL`` to park the loop parked.
+        """
+        base = max(0.0, float(self.REFRESH_INTERVAL))
+        if self._maintenance_busy():
+            return base
+        return base * max(1.0, float(self.IDLE_REFRESH_FACTOR))
+
+    def _maintenance_busy(self):
+        """Whether anything on this tick is waiting on a sub-second deadline.
+
+        These are the tick-owned clocks whose accuracy a person can see: a
+        pairing prompt (held ``PAIRING_NOTICE_DELAY`` for a co-arriving chat
+        invite), a deferred ending notice being re-dialled, a favourites union
+        exchange waiting for its answer, an internet-pairing hello on its
+        1 s/2 s/4 s retry ladder, and a dial that is still coming up.  While one
+        is live the loop keeps its original cadence.  Everything else -- the
+        30 s LAN heartbeat, the 30 s relay probe, the 5 s clipboard-chunk stall,
+        the 60 s favourites sweep, the stale-transfer sweep, the update-cache
+        read -- tolerates the idle backoff, and a new pairing still wakes the
+        loop at once through ``_dirty``.
+
+        Read fresh on every pass rather than cached from the previous tick: a
+        state that appeared between two passes (a pending pairing created by a
+        request, an internet hello scheduled on relay reconnect) has to shorten
+        the very next wait, not the one after it.
+        """
+        try:
+            with self._lock:
+                if self._deferred or self._connecting:
+                    return True
+            if self._favorites_sync_outbound or self._favorites_sync_inbound:
+                return True
+            # `get_pending_pairings` settles anything that has just expired; a
+            # terminal status it or a cancel produced is drained and published
+            # by the tick, so keep the base cadence until that has happened.
+            if self.pairing.get_pending_pairings() or getattr(
+                self.pairing, "_terminal_statuses", None
+            ):
+                return True
+            internet = self.internet_pairing
+            # The service owns these behind its own locks; a plain truthiness
+            # read is enough to decide a sleep duration, and the attributes are
+            # absent on the version window the service predates.
+            if getattr(internet, "_hellos", None) or getattr(internet, "_waiting_since", None):
+                return True
+        except Exception:
+            # A cadence hint must never be the thing that takes the state loop
+            # down; fall back to the base cadence when the question cannot be
+            # answered.
+            logger.debug("Maintenance cadence: pending state unavailable", exc_info=True)
+            return True
+        return False
 
     def _tick(self):
         with self._pairing_ops:
@@ -5269,6 +5435,11 @@ class LanRuntime:
 
     def _relay_state_changed(self, state):
         self._publish("relay.state.changed", {"state": state})
+        # A relay transition is a maintenance event (the online probe, the
+        # queued-delivery scan and the internet-pairing hello retries all read
+        # it on the tick).  Wake the state loop instead of making them wait out
+        # the idle backoff.
+        self._dirty.set()
         if state == "online":
             # Coming online is a retransmission trigger: flush every peer that
             # queued frames while the relay was down.
@@ -6177,6 +6348,26 @@ class LanRuntime:
                     existing.removed_at = max(existing.removed_at, peer.removed_at)
             self._persist_dirty = True
 
+    def _update_cache_present(self) -> bool:
+        """Whether an update installer is cached, reused for UPDATE_CACHE_TTL.
+
+        ``updater.get_cached_asset`` lists ``update_cache`` and stats every
+        candidate, and the device rows asked it once per paired peer on every
+        maintenance pass.  The answer only moves when this machine downloads,
+        caches or deletes an installer, so one listing per TTL is enough for
+        the informational ``update_cached`` row flag.  The actions that
+        actually serve an installer (``offer_device_update`` and the request
+        handler) still ask ``updater.get_cached_asset`` directly, so a stale
+        flag can never gate a send.
+        """
+        now = time.monotonic()
+        if now - self._update_cache_checked < self.UPDATE_CACHE_TTL:
+            return self._update_cache_cached
+        present = bool(updater.get_cached_asset())
+        self._update_cache_checked = now
+        self._update_cache_cached = present
+        return present
+
     def _refresh(self, publish=True):
         with self._pairing_ops:
             self._rekey_archived()
@@ -6256,6 +6447,11 @@ class LanRuntime:
             # LAN is already a row, and drawing it twice is the one thing a
             # device list cannot survive.
             listed = set()
+            # Whether an installer is cached is the same answer for every row
+            # in this pass.  Asking per row meant one cache-directory listing
+            # and stat per paired device per tick -- disk I/O four times a
+            # second that only changes when an update is downloaded or swept.
+            update_cached = self._update_cache_present()
             for pid, name in sorted(names.items()):
                 peer = known.get(pid)
                 paired = bool(peer and peer.paired)
@@ -6343,7 +6539,7 @@ class LanRuntime:
                         # Whether the offer would carry the installer or only
                         # the news.  A peer told "no" has its own release check
                         # to fall back on.
-                        "update_cached": bool(updater.get_cached_asset()),
+                        "update_cached": update_cached,
                         # And, when neither flag is set, why not -- a code the
                         # window turns into a sentence on the row's own update
                         # entry.  Without it the only way this row could report
@@ -7804,6 +8000,26 @@ class LanRuntime:
             and self._peer_is_internet_reachable(peer_id)
         )
 
+    def _delivery_lan_connected(self, peer_id) -> bool:
+        """Whether *peer_id* currently has a direct LAN link.
+
+        Handed to ``RelayDelivery`` as its optional ``lan_connected`` callback:
+        a frame the direct link carries needs no durable queue write before it
+        goes out, while a relay-bound (or unreachable) peer keeps the durable
+        order.  This runs on send paths and may be called before ``start()``
+        built the transport, so the lookup is lazy and any failure answers
+        False -- "no direct link" is the conservative answer that preserves the
+        old durable-first behaviour.
+        """
+        try:
+            transport = getattr(self, "transport", None)
+            if transport is None or not peer_id:
+                return False
+            return peer_id in set(transport.get_connected_peers() or ())
+        except Exception:
+            logger.debug("Delivery LAN check: connected peers unavailable", exc_info=True)
+            return False
+
     def _delivery_frame_admissible(self, peer_id: str, _msg_id: str, frame: bytes) -> bool:
         msg = self._decode_frame(frame)
         if msg is None or getattr(msg, "msg_type", "clipboard") != "clipboard":
@@ -8413,8 +8629,9 @@ class LanRuntime:
             self._publish("sync.redacted", {})
         if not has_syncable_types(content):
             return False
+        content_bytes = non_file_content_bytes(content)
         clipboard_limit = self._clipboard_limit()
-        if non_file_content_bytes(content) > clipboard_limit:
+        if content_bytes > clipboard_limit:
             self._error("CLIPBOARD_TOO_LARGE")
             return False
         outgoing = SyncMessage(content, msg.msg_id, self.config.device_id)
@@ -8438,12 +8655,18 @@ class LanRuntime:
             self._error("CLIPBOARD_TOO_LARGE")
             return False
         if not self._stop_event.is_set() and self.config.sync_enabled:
-            undelivered, reportable = self._send_local_sync(data)
+            # Metadata for the send ledger, computed from the content already in
+            # hand when the wire frame carries exactly that content; a FILE
+            # list (rewritten to an offer) or a local-path URL (dropped) falls
+            # back to decoding the frame in `_publish_relay`, so the ledger's
+            # msg_id/hash/bytes/preview can never disagree with the wire.
+            metadata = self._wire_delivery_metadata(content, outgoing.msg_id)
+            undelivered, reportable = self._send_local_sync(data, metadata=metadata)
             if reportable:
                 limited_peers = [
                     peer
                     for peer in reportable
-                    if non_file_content_bytes(content) > self._peer_clipboard_limit(peer)
+                    if content_bytes > self._peer_clipboard_limit(peer)
                 ]
                 if limited_peers:
                     peers = ", ".join(str(peer)[:12] for peer in limited_peers)
@@ -8522,15 +8745,19 @@ class LanRuntime:
                 logger.debug("Clip targets: %s unreadable", str(pid)[:12], exc_info=True)
         return targets
 
-    def _send_local_sync(self, data: bytes) -> list[str]:
+    def _send_local_sync(self, data: bytes, metadata=None) -> list[str]:
         """Persist a clipboard frame and try the LAN, then the relay, per peer.
 
         Returns peers whose frame was not accepted by a route right now.  An
         offline peer is still persisted as queued for retry, but queued is not
         reported as sent; every inflight row stays until that peer acknowledges
         the message id.
+
+        *metadata* is the optional precomputed send-ledger metadata from
+        :meth:`_wire_delivery_metadata`; None keeps the old decode-the-frame
+        path.  It never changes how the frame itself travels.
         """
-        return self._publish_relay(data)
+        return self._publish_relay(data, metadata=metadata)
 
     def _send_clip_frame(self, pid, data: bytes) -> bool:
         """Send one clipboard frame over the LAN, cutting it when it is too big.
@@ -8555,6 +8782,14 @@ class LanRuntime:
             # The receiver binds an assembly to this transfer id's indices and
             # total.  A missing LAN piece may have to be resent over the relay,
             # so the initial layout must already fit both routes.
+            #
+            # A larger, LAN-only piece was measured and not adopted: on a real
+            # loopback 12 MiB TEXT frame (encrypted, 16 MiB encoded) 1 MiB and
+            # 4 MiB pieces cut the frame count from 374 to 17 and 5 but moved
+            # wall time from ~19.9 to ~19.1 and ~17.7 MiB/s and cost a little
+            # more CPU -- the bytes are bound by crypto/TCP, not per-frame
+            # overhead -- while holding larger contiguous buffers and making a
+            # retransmitted piece up to 4 MiB.  See work/bench_lan_clip_loopback.py.
             chunk_size = min(lan_chunk_size, relay_chunk_size)
             transfer_id = mint_clip_transfer_id()
             frames = split_frame(data, chunk_size, transfer_id)
@@ -8611,7 +8846,7 @@ class LanRuntime:
         return peer_id not in peers and real not in peers and peer_id_hash(real) not in peers
 
     def _publish_relay(
-        self, data: bytes, lan_delivered=(), lan_failed=()
+        self, data: bytes, lan_delivered=(), lan_failed=(), metadata=None
     ) -> tuple[list[str], list[str]]:
         """Persist one clipboard frame for each in-scope peer, then try a route.
 
@@ -8622,8 +8857,13 @@ class LanRuntime:
         link.  A peer that is merely away stays in the durable queue and arrives
         when it returns -- reporting that made a sleeping laptop re-announce
         "the clipboard did not reach every target" on every copy.
+
+        *metadata* is the optional precomputed ``{msg_id, content_hash,
+        content_bytes, preview}`` for this frame (see
+        :meth:`_wire_delivery_metadata`).  When it is None the frame is decoded
+        exactly as before, which is what direct callers keep getting.
         """
-        delivery = self._delivery_metadata(data)
+        delivery = metadata if metadata is not None else self._delivery_metadata(data)
         if delivery is None or not delivery["msg_id"]:
             failed = list(dict.fromkeys(lan_failed))
             return failed, failed
@@ -8908,6 +9148,49 @@ class LanRuntime:
                 self.transport.send_to_peer(pid, frame)
             else:
                 self._relay_publish_to_peer(frame, pid)
+
+    @staticmethod
+    def _wire_delivery_metadata(content, msg_id):
+        """Send-ledger metadata from the content already in hand, or None.
+
+        ``_delivery_metadata`` decodes the whole encoded frame to read the
+        message id, content hash, non-file byte count and preview; the capture
+        path has just encoded that frame from ``content``, so for the common
+        text/image/HTML clip it already holds every input to those four
+        values.  Reusing them skips a full JSON parse + base64 decode + content
+        hash on the send path of a large image or document.
+
+        None is returned whenever the wire encoder would rewrite the content,
+        because then decoding the frame would describe something else:
+
+        * a ``FILE`` list becomes a ``FILE_REMOTE`` offer (or is dropped);
+        * a ``URL`` that is really a local path is dropped;
+        * any format whose name does not travel (not in the encoder's map) is
+          skipped.
+
+        For everything else ``_wire_types`` leaves each type's payload bytes
+        untouched (the PNG compression branch round-trips to the same bytes),
+        so the decoded content has the same types/payloads and the four fields
+        match ``_delivery_metadata(encode_message(...))`` field for field.  A
+        missing/non-string msg_id also falls back: the caller then takes the
+        old decode path, which reports the same empty id.
+        """
+        if not isinstance(msg_id, str) or not msg_id:
+            return None
+        types = getattr(content, "types", None) or {}
+        if ContentType.FILE in types:
+            return None
+        if any(content_type not in _TYPE_NAME_MAP for content_type in types):
+            return None
+        url = types.get(ContentType.URL)
+        if url is not None and file_ref.is_local_path_url(url):
+            return None
+        return {
+            "msg_id": msg_id,
+            "content_hash": content.hash_key(),
+            "content_bytes": non_file_content_bytes(content),
+            "preview": LanRuntime._delivery_preview(content),
+        }
 
     @staticmethod
     def _delivery_metadata(data: bytes):

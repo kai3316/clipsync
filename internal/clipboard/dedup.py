@@ -55,10 +55,15 @@ def make_dedup_key(content: ClipboardContent) -> str:
         return hashlib.new(_DEDUP_ALGO_MAP.get(DEDUP_ALGO, "sha256"), data).hexdigest()
 
     if ContentType.TEXT in content.types:
-        text = content.types[ContentType.TEXT].decode("utf-8", errors="replace")
         # Hash the full body so two long texts sharing a prefix are not
         # wrongly coalesced within the dedup window.
-        return "text:" + _h(text.encode("utf-8", errors="replace"))
+        #
+        # The stored bytes are hashed as-is: decoding to ``str`` and encoding
+        # back (with errors="replace") only added two full-size copies of a
+        # multi-MB text to every history write.  The key is a per-process
+        # identity, never persisted; the capture and the stored row both hash
+        # the same original bytes, so a re-copy still keys identically.
+        return "text:" + _h(content.types[ContentType.TEXT])
     if ContentType.IMAGE_PNG in content.types:
         return "png:" + _h(content.types[ContentType.IMAGE_PNG])
     if ContentType.IMAGE_EMF in content.types:

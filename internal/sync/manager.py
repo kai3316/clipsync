@@ -9,6 +9,7 @@ Responsibilities:
 """
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -76,6 +77,13 @@ _SYNC_TYPE_SWITCHES: tuple[tuple[ContentType, str], ...] = (
     (ContentType.IMAGE_EMF, "sync_image"),
     (ContentType.FILE, "sync_file"),
 )
+
+# Any ASCII byte that Python's ``str.strip()`` keeps.  Used to reject the
+# whitespace-only-text drop for a multi-MB text without decoding it: if one of
+# these bytes is present, the decoded text certainly has a non-whitespace
+# character.  Bytes >= 0x80 are left to the decode path, where non-ASCII
+# whitespace (U+3000, U+00A0, ...) is classified by ``str.strip()`` itself.
+_ASCII_NON_WHITESPACE = re.compile(rb"[\x00-\x08\x0e-\x1b\x21-\x7f]")
 
 
 class SyncManager:
@@ -363,6 +371,30 @@ class SyncManager:
             cb()
         except Exception:
             logger.debug("History change callback failed", exc_info=True)
+
+    def _record_local_history(self, content, source_app) -> None:
+        """Persist one local capture in history and announce the change.
+
+        The row's id comes back out because a file entry crosses as an offer
+        naming it: that id is how a peer's request is matched back to a row
+        here, and so how *this* machine, rather than the one asking, decides
+        which paths a request may resolve to.  A history failure is logged and
+        swallowed exactly as before — it has never blocked the broadcast.
+        """
+        if self._history is not None:
+            try:
+                entry_id = self._history.add(content, source_app=source_app)
+                # A fresh SQLite history numbers its first row 0, which is a
+                # real, valid row id.  ``or ""`` turned it into "no id" and a
+                # FILE clip captured as that first row encoded to no offer at
+                # all (FILE_UNSERVABLE) -- the file silently never left this
+                # machine.  Only an actual miss (None) has no id; ints become
+                # their decimal string (``file_ref.offer`` names rows that
+                # way, and the serving side resolves the same string).
+                content.entry_id = "" if entry_id is None else str(entry_id)
+            except Exception:
+                logger.debug("Failed to add to clipboard history", exc_info=True)
+        self._notify_history_change()
 
     def suppress_for_own_write(self) -> None:
         """Suppress the monitor across a clipboard write this app makes.
@@ -915,9 +947,18 @@ class SyncManager:
         # clipboard — a whitespace TEXT alongside an image or file list is
         # part of a legitimate rich copy and must survive.
         if ContentType.TEXT in content.types:
-            text = content.types[ContentType.TEXT].decode("utf-8", errors="replace")
-            stripped = text.strip()
-            if not stripped and not any(
+            raw_text = content.types[ContentType.TEXT]
+            # Decoding a multi-MB text just to strip it allocates a second
+            # full-size string on every capture.  Any ASCII byte that
+            # ``str.strip()`` would keep proves the text is not whitespace-only
+            # without decoding; only payloads with no such byte (pure
+            # non-ASCII text, or actual whitespace) pay for the decode, so the
+            # decision is exactly the one ``decode().strip()`` made before.
+            if _ASCII_NON_WHITESPACE.search(raw_text) is not None:
+                whitespace_only = False
+            else:
+                whitespace_only = not raw_text.decode("utf-8", errors="replace").strip()
+            if whitespace_only and not any(
                 data for fmt, data in content.types.items() if fmt != ContentType.TEXT
             ):
                 self._reset_dedup_hashes()
@@ -1037,67 +1078,72 @@ class SyncManager:
 
             self._dedup_ring_remember(content_hash)
 
-        # Record in clipboard history — once per action.  The row's id comes
-        # back out because a file entry crosses as an offer naming it: that id is
-        # how a peer's request is matched back to a row here, and so how *this*
-        # machine, rather than the one asking, decides which paths a request may
-        # resolve to.
-        if self._history is not None:
-            try:
-                content.entry_id = self._history.add(content, source_app=source_app) or ""
-            except Exception:
-                logger.debug("Failed to add to clipboard history", exc_info=True)
+        # Record in clipboard history — once per action.  A FILE entry crosses
+        # as an offer naming the row's id, so a file clip's row has to exist
+        # before the send callback encodes it.  Every other clip's row is
+        # written *after* the send callback has had its turn: on a large image
+        # the encrypted SQLite write costs more than the capture and the wire
+        # encode together (measured ~165 ms for 8 MB), and nothing sent for a
+        # text/image clip needs the id.  The ``finally`` below records the row
+        # exactly once on every path — including a send that raises, a clip the
+        # sync switches left empty, or a pause that lands mid-capture — so
+        # "a captured clip is always in history" is unchanged; only its
+        # position relative to the network hand-off moves.
+        history_after_send = self._history is not None and ContentType.FILE not in content.types
+        if not history_after_send:
+            self._record_local_history(content, source_app)
+        try:
+            # Per-type sync switches: the row keeps the whole capture, and only
+            # what the user allows leaves the machine.  Read live, and a no-op
+            # when every switch is on (the default).
+            outgoing = self._content_for_sync(content)
+            if outgoing.is_empty():
+                logger.debug(
+                    "Clipboard capture holds only content types switched off for sync "
+                    "— recorded in history, not broadcast"
+                )
+                return
+            if len(outgoing.types) != len(content.types):
+                logger.debug(
+                    "Sync type switches dropped %d of %d format(s) from the outgoing clip",
+                    len(content.types) - len(outgoing.types),
+                    len(content.types),
+                )
 
-        self._notify_history_change()
-
-        # Per-type sync switches: the row above keeps the whole capture, and only
-        # what the user allows leaves the machine.  Read live, and a no-op when
-        # every switch is on (the default).
-        outgoing = self._content_for_sync(content)
-        if outgoing.is_empty():
-            logger.debug(
-                "Clipboard capture holds only content types switched off for sync "
-                "— recorded in history, not broadcast"
+            msg = SyncMessage(
+                content=outgoing,
+                msg_id=uuid.uuid4().hex,
+                source_device=self._device_id,
             )
-            return
-        if len(outgoing.types) != len(content.types):
-            logger.debug(
-                "Sync type switches dropped %d of %d format(s) from the outgoing clip",
-                len(content.types) - len(outgoing.types),
-                len(content.types),
-            )
 
-        msg = SyncMessage(
-            content=outgoing,
-            msg_id=uuid.uuid4().hex,
-            source_device=self._device_id,
-        )
+            logger.info("Local clipboard changed: %d format(s)", len(content.types))
 
-        logger.info("Local clipboard changed: %d format(s)", len(content.types))
+            # Don't broadcast content that carries no encodable formats — a
+            # capture whose every format the wire cannot name encodes to an
+            # empty frame.  FILE and URL are no longer in that set: a file goes
+            # out as an offer naming the row, and a URL as itself, so what is
+            # left here is a clip carrying nothing the encoder has a name for.
+            from internal.protocol.codec import has_syncable_types
 
-        # Don't broadcast content that carries no encodable formats — a capture
-        # whose every format the wire cannot name encodes to an empty frame.
-        # FILE and URL are no longer in that set: a file goes out as an offer
-        # naming the row above, and a URL as itself, so what is left here is a
-        # clip carrying nothing the encoder has a name for.
-        from internal.protocol.codec import has_syncable_types
-
-        if not has_syncable_types(outgoing):
-            logger.debug("Clipboard content has no syncable formats — not broadcasting")
-            return
-
-        # Final pause check: the dedup block released the lock a moment ago;
-        # honour a pause that landed since then before going to the network.
-        with self._lock:
-            if not self._enabled:
-                logger.debug("Sync paused during send prep — dropping local capture")
+            if not has_syncable_types(outgoing):
+                logger.debug("Clipboard content has no syncable formats — not broadcasting")
                 return
 
-        if self._on_send:
-            try:
-                self._on_send(msg)
-            except Exception:
-                # A failing send callback must not kill the daemon Timer
-                # thread (which would drop future captures) nor lose the
-                # capture already recorded in history above.
-                logger.exception("on_send callback failed")
+            # Final pause check: the dedup block released the lock a moment ago;
+            # honour a pause that landed since then before going to the network.
+            with self._lock:
+                if not self._enabled:
+                    logger.debug("Sync paused during send prep — dropping local capture")
+                    return
+
+            if self._on_send:
+                try:
+                    self._on_send(msg)
+                except Exception:
+                    # A failing send callback must not kill the daemon Timer
+                    # thread (which would drop future captures) nor lose the
+                    # capture recorded in history by the finally below.
+                    logger.exception("on_send callback failed")
+        finally:
+            if history_after_send:
+                self._record_local_history(content, source_app)

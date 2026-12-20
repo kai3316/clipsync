@@ -269,6 +269,21 @@ class _MissingChunks:
 # because the user clicked Accept a minute after the offer arrived).
 SPEED_WINDOW_SECONDS = 6.0  # sample span used for the estimate
 SPEED_STALE_AFTER = 4.0  # no progress this long => show 0 B/s
+# Progress callbacks go out at most this often per transfer; the first chunk
+# and the final 1.0 are always reported.  A LAN pass reports one callback per
+# 256 KiB chunk (a thousand for a 256 MB file); the runtime spaces its own
+# events to 0.25 s already, so the calls in between — each one a `was_visible`
+# lock plus a runtime lock — bought nothing.  At the shipped relay pace (64 KiB/s,
+# a chunk every ~0.7 s) every chunk still reports as it did before; only a much
+# faster relay is spaced out by this.
+PROGRESS_EMIT_INTERVAL = 0.1
+# The retransmit settle the sender sits through after its first pass: a brief
+# wait for a `file_chunk_ack` naming anything that went missing.  A LAN-only
+# pass (every chunk on the LAN according to the send closure's `lan_connected`)
+# does not need it: TCP delivered the bytes or dropped the link, and a late
+# request is still picked up by the FILE_COMPLETE wait below.  A relay pass, a
+# closure with no such tag, and any pass that fell back to the relay keep it.
+RETRANSMIT_SETTLE = 1.0
 
 _MIME_BY_EXT: dict[str, str] = {
     ".txt": "text/plain",
@@ -651,6 +666,12 @@ class FileTransferManager:
             # reusing this id cannot have its new .part removed by this ending.
             self._cleanup_incoming(transfer)
         self._transfers.pop(transfer_id, None)
+        # Wake a sender worker parked in its FILE_COMPLETE wait: the transfer
+        # is over, so it can leave at once instead of sleeping out another
+        # poll interval.  Set under the lock and never waited on under it.
+        done_event = transfer.get("_done_event")
+        if done_event is not None:
+            done_event.set()
         return True
 
     def _finish_now(self, transfer_id: str, transfer: dict) -> bool:
@@ -955,6 +976,9 @@ class FileTransferManager:
                 "_last_progress": 0.0,
                 "_bytes_sent": 0,
                 "_send_fn": broadcast_fn,
+                # Set by the terminal claim; wakes the sender worker out of its
+                # FILE_COMPLETE wait instead of letting it poll.
+                "_done_event": threading.Event(),
                 # A row is drawn for this send unless the caller says the send
                 # is an answer to the *peer's* request rather than this user's
                 # pick (see `send_file(visible=...)`).
@@ -1790,6 +1814,7 @@ class FileTransferManager:
             self._notify_complete(transfer_id, False, False, "error_size_mismatch")
             return
 
+        emit_progress = False
         with self._lock:
             # Re-acquire -- transfer may have been removed while we were decoding.
             # The identity check also prevents a late chunk for an old transfer
@@ -1836,6 +1861,15 @@ class FileTransferManager:
 
             transfer["_last_activity"] = time.time()
             progress = transfer["received_chunks"] / max(total, 1)
+            # The transfer's own bytes/rows update every chunk; the callback
+            # (a UI/WS event in the runtime) is spaced out, with the first chunk
+            # and the final 1.0 always reported.  See PROGRESS_EMIT_INTERVAL.
+            now_emit = time.monotonic()
+            emit_progress = progress >= 1.0 or (
+                now_emit - transfer.get("_progress_emit_mono", 0.0) >= PROGRESS_EMIT_INTERVAL
+            )
+            if emit_progress:
+                transfer["_progress_emit_mono"] = now_emit
             # Finalize only once EVERY chunk has arrived.  A transfer still
             # holding gaps is driven by the stall watchdog instead.  The old
             # "all but at most one" rule had two faults: a transfer missing two
@@ -1858,7 +1892,7 @@ class FileTransferManager:
                 name=f"stall-watch-{transfer_id[:8]}",
             ).start()
 
-        if self._on_transfer_progress is not None:
+        if emit_progress and self._on_transfer_progress is not None:
             self._on_transfer_progress(transfer_id, progress)
 
         if is_last:
@@ -2488,6 +2522,14 @@ class FileTransferManager:
             # This transfer's own chunk size, which is what the receiver was told in the offer.  A
             # relay-capable send is smaller than the LAN default (see `send_file`).
             chunk_size = int(transfer.get("chunk_size") or self.CHUNK_SIZE)
+            done_event = transfer.get("_done_event")
+        # Whether this pass can expect to travel the LAN alone.  The send closure
+        # flips lan_connected to False the moment a frame has to take the relay,
+        # and the flag is sampled after every chunk below — so a transfer that
+        # fell back mid-file, even if the LAN came back before the last chunk,
+        # keeps the relay's settle.  A closure with no tag never gets the fast
+        # path: that is the 1.4.5 behaviour, unchanged.
+        lan_only = getattr(broadcast_fn, "lan_connected", False) is True
 
         logger.info(
             "Sending %d chunks for transfer %s (%s)",
@@ -2503,6 +2545,9 @@ class FileTransferManager:
                 transfer["state"] = "sending"
 
         MAX_RETRANSMIT_ROUNDS = 3  # noqa: N806
+        # Last time a progress callback went out for this transfer; 0.0 (far in
+        # the past on any monotonic clock) means the first chunk always reports.
+        last_emit = 0.0
 
         def _send_one_chunk(fh, chunk_index: int, total: int, *, seek: bool = True) -> None:
             """Read + encode + send a single chunk from the open file handle.
@@ -2551,6 +2596,8 @@ class FileTransferManager:
                         return
 
                     _send_one_chunk(fh, chunk_index, total_chunks, seek=False)
+                    if lan_only and getattr(broadcast_fn, "lan_connected", False) is not True:
+                        lan_only = False
 
                     progress = (chunk_index + 1) / total_chunks
                     # This transfer's own chunk size, for the same reason as the offsets: the
@@ -2564,11 +2611,23 @@ class FileTransferManager:
                             t["_last_activity"] = time.time()
                             self._record_rate_sample(t, t["_bytes_sent"])
                     if self._on_transfer_progress is not None:
-                        self._on_transfer_progress(transfer_id, progress)
+                        # The row's own progress moves every chunk above; the
+                        # callback is spaced out, first chunk and final 1.0
+                        # always included (see PROGRESS_EMIT_INTERVAL).
+                        emit_now = time.monotonic()
+                        if progress >= 1.0 or emit_now - last_emit >= PROGRESS_EMIT_INTERVAL:
+                            last_emit = emit_now
+                            self._on_transfer_progress(transfer_id, progress)
 
                 # ---- retransmit rounds: resend missing chunks reported by receiver ----
                 for round_num in range(MAX_RETRANSMIT_ROUNDS):
-                    time.sleep(1.0)  # brief wait for file_chunk_ack to arrive
+                    # A LAN-only pass needs no settle: TCP either delivered the
+                    # bytes or dropped the link, and a late retransmit request
+                    # is still picked up by the FILE_COMPLETE wait below.  A
+                    # relay pass — or any pass that fell back to it — keeps the
+                    # 1.0 s wait for the receiver's file_chunk_ack.
+                    if not lan_only:
+                        time.sleep(RETRANSMIT_SETTLE)  # brief wait for file_chunk_ack to arrive
 
                     with self._lock:
                         transfer = self._transfers.get(transfer_id)
@@ -2597,6 +2656,10 @@ class FileTransferManager:
                             time.sleep(0.5)
 
                         _send_one_chunk(fh, chunk_index, total_chunks)
+                        if lan_only and getattr(
+                            broadcast_fn, "lan_connected", False
+                        ) is not True:
+                            lan_only = False
 
                         with self._lock:
                             t = self._transfers.get(transfer_id)
@@ -2703,7 +2766,14 @@ class FileTransferManager:
                         exc,
                     )
                     break  # fall through to the FILE_COMPLETE timeout path
-            time.sleep(0.5)
+            # Wake on the terminal claim (which sets _done_event) instead of
+            # sleeping out a fixed poll: a completion that has already arrived
+            # returns at once, and the 0.5 s tick is kept only so late
+            # _retransmit_queue requests are still honoured while waiting.
+            if done_event is not None:
+                done_event.wait(timeout=0.5)
+            else:
+                time.sleep(0.5)
 
         with self._lock:
             stale = self._transfers.get(transfer_id)

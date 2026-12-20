@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
+import threading
 import time
+import weakref
 from collections import OrderedDict
 from threading import RLock
 
@@ -15,6 +18,14 @@ RETRY_INTERVAL = 60.0
 MAX_RETRIES = 5
 LEDGER_MAX = 50
 STATUS_ROWS = 20
+# LAN fast path: a large frame that a live direct link has just accepted is
+# held in memory until its ACK.  If the ACK lands within this grace period the
+# send never touches the disk; otherwise, or on publish failure, the row is
+# written exactly as a normal send would have been.  Only rows at least
+# `DEFERRED_MIN_FRAME_BYTES` large are deferred -- small text is cheap to
+# persist immediately and stays crash-safe before the publish.
+DEFERRED_FLUSH_DELAY = 1.0
+DEFERRED_MIN_FRAME_BYTES = 64 * 1024
 _SETTLED = ("delivered", "failed")
 
 
@@ -31,6 +42,9 @@ class RelayDelivery:
         max_retries=MAX_RETRIES,
         available=None,
         admissible=None,
+        lan_connected=None,
+        deferred_flush_delay=DEFERRED_FLUSH_DELAY,
+        deferred_min_frame_bytes=DEFERRED_MIN_FRAME_BYTES,
     ):
         self.queue = queue
         self._publish = publish
@@ -41,6 +55,21 @@ class RelayDelivery:
         self.max_retries = max_retries
         self._available = available or (lambda _peer_id: True)
         self._admissible = admissible
+        if lan_connected is not None and not callable(lan_connected):
+            raise TypeError("lan_connected must be callable")
+        self._lan_connected = lan_connected
+        try:
+            delay = float(deferred_flush_delay)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("deferred_flush_delay must be a non-negative number") from None
+        if not (delay >= 0.0) or delay != delay or delay == float("inf"):
+            raise ValueError("deferred_flush_delay must be a non-negative finite number")
+        self._deferred_flush_delay = delay
+        if isinstance(deferred_min_frame_bytes, bool) or not isinstance(
+            deferred_min_frame_bytes, int
+        ) or deferred_min_frame_bytes < 0:
+            raise ValueError("deferred_min_frame_bytes must be a non-negative integer")
+        self._deferred_min_frame_bytes = deferred_min_frame_bytes
         self._lock = RLock()
         self._ledger: dict[str, OrderedDict[str, dict]] = {}
         self._retrying: set[str] = set()
@@ -49,6 +78,11 @@ class RelayDelivery:
         self._scan_due = self._clock() + SCAN_INTERVAL
         self._retry_due = self._clock() + RETRY_INTERVAL
         self._queue_blocked = False
+        # Rows accepted by a live LAN link but not yet written to the durable
+        # queue: peer_id -> msg_id -> {frame, metadata, timer}.  Only a LAN
+        # fast path populates this; without `lan_connected` it stays empty.
+        self._deferred: dict[str, dict[str, dict]] = {}
+        self._atexit_callback = None
         try:
             self._seed_from_queue()
         except RuntimeError:
@@ -61,6 +95,8 @@ class RelayDelivery:
                 exc_info=True,
             )
             self._queue_blocked = True
+        if self._lan_connected is not None:
+            self._register_atexit()
 
     def note_sent(
         self,
@@ -79,6 +115,7 @@ class RelayDelivery:
         with self._lock:
             evicted = []
             if frame:
+                existed = self.queue.has(peer_id, msg_id)
                 evicted = self.queue.enqueue(
                     peer_id,
                     msg_id,
@@ -88,8 +125,15 @@ class RelayDelivery:
                     content_hash=content_hash,
                     preview=preview,
                     session_id=session_id,
+                    # A fresh row records its first attempt in the same atomic
+                    # write that creates it; only an already-existing row needs
+                    # the separate note_attempt bump.
+                    retries=0 if existed else 1,
+                    last_attempt_at=None if existed else now,
+                    next_retry_at=None if existed else now + RETRY_INTERVAL,
                 )
-                self.queue.note_attempt(peer_id, msg_id, now, now + RETRY_INTERVAL)
+                if existed:
+                    self.queue.note_attempt(peer_id, msg_id, now, now + RETRY_INTERVAL)
             persisted = not frame or self.queue.has(peer_id, msg_id)
             self._ledger.setdefault(peer_id, OrderedDict())[msg_id] = self._row(
                 msg_id,
@@ -127,7 +171,13 @@ class RelayDelivery:
             token = self._token_locked(peer_id) if _token is None else _token
             if not self._current_locked(peer_id, token):
                 return
-            existed = self.queue.has(peer_id, msg_id)
+            if msg_id in self._deferred.get(peer_id, {}):
+                # A deferred copy is already in flight for this id; make it
+                # durable first so the explicit enqueue cannot fork the row.
+                self._flush_deferred_locked(peer_id, msg_id)
+            existed = self.queue.has(peer_id, msg_id) or msg_id in self._deferred.get(
+                peer_id, {}
+            )
             evicted = (
                 []
                 if existed
@@ -142,7 +192,11 @@ class RelayDelivery:
                     session_id=session_id,
                 )
             )
-            persisted = existed or self.queue.has(peer_id, msg_id)
+            persisted = (
+                existed
+                or self.queue.has(peer_id, msg_id)
+                or msg_id in self._deferred.get(peer_id, {})
+            )
             entry = self._ledger.setdefault(peer_id, OrderedDict()).get(msg_id)
             if persisted:
                 if entry is None:
@@ -193,6 +247,15 @@ class RelayDelivery:
                 _token=token,
             )
             return "queued"
+        defer = False
+        if self._lan_connected is not None:
+            try:
+                defer = bool(self._lan_connected(peer_id))
+            except Exception:
+                logger.debug(
+                    "LAN fast-path probe failed for %s", str(peer_id)[:12], exc_info=True
+                )
+                defer = False
         try:
             return self._send_row(
                 peer_id,
@@ -204,6 +267,7 @@ class RelayDelivery:
                 session_id,
                 enqueue=True,
                 token=token,
+                defer=defer,
             )
         finally:
             self._retrying.discard(peer_id)
@@ -218,6 +282,10 @@ class RelayDelivery:
             content_hash = entry.get("content_hash", "")
             kind = entry.get("kind", "clipboard")
             session_id = entry.get("session_id", "")
+            if msg_id in self._deferred.get(peer_id, {}):
+                # The ACK landed inside the fast-path grace window: the frame
+                # was never written, so there is nothing to remove on disk.
+                self._drop_deferred_locked(peer_id, msg_id, cancel=True)
             try:
                 self.queue.remove(peer_id, msg_id)
             except Exception:
@@ -253,6 +321,15 @@ class RelayDelivery:
             token = self._token_locked(peer_id)
         try:
             now = self._clock()
+            with self._lock:
+                # A fast-path row whose ACK window already lapsed must become
+                # durable before the sweep below can time it out and retry it.
+                for deferred_id in list(self._deferred.get(peer_id, {})):
+                    entry = (self._ledger.get(peer_id) or {}).get(deferred_id)
+                    if entry is None or entry.get("status") != "sent":
+                        continue
+                    if (entry.get("deadline") or 0.0) <= now:
+                        self._flush_deferred_locked(peer_id, deferred_id)
             for msg_id, row in self.queue.items(peer_id):
                 with self._lock:
                     if not self._current_locked(peer_id, token):
@@ -356,6 +433,7 @@ class RelayDelivery:
 
     def _pending_ids(self, peer_id):
         durable = {msg_id for msg_id, _row in self.queue.items(peer_id)}
+        durable.update(self._deferred.get(peer_id, {}))
         durable.update(
             msg_id
             for msg_id, entry in (self._ledger.get(peer_id) or {}).items()
@@ -369,6 +447,7 @@ class RelayDelivery:
         with self._lock:
             self._peer_generations[peer_id] = self._peer_generations.get(peer_id, 0) + 1
             self.queue.clear_peer(peer_id)
+            self._drop_peer_deferred_locked(peer_id)
             self._ledger.pop(peer_id, None)
 
     def clear_all(self):
@@ -378,6 +457,7 @@ class RelayDelivery:
             self._generation += 1
             self._peer_generations.clear()
             self.queue.clear_all()
+            self._drop_all_deferred_locked()
             self._ledger.clear()
 
     def rename_peer(self, old_id, new_id):
@@ -385,6 +465,12 @@ class RelayDelivery:
             return
         with self._lock:
             self._peer_generations[old_id] = self._peer_generations.get(old_id, 0) + 1
+            # Materialise anything still deferred for the old id first, so the
+            # queue's own rename carries the row and its ledger entry together.
+            for deferred_id in list(self._deferred.get(old_id, {})):
+                self._flush_deferred_locked(old_id, deferred_id)
+            if self._deferred.get(old_id):
+                raise RuntimeError("could not persist deferred delivery before renaming peer")
             evicted = self.queue.rename_peer(old_id, new_id)
             ledger = self._ledger.pop(old_id, None)
             if ledger:
@@ -409,19 +495,50 @@ class RelayDelivery:
         *,
         enqueue,
         token,
+        defer=False,
     ) -> str:
         now = self._clock()
         evicted = []
         with self._lock:
             if not self._current_locked(peer_id, token):
                 return "failed"
+        # Decide the route before the durable write: a peer with no route is
+        # queued without spending an attempt, and an admitted first send can be
+        # persisted together with its attempt count in one atomic write
+        # (enqueue + note_attempt used to be two full queue writes + fsyncs).
+        try:
+            admissible = self._admissible is None or self._admissible(peer_id, msg_id, frame)
+            available = bool(admissible and self._available(peer_id))
+        except Exception:
+            logger.debug("delivery admission check failed", exc_info=True)
+            admissible = available = False
+        charge_attempt = bool(admissible and available)
+        deferred_record = None
+        row_existed = False
         if enqueue:
             with self._lock:
                 if not self._current_locked(peer_id, token):
                     return "failed"
-                if self.queue.has(peer_id, msg_id):
-                    evicted = []
-                else:
+                if msg_id in self._deferred.get(peer_id, {}):
+                    # A deferred copy is already in flight for this id; make it
+                    # durable before touching the row again.
+                    self._flush_deferred_locked(peer_id, msg_id)
+                row_existed = self.queue.has(peer_id, msg_id)
+                if not row_existed and charge_attempt and self._deferral_allowed(defer, frame):
+                    # A live LAN link will carry the frame; keep it in memory
+                    # until its ACK (or the grace timer) instead of base64/AES/
+                    # JSON-writing a multi-megabyte row before publishing.
+                    deferred_record = self._register_deferred_locked(
+                        peer_id,
+                        msg_id,
+                        frame,
+                        content_hash,
+                        preview,
+                        kind,
+                        session_id,
+                        now,
+                    )
+                elif not row_existed:
                     evicted = self.queue.enqueue(
                         peer_id,
                         msg_id,
@@ -431,10 +548,17 @@ class RelayDelivery:
                         content_hash=content_hash,
                         preview=preview,
                         session_id=session_id,
+                        # Charge the first attempt in the same atomic write.
+                        retries=1 if charge_attempt else 0,
+                        last_attempt_at=now if charge_attempt else None,
+                        next_retry_at=(now + RETRY_INTERVAL) if charge_attempt else None,
                     )
         self._report_evictions(evicted, peer_id)
         with self._lock:
-            if not self._current_locked(peer_id, token) or not self.queue.has(peer_id, msg_id):
+            if not self._current_locked(peer_id, token):
+                return "failed"
+            in_deferred = msg_id in self._deferred.get(peer_id, {})
+            if not self.queue.has(peer_id, msg_id) and not in_deferred:
                 return "failed"
             entry = self._ledger.setdefault(peer_id, OrderedDict()).get(msg_id)
             if entry is None:
@@ -442,13 +566,7 @@ class RelayDelivery:
                     msg_id, content_hash, now, "queued", None, preview, kind, session_id
                 )
                 self._ledger[peer_id][msg_id] = entry
-        try:
-            admissible = self._admissible is None or self._admissible(peer_id, msg_id, frame)
-            available = bool(admissible and self._available(peer_id))
-        except Exception:
-            logger.debug("delivery admission check failed", exc_info=True)
-            admissible = available = False
-        if not admissible or not available:
+        if not charge_attempt:
             with self._lock:
                 if not self._current_locked(peer_id, token):
                     return "failed"
@@ -457,14 +575,18 @@ class RelayDelivery:
             self._emit(peer_id, msg_id, "queued", content_hash, kind, session_id)
             return "queued"
 
+        # Charge the attempt exactly once.  A fresh admitted row already carries
+        # retries=1 (and its attempt timestamps) from the enqueue above; only an
+        # existing row or a retry (enqueue=False) still needs note_attempt.
+        if enqueue and not row_existed:
+            attempts = 1
+        else:
+            attempts = self.queue.note_attempt(peer_id, msg_id, now, now + RETRY_INTERVAL)
         with self._lock:
             if not self._current_locked(peer_id, token):
                 return "failed"
-        attempts = self.queue.note_attempt(peer_id, msg_id, now, now + RETRY_INTERVAL)
-        with self._lock:
-            if not self._current_locked(peer_id, token):
-                return "failed"
-            if not self.queue.has(peer_id, msg_id):
+            in_deferred = msg_id in self._deferred.get(peer_id, {})
+            if not self.queue.has(peer_id, msg_id) and not in_deferred:
                 if entry.get("status") == "delivered":
                     return "delivered"
                 self._fail_locked(peer_id, msg_id, entry)
@@ -473,6 +595,8 @@ class RelayDelivery:
                 return status
             entry["status"] = "sent"
             entry["deadline"] = now + self.ack_window
+            if deferred_record is not None:
+                self._arm_deferred_timer_locked(peer_id, msg_id, deferred_record)
         with self._lock:
             if not self._current_locked(peer_id, token):
                 return "failed"
@@ -480,7 +604,8 @@ class RelayDelivery:
         with self._lock:
             if not self._current_locked(peer_id, token):
                 return "failed"
-            if not self.queue.has(peer_id, msg_id):
+            in_deferred = msg_id in self._deferred.get(peer_id, {})
+            if not self.queue.has(peer_id, msg_id) and not in_deferred:
                 if entry.get("status") == "delivered":
                     return "delivered"
                 self._fail_locked(peer_id, msg_id, entry)
@@ -491,6 +616,28 @@ class RelayDelivery:
                 entry["status"] = "sent"
                 entry["deadline"] = self._clock() + self.ack_window
                 status = "sent"
+            elif in_deferred:
+                # The publish failed before the grace timer wrote the row:
+                # make it durable now, with the attempt already charged.
+                if attempts >= self.max_retries:
+                    self._drop_deferred_locked(peer_id, msg_id, cancel=True)
+                    self._fail_locked(peer_id, msg_id, entry)
+                    status = "failed"
+                else:
+                    self._flush_deferred_locked(peer_id, msg_id)
+                    if not self.queue.has(peer_id, msg_id) and msg_id not in self._deferred.get(
+                        peer_id, {}
+                    ):
+                        # Rejected by expiry/capacity; the flush reported it.
+                        if entry.get("status") != "failed":
+                            self._fail_locked(peer_id, msg_id, entry)
+                            self._emit(peer_id, msg_id, "failed", content_hash, kind, session_id)
+                        return "failed"
+                    if entry.get("status") == "delivered":
+                        return "delivered"
+                    entry["status"] = "queued"
+                    entry["deadline"] = None
+                    status = "queued"
             elif attempts >= self.max_retries:
                 self.queue.remove(peer_id, msg_id)
                 self._fail_locked(peer_id, msg_id, entry)
@@ -502,11 +649,190 @@ class RelayDelivery:
         self._emit(peer_id, msg_id, status, content_hash, kind, session_id)
         return status
 
+    # ------------------------------------------------ deferred LAN fast path
+
+    def _deferral_allowed(self, defer, frame) -> bool:
+        """Whether this publish may keep its row in memory until the ACK.
+
+        Only an explicitly LAN-connected send of a substantial frame is
+        deferred; small text and every other route keep the original
+        persist-before-publish behaviour.
+        """
+        return bool(
+            defer
+            and self._lan_connected is not None
+            and len(frame) >= self._deferred_min_frame_bytes
+        )
+
+    def _register_deferred_locked(
+        self,
+        peer_id,
+        msg_id,
+        frame,
+        content_hash,
+        preview,
+        kind,
+        session_id,
+        now,
+    ):
+        record = {
+            "frame": frame,
+            "content_hash": content_hash,
+            "preview": preview,
+            "kind": kind,
+            "session_id": session_id,
+            "ts": now,
+            "attempt_at": now,
+            "next_retry_at": now + RETRY_INTERVAL,
+            "retries": 1,
+            "timer": None,
+        }
+        self._deferred.setdefault(peer_id, {})[msg_id] = record
+        return record
+
+    def _arm_deferred_timer_locked(self, peer_id, msg_id, record) -> None:
+        timer = record.get("timer")
+        if timer is not None:
+            timer.cancel()
+        timer = threading.Timer(
+            self._deferred_flush_delay,
+            self._deferred_timer_fired,
+            args=(peer_id, msg_id),
+        )
+        timer.daemon = True
+        record["timer"] = timer
+        timer.start()
+
+    def _deferred_timer_fired(self, peer_id, msg_id) -> None:
+        try:
+            with self._lock:
+                self._flush_deferred_locked(peer_id, msg_id)
+        except Exception:
+            logger.debug("deferred delivery flush failed", exc_info=True)
+
+    def _drop_deferred_locked(self, peer_id, msg_id, *, cancel) -> None:
+        deferred = self._deferred.get(peer_id)
+        if not deferred:
+            return
+        record = deferred.pop(msg_id, None)
+        if not deferred:
+            self._deferred.pop(peer_id, None)
+        if record is not None and cancel:
+            timer = record.get("timer")
+            if timer is not None:
+                timer.cancel()
+
+    def _drop_peer_deferred_locked(self, peer_id) -> None:
+        deferred = self._deferred.pop(peer_id, None)
+        if not deferred:
+            return
+        for record in deferred.values():
+            timer = record.get("timer")
+            if timer is not None:
+                timer.cancel()
+
+    def _drop_all_deferred_locked(self) -> None:
+        for peer_id in list(self._deferred):
+            self._drop_peer_deferred_locked(peer_id)
+
+    def _flush_deferred_locked(self, peer_id, msg_id) -> bool:
+        """Write one deferred row to the durable queue (idempotent).
+
+        Returns True when the row is gone from the deferred map afterwards
+        (persisted, rejected by the queue, or made irrelevant by a settled
+        entry).  On a persistence failure the frame stays in memory with its
+        timer re-armed and False is returned, so the caller does not report a
+        durable outcome it did not get.
+        """
+        record = self._deferred.get(peer_id, {}).get(msg_id)
+        if record is None:
+            return True
+        entry = (self._ledger.get(peer_id) or {}).get(msg_id)
+        if entry is None or entry.get("status") in _SETTLED:
+            # The row was acknowledged, cleared or failed while in memory.
+            self._drop_deferred_locked(peer_id, msg_id, cancel=True)
+            return True
+        try:
+            evicted = self.queue.enqueue(
+                peer_id,
+                msg_id,
+                record["frame"],
+                ts=record["ts"],
+                kind=record["kind"],
+                content_hash=record["content_hash"],
+                preview=record["preview"],
+                session_id=record["session_id"],
+                retries=record["retries"],
+                last_attempt_at=record["attempt_at"],
+                next_retry_at=record["next_retry_at"],
+            )
+        except Exception:
+            logger.debug(
+                "could not persist deferred delivery %s; retrying", str(msg_id)[:12], exc_info=True
+            )
+            self._arm_deferred_timer_locked(peer_id, msg_id, record)
+            return False
+        # Only the timer we own should still be running; make sure it cannot
+        # write the row a second time after this flush.
+        self._drop_deferred_locked(peer_id, msg_id, cancel=True)
+        self._report_evictions(evicted, peer_id)
+        if not self.queue.has(peer_id, msg_id):
+            current = (self._ledger.get(peer_id) or {}).get(msg_id)
+            if current is not None and current.get("status") != "failed":
+                self._fail_locked(peer_id, msg_id, record)
+                self._emit(
+                    peer_id,
+                    msg_id,
+                    "failed",
+                    record["content_hash"],
+                    record["kind"],
+                    record["session_id"],
+                )
+        return True
+
+    def flush(self) -> None:
+        """Persist every deferred fast-path row now (used on clean shutdown)."""
+        if self._queue_blocked or not self._deferred:
+            return
+        with self._lock:
+            for peer_id in list(self._deferred):
+                for msg_id in list(self._deferred.get(peer_id, {})):
+                    self._flush_deferred_locked(peer_id, msg_id)
+
+    def close(self) -> None:
+        """Flush deferred rows and stop listening to interpreter exit."""
+        try:
+            self.flush()
+        finally:
+            callback = self._atexit_callback
+            if callback is not None:
+                try:
+                    atexit.unregister(callback)
+                except Exception:
+                    logger.debug("could not unregister delivery exit hook", exc_info=True)
+                self._atexit_callback = None
+
+    def _register_atexit(self) -> None:
+        ref = weakref.ref(self)
+
+        def _flush_on_exit():
+            delivery = ref()
+            if delivery is None:
+                return
+            try:
+                delivery.flush()
+            except Exception:
+                logger.debug("could not flush deferred deliveries on exit", exc_info=True)
+
+        self._atexit_callback = _flush_on_exit
+        atexit.register(_flush_on_exit)
+
     def _reconcile_queue(self):
         with self._lock:
             stale = []
             for peer_id, ledger in self._ledger.items():
                 live = {msg_id for msg_id, _row in self.queue.items(peer_id)}
+                live.update(self._deferred.get(peer_id, {}))
                 stale.extend(
                     (peer_id, msg_id, entry)
                     for msg_id, entry in ledger.items()
@@ -565,6 +891,7 @@ class RelayDelivery:
 
     def _render(self, ledger, peer_id, limit=STATUS_ROWS):
         queued = {msg_id: row for msg_id, row in self.queue.items(peer_id)}
+        deferred = self._deferred.get(peer_id, {})
         rows = []
         for msg_id, entry in ledger.items():
             rows.append(
@@ -576,7 +903,9 @@ class RelayDelivery:
                     "content_hash": entry.get("content_hash", ""),
                     "kind": entry.get("kind", "clipboard"),
                     "session_id": entry.get("session_id", ""),
-                    "retries": int((queued.get(msg_id) or {}).get("retries", 0) or 0),
+                    "retries": int(
+                        (queued.get(msg_id) or deferred.get(msg_id) or {}).get("retries", 0) or 0
+                    ),
                 }
             )
         rows.sort(key=lambda row: float(row.get("ts") or 0.0), reverse=True)
@@ -590,6 +919,17 @@ class RelayDelivery:
             content_hash = entry.get("content_hash", "")
             kind = entry.get("kind", "clipboard")
             session_id = entry.get("session_id", "")
+            if msg_id in self._deferred.get(peer_id, {}):
+                # A fast-path row whose ACK window lapsed: make it durable so
+                # the normal refund + retry path below can act on the bytes.
+                self._flush_deferred_locked(peer_id, msg_id)
+                if msg_id in self._deferred.get(peer_id, {}):
+                    # Persistence failed; keep the frame in memory and try
+                    # again on the next scan rather than declaring it lost.
+                    return
+                entry = (self._ledger.get(peer_id) or {}).get(msg_id)
+                if entry is None or entry.get("status") != "sent":
+                    return
             if not self.queue.has(peer_id, msg_id):
                 entry["status"] = "failed"
                 entry["deadline"] = None

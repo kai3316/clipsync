@@ -35,13 +35,13 @@ backward compatibility.
 """
 
 import base64
+import binascii
 import json
 import logging
 import struct
 import time
 import uuid
 import zlib
-from io import BytesIO
 
 from internal.clipboard import file_ref
 from internal.clipboard.format import (
@@ -321,15 +321,8 @@ DEVICE_PROBE_MSG_TYPES = frozenset({"device_ping", "device_pong"})
 CLIP_FILE_MSG_TYPES = frozenset({"clip_file_request", "clip_file_denied"})
 
 
-def encode_frame(payload_dict: dict, msg_id: str = "", source_device: str = "") -> bytes:
-    """Encode a generic JSON payload dict into the binary frame format.
-
-    This is the low-level encoder used by both clipboard sync and file transfers.
-    Any dict can be passed as the payload; it will be JSON-serialized and wrapped
-    in the standard ClipSync binary frame.
-    """
-    payload_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
-
+def _frame_header(payload_len: int, msg_id: str, source_device: str) -> bytes:
+    """The binary frame header (magic/version/lengths/id/source) for a payload."""
     msg_id_bytes = (msg_id or uuid.uuid4().hex).encode("ascii")
     if len(msg_id_bytes) > MAX_MESSAGE_ID_BYTES:
         raise ValueError(f"msg_id exceeds {MAX_MESSAGE_ID_BYTES} bytes")
@@ -340,15 +333,26 @@ def encode_frame(payload_dict: dict, msg_id: str = "", source_device: str = "") 
             break
         src_str = src_str[:-1]  # trim one char to avoid mid-codepoint truncation
 
-    buf = BytesIO()
-    buf.write(struct.pack(HEADER_FMT, MAGIC, VERSION, len(payload_bytes)))
-    buf.write(struct.pack(">I", len(msg_id_bytes)))
-    buf.write(msg_id_bytes)
-    buf.write(struct.pack(">B", len(src_bytes)))
-    buf.write(src_bytes)
-    buf.write(payload_bytes)
+    return b"".join(
+        (
+            struct.pack(HEADER_FMT, MAGIC, VERSION, payload_len),
+            struct.pack(">I", len(msg_id_bytes)),
+            msg_id_bytes,
+            struct.pack(">B", len(src_bytes)),
+            src_bytes,
+        )
+    )
 
-    return buf.getvalue()
+
+def encode_frame(payload_dict: dict, msg_id: str = "", source_device: str = "") -> bytes:
+    """Encode a generic JSON payload dict into the binary frame format.
+
+    This is the low-level encoder used by both clipboard sync and file transfers.
+    Any dict can be passed as the payload; it will be JSON-serialized and wrapped
+    in the standard ClipSync binary frame.
+    """
+    payload_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+    return _frame_header(len(payload_bytes), msg_id, source_device) + payload_bytes
 
 
 # Why :func:`encode_message_ex` could not produce a frame.  ``encode_message``
@@ -433,6 +437,52 @@ def _wire_types(content: ClipboardContent) -> tuple[dict[ContentType, bytes], st
     return types, reason
 
 
+def _json_bytes(value) -> bytes:
+    """One JSON value as UTF-8 bytes, matching the previous json.dumps output."""
+    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+def _encode_clipboard_frame(
+    msg_type: str,
+    timestamp,
+    image_fmt: str,
+    entries: list[tuple[str, bytes]],
+    msg_id: str,
+    source_device: str,
+) -> bytes:
+    """Build a clipboard frame without materialising its payload as JSON text.
+
+    ``json.dumps`` scans (and escape-checks) every character of every base64
+    value; for an 8 MB image that is a 10.7 MB ASCII scan producing a 10.7 MB
+    ``str`` which is then UTF-8 encoded into another 10.7 MB ``bytes`` copy —
+    only for the frame to carry the same characters again.  Base64 text is
+    already JSON-safe ASCII, so the payload is assembled as bytes from small
+    JSON fragments and the encoded payloads directly.  Key order, separators
+    and value formatting match the previous
+    ``json.dumps(payload, ensure_ascii=False)`` output byte for byte, so the
+    wire format does not change.
+    """
+    parts: list[bytes] = [b'{"msg_type": ', _json_bytes(msg_type), b', "types": {']
+    for index, (name, encoded) in enumerate(entries):
+        if index:
+            parts.append(b", ")
+        parts.append(_json_bytes(name))
+        parts.append(b': "')
+        parts.append(encoded)
+        parts.append(b'"')
+    parts.append(b'}, "timestamp": ')
+    parts.append(json.dumps(timestamp).encode("ascii"))
+    if image_fmt:
+        parts.append(b', "image_fmt": ')
+        parts.append(_json_bytes(image_fmt))
+    parts.append(b"}")
+    payload_len = sum(len(part) for part in parts)
+    # The header is prepended to the same list so the whole frame is produced
+    # by a single join (one allocation for the wire bytes).
+    parts.insert(0, _frame_header(payload_len, msg_id, source_device))
+    return b"".join(parts)
+
+
 def encode_message_ex(msg: SyncMessage, msg_type: str = "clipboard") -> tuple[bytes, str]:
     """Encode a SyncMessage, and say why an empty frame came back.
 
@@ -449,16 +499,8 @@ def encode_message_ex(msg: SyncMessage, msg_type: str = "clipboard") -> tuple[by
     can also accompany a non-empty frame — a file copy whose own name travels as
     text but whose offer failed — so a caller checks the reason, not the length.
     """
-    payload: dict = {
-        "msg_type": msg_type,
-        "types": {},
-        "timestamp": msg.content.timestamp,
-    }
-
-    if msg.content.image_fmt:
-        payload["image_fmt"] = msg.content.image_fmt
-
     wire_types, reason = _wire_types(msg.content)
+    entries: list[tuple[str, bytes]] = []
     for content_type, data in wire_types.items():
         name = _TYPE_NAME_MAP.get(content_type)
         if name is None:
@@ -467,9 +509,17 @@ def encode_message_ex(msg: SyncMessage, msg_type: str = "clipboard") -> tuple[by
         # zlib compress non-PNG raster images to reduce wire size
         if content_type == ContentType.IMAGE_PNG and msg.content.image_fmt not in ("", "png"):
             data = zlib.compress(data, level=1)
-        payload["types"][name] = base64.b64encode(data).decode("ascii")
+            encoded = base64.b64encode(data)
+        else:
+            # The history store has already base64-encoded the raw formats of
+            # this capture for its row; reuse that text instead of encoding the
+            # same multi-MB image again.  A transformed payload (the compressed
+            # branch above), or no cached entry, encodes normally.
+            cached = msg.content.cached_b64(content_type, data)
+            encoded = cached.encode("ascii") if cached is not None else base64.b64encode(data)
+        entries.append((name, encoded))
 
-    if not payload["types"]:
+    if not entries:
         # Nothing survived the wire mapping.  The reason says which silence this
         # is: a file whose offer could not be built is a failure to report, while
         # a clip with no encodable format is an ordinary quiet skip.
@@ -481,7 +531,15 @@ def encode_message_ex(msg: SyncMessage, msg_type: str = "clipboard") -> tuple[by
     # A frame exists (perhaps the file's *name* as text) but the offer did not:
     # the reason travels with the bytes so the caller can still say the file
     # itself will not reach the other device.
-    return encode_frame(payload, msg.msg_id, msg.source_device), reason
+    frame = _encode_clipboard_frame(
+        msg_type,
+        msg.content.timestamp,
+        msg.content.image_fmt,
+        entries,
+        msg.msg_id,
+        msg.source_device,
+    )
+    return frame, reason
 
 
 def encode_message(msg: SyncMessage, msg_type: str = "clipboard") -> bytes:
@@ -626,12 +684,19 @@ def decode_message(data: bytes, *, max_content_bytes: int = MAX_FRAME_SIZE) -> S
 
     if offset + payload_len > len(data):
         return None
-    payload_bytes = data[offset : offset + payload_len]
 
     try:
-        payload = json.loads(payload_bytes.decode("utf-8"))
+        # Decode straight from a view of the frame: slicing the payload into a
+        # new bytes object first would hold an extra full copy (10.7 MB for an
+        # 8 MB image) on top of the text json.loads builds.
+        payload_text = str(memoryview(data)[offset : offset + payload_len], "utf-8")
+        payload = json.loads(payload_text)
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return None
+    # json.loads has copied every string it keeps out of the source text; drop
+    # the full payload text before decoding base64 so it is not kept alive
+    # alongside the decoded payload bytes.
+    del payload_text
 
     # A syntactically valid JSON payload that isn't an object (list, string,
     # number, null) would blow up the .get() calls below — treat it as a bad
@@ -681,7 +746,11 @@ def decode_message(data: bytes, *, max_content_bytes: int = MAX_FRAME_SIZE) -> S
         content_type = _NAME_TYPE_MAP.get(name)
         if content_type:
             try:
-                decoded = base64.b64decode(b64_data)
+                # binascii.a2b_base64 takes the ASCII str directly (same
+                # validation as base64.b64decode(validate=False), which is
+                # what this used) without materialising an intermediate
+                # 10.7 MB bytes copy of the base64 text.
+                decoded = binascii.a2b_base64(b64_data)
                 # zlib decompress non-PNG raster images.  Bound the output so a
                 # tiny compressed frame cannot expand into a zip-bomb OOM.
                 if content_type == ContentType.IMAGE_PNG and image_fmt not in ("", "png"):
@@ -709,6 +778,15 @@ def decode_message(data: bytes, *, max_content_bytes: int = MAX_FRAME_SIZE) -> S
     if msg_type == "clipboard" and non_file_content_bytes(content) > max_content_bytes:
         logger.debug("Clipboard content exceeds the %d-byte decode limit", max_content_bytes)
         return None
+
+    if msg_type == "clipboard":
+        # Every format's base64 was decoded into content.types above.  Keeping
+        # those strings on _raw_payload would pin ~4/3× the payload in memory
+        # for the lifetime of the message (10.7 MB for an 8 MB image) and no
+        # clipboard consumer reads them from there: the clipboard path uses
+        # msg.content, while file-transfer and other handlers keep their raw
+        # payload untouched.
+        payload.pop("types", None)
 
     result = SyncMessage(
         content=content,

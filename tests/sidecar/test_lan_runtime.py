@@ -5864,6 +5864,53 @@ def test_a_large_clip_is_cut_into_lan_chunks_instead_of_refused(rig):
     assert len(transport.sent) > 1
 
 
+@pytest.mark.parametrize("relay_reachable", [False, True])
+def test_a_large_clip_keeps_relay_safe_chunks_and_reassembles(rig, relay_reachable):
+    """Large clips are cut relay-safe on every route, and the pieces rebuild.
+
+    A LAN-only peer could take larger pieces, and 1 MiB / 4 MiB cuts were
+    measured on a real loopback 12 MiB frame: the frame count dropped from 374
+    to 17 / 5, but wall time did not improve (19.9 -> 19.1 / 17.7 MiB/s) and
+    transient memory grew.  The relay-safe layout stays on both routes: the
+    measured cost of cutting is negligible, and a dual-route peer needs its
+    missing pieces to fit a broker message anyway (see
+    work/bench_lan_clip_loopback.py).
+    """
+    from internal.protocol.codec import BINARY_HEADER_SIZE
+    from internal.sync.nearby_chat import ChatManager
+    from internal.transport.relay_chunks import ClipChunkAssembler
+
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    if relay_reachable:
+        runtime.config.netpair_secrets["remote"] = "netpair-secret"
+    transport.connected.add("remote")
+
+    relay_safe = min(
+        ChatManager.relay_chunk_for(runtime.config.relay_max_message_bytes),
+        max(1, runtime._relay_frame_limit() - BINARY_HEADER_SIZE),
+    )
+    # Past the transport's 10 MiB single-frame ceiling, so it is cut at all.
+    data = b"x" * (11 * MIB + 4096)
+    assert runtime._send_clip_frame("remote", data)
+    chunks = [message for _, message in transport.sent if message.msg_type == "file_chunk"]
+    assert len(chunks) == -(-len(data) // relay_safe)
+    assert all(len(chunk._raw_payload["_raw_data"]) <= relay_safe for chunk in chunks)
+
+    assembler = ClipChunkAssembler(max_bytes=encoded_clipboard_limit(16 * MIB))
+    rebuilt = None
+    for chunk in chunks:
+        payload = chunk._raw_payload
+        rebuilt = assembler.add(
+            payload["transfer_id"],
+            payload["chunk_index"],
+            payload["total_chunks"],
+            payload["_raw_data"],
+            "remote",
+        ) or rebuilt
+    assert rebuilt == data
+
+
 def test_lan_clipboard_chunk_gaps_are_requested_over_the_lan(rig):
     from internal.transport.relay_chunks import mint_clip_transfer_id
 
@@ -6581,3 +6628,100 @@ def test_a_lowered_file_limit_applies_to_the_next_transfer(paste_rig):
     runtime.config.max_file_mb = 1
     runtime.apply_settings({"max_file_mb": 1})
     assert runtime.file_transfer.max_file_bytes() == 1024 * 1024
+
+
+def test_delivery_metadata_fast_path_matches_decoding_the_frame(rig, tmp_path, monkeypatch):
+    """The capture path's metadata equals what decoding the frame would give.
+
+    `_on_local_sync` already holds the content it encoded, so it can hand
+    `_publish_relay` the ledger's msg_id/hash/bytes/preview without decoding the
+    whole clip again.  For a text/HTML/URL/image clip the wire carries the same
+    types and payload bytes, so the two answers have to be identical field for
+    field.  Files and local-path URLs are rewritten by the encoder and must
+    fall back to decoding instead of describing the pre-encode content.
+    """
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+
+    cases = [
+        ("text", ClipboardContent({ContentType.TEXT: "hello 世界".encode()})),
+        (
+            "rich",
+            ClipboardContent(
+                {ContentType.TEXT: b"<b>hi</b>", ContentType.HTML: b"<b>hi</b>"}
+            ),
+        ),
+        ("url", ClipboardContent({ContentType.URL: b"https://example.com/page"})),
+        (
+            "png",
+            ClipboardContent(
+                {ContentType.IMAGE_PNG: b"\x89PNG\r\n\x1a\n" + b"p" * 4096},
+            ),
+        ),
+    ]
+    for index, (label, content) in enumerate(cases):
+        msg_id = f"msg-{index}"
+        frame = encode_message(SyncMessage(content, msg_id, "local"))
+        fast = runtime._wire_delivery_metadata(content, msg_id)
+        slow = runtime._delivery_metadata(frame)
+        assert fast is not None, label
+        assert fast == slow, f"{label}: fast metadata disagrees with decoding the frame"
+
+    # A URL that names a local path is dropped on the wire: its hash/preview
+    # describe a different content, so no fast metadata may be used.
+    local_url = ClipboardContent(
+        {ContentType.URL: b"file:///C:/tmp/a.txt", ContentType.TEXT: b"a.txt"}
+    )
+    assert runtime._wire_delivery_metadata(local_url, "url-local") is None
+    wire_url = runtime._delivery_metadata(encode_message(SyncMessage(local_url, "url-local", "local")))
+    assert wire_url is not None and wire_url["content_hash"] != local_url.hash_key()
+    assert wire_url["preview"] == "a.txt"
+
+    # A FILE list crosses as a FILE_REMOTE offer, which is a different content.
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"file-body")
+    file_content = ClipboardContent(
+        types={ContentType.FILE: str(path).encode(), ContentType.TEXT: b"a.txt"},
+        entry_id="h-1",
+    )
+    assert runtime._wire_delivery_metadata(file_content, "file-meta") is None
+    expected_file = runtime._delivery_metadata(
+        encode_message(SyncMessage(file_content, "file-meta", "local"))
+    )
+    assert expected_file is not None
+
+    # End to end: text stays fast (the decode-shaped lookup is never asked),
+    # while the file clip falls back and the ledger records the wire content.
+    seen = []
+    real_metadata = runtime._delivery_metadata
+
+    def spy(data):
+        seen.append(data)
+        return real_metadata(data)
+
+    monkeypatch.setattr(runtime, "_delivery_metadata", spy)
+    assert runtime._on_local_sync(clip("hello 世界", msg_id="fast-text"))
+    assert seen == [], "a plain text clip decoded its own frame just to build ledger metadata"
+    text_row = next(
+        row for row in runtime.relay_delivery_status()["items"] if row["msg_id"] == "fast-text"
+    )
+    expected_text = real_metadata(
+        encode_message(
+            SyncMessage(
+                ClipboardContent({ContentType.TEXT: "hello 世界".encode()}),
+                "fast-text",
+                "local",
+            )
+        )
+    )
+    assert text_row["preview"] == expected_text["preview"] == "hello 世界"
+    assert text_row["content_hash"] == expected_text["content_hash"]
+
+    assert runtime._on_local_sync(SyncMessage(file_content, "file-meta", "local"))
+    assert len(seen) == 1, "a FILE clip must fall back to the decoded wire content"
+    file_row = next(
+        row for row in runtime.relay_delivery_status()["items"] if row["msg_id"] == "file-meta"
+    )
+    assert file_row["preview"] == expected_file["preview"]
+    assert file_row["content_hash"] == expected_file["content_hash"]

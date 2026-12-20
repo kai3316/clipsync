@@ -306,8 +306,35 @@ class ChatManager:
     CHUNK_ACK_GRACE = 3
     # Chunks in flight at once.  Two of the default relay's ~44 KiB chunks is a
     # ~90 KB burst, under the ~120 KB the relay takes before it starts dropping.
-    # LAN peers ignore it: their window is the whole file.
     RELAY_CHUNK_WINDOW = 2
+    # ---- LAN peers: same ack protocol, deeper window -------------------------
+    # A LAN link is TCP: it delivers what it takes, and the only reason a LAN
+    # transfer runs the ack protocol at all is that its frames *may* have to
+    # fall back to the relay mid-file (see ``LanRuntime._chat_send_fn``).  While
+    # the send closure says the peer is directly connected (``lan_connected``)
+    # and names a LAN ceiling (``lan_rate``), the window can be this deep and
+    # the pace can be that ceiling.  ``lan_connected`` is re-read from the
+    # closure before every window and before every chunk, so the moment a frame
+    # has to take the relay the window is 2 again and the pace is the relay's.
+    # A closure with no LAN tags — a relay peer, an older sender — never sees
+    # any of this and keeps the 1.4.5 relay behaviour exactly.
+    LAN_CHUNK_WINDOW = 32
+    LAN_CHUNK_WINDOW_MAX = 64  # a closure may ask for its own window, never more
+    # LAN pacing is per window: the chunks leave back to back and the sender
+    # sleeps what is left of the window's byte budget after the acks.  One sleep
+    # per window instead of one per chunk — Windows' ~0.5 ms sleep granularity
+    # capped a per-chunk pace at ~43 MiB/s when 64 MiB/s was asked for, and a
+    # 64 MiB file paid ~1500 wakeups.  The sleep is sliced so a cancel is
+    # noticed promptly even at a low rate.
+    LAN_PACE_SLICE = 0.1
+    # Progress callbacks (UI/WS rows) go out at most this often per transfer;
+    # the first chunk and the final 1.0 are always reported.  The runtime spaces
+    # the events themselves to 0.25 s already, so calling it for every 44 KiB
+    # chunk only burned lock acquisitions on a value that was about to be
+    # dropped.  At the shipped relay pace (64 KiB/s, a chunk every ~0.7 s) the
+    # relay path still reports every chunk as it did before; only a much faster
+    # relay is spaced out.
+    PROGRESS_EMIT_INTERVAL = 0.1
     # How fast the window is allowed to move, in bytes/s.  A round that has to
     # resend anything halves it; a round that does not nudges it back up toward
     # the configured ceiling.  That is an estimate of what this relay is willing
@@ -1060,6 +1087,23 @@ class ChatManager:
             # absent means "no ceiling known", which the acked path reads as its
             # own minimum.
             relay_rate = int(getattr(fn, "relay_rate", 0) or 0)
+            # LAN-only tags: the ceiling a LAN-connected closure allows
+            # (``lan_rate``) and, optionally, the window it wants.  Absent on a
+            # relay closure and on anything older, where both stay unset and the
+            # acked path keeps its relay window and ceiling (see the LAN block
+            # above RELAY_CHUNK_WINDOW).  ``lan_connected`` itself is not cached
+            # here: the streaming thread re-reads it from the closure, because
+            # the closure flips it the moment a frame has to take the relay.
+            try:
+                lan_rate = max(0, int(getattr(fn, "lan_rate", 0) or 0))
+            except (TypeError, ValueError):
+                lan_rate = 0
+            try:
+                lan_window = int(getattr(fn, "chunk_window", 0) or 0)
+            except (TypeError, ValueError):
+                lan_window = 0
+            if lan_window > 0:
+                lan_window = max(1, min(lan_window, self.LAN_CHUNK_WINDOW_MAX))
             # Mirror the incoming cap so a UI bug (or a fast-clicking user)
             # cannot spawn an unbounded number of chunk threads per session.
             outgoing_inflight = sum(1 for s in self._sends.values() if s["session"] is session)
@@ -1096,6 +1140,8 @@ class ChatManager:
                 # is set; empty and never set otherwise.
                 "chunk_ack": chunk_ack,
                 "relay_rate": relay_rate,
+                "lan_rate": lan_rate,
+                "lan_window": lan_window,
                 "acked": set(),
                 "ack_event": threading.Event(),
                 "cancel": False,
@@ -2239,6 +2285,7 @@ class ChatManager:
         transfer_id = str(raw_payload.get("transfer_id", ""))
         file_done_fired: list[tuple[str, str, bool, str, str]] = []
         ack_wanted = False
+        emit_progress = False
         with self._lock:
             state = self._receives.get(transfer_id)
             if state is None:
@@ -2309,11 +2356,21 @@ class ChatManager:
                 # The sender asked to be told about every chunk it sends; only
                 # an internet transfer does (see the CHUNK_ACK_* block).
                 ack_wanted = bool(state.get("chunk_ack"))
+                # The row itself is updated every chunk (entry.fraction above);
+                # the callback (a UI/WS event in the runtime) is spaced out, with
+                # the first chunk and the final 1.0 always reported.  See
+                # PROGRESS_EMIT_INTERVAL.
+                now = time.monotonic()
+                last_emit = state.get("progress_emit_mono", 0.0)
+                if fraction >= 1.0 or now - last_emit >= self.PROGRESS_EMIT_INTERVAL:
+                    state["progress_emit_mono"] = now
+                    emit_progress = True
         if file_done_fired:
             for sid_f, tid_f, ok_f, path_f, st_f in file_done_fired:
                 self._fire("_on_file_done", sid_f, tid_f, ok_f, path_f, st_f)
             return True
-        self._fire("_on_file_progress", sid, tid, fraction)
+        if emit_progress:
+            self._fire("_on_file_progress", sid, tid, fraction)
         if ack_wanted:
             # The chunk is on disk, so the sender's window may move on.  Sent
             # here — after the fire, outside the lock, on the recv thread —
@@ -2617,10 +2674,19 @@ class ChatManager:
         the send state itself.
 
         See the CHUNK_ACK_* block for the measurements behind the shape: the
-        window is small, the pace starts at the configured ceiling and is cut in
-        half by any round that has to resend, and a chunk is only ever counted
-        delivered because the peer said so.  Nothing here reads the relay's own
-        acknowledgements — a broker confirms a chunk it then drops.
+        relay window is small, the pace starts at the configured ceiling and is
+        cut in half by any round that has to resend, and a chunk is only ever
+        counted delivered because the peer said so.  Nothing here reads the
+        relay's own acknowledgements — a broker confirms a chunk it then drops.
+
+        When the send closure says the peer is on the LAN (``lan_connected``)
+        and names a LAN ceiling (``lan_rate``), the window opens to
+        :data:`LAN_CHUNK_WINDOW` and the ceiling becomes that LAN rate.
+        ``lan_connected`` is re-read from the closure before every window and
+        before every chunk: a closure that falls back to the relay flips the
+        tag, and the next chunk is paced at the relay ceiling with the window
+        back at two.  The ack protocol, the grace fallback for peers that never
+        ack, loss-halving and the resend rules are the same on both paths.
         """
         with self._lock:
             state = self._sends.get(transfer_id)
@@ -2628,11 +2694,26 @@ class ChatManager:
                 return "cancelled"
             acked: set[int] = state["acked"]
             ack_event: threading.Event = state["ack_event"]
-            ceiling = max(
+            relay_ceiling = max(
                 self.RELAY_RATE_MIN,
                 int(state.get("relay_rate") or 0) or self.RELAY_RATE_DEFAULT,
             )
-        rate = ceiling
+            lan_rate = max(0, int(state.get("lan_rate") or 0))
+            lan_window = int(state.get("lan_window") or 0) or self.LAN_CHUNK_WINDOW
+            lan_window = max(1, min(lan_window, self.LAN_CHUNK_WINDOW_MAX))
+        # A closure with no LAN tags (a relay peer, an older sender) never says
+        # lan_connected, so both ceilings collapse to relay_ceiling and every
+        # number below is the 1.4.5 relay behaviour.  A LAN ceiling is part of
+        # the contract too: a bare lan_connected with no lan_rate is not enough
+        # to open the window (there would be no rate to pace it with).
+        lan_ceiling = max(relay_ceiling, lan_rate)
+        lan_eligible = lan_rate > 0
+
+        def _on_lan() -> bool:
+            return lan_eligible and getattr(send_fn, "lan_connected", False) is True
+
+        lan_mode = _on_lan()
+        rate = lan_ceiling if lan_mode else relay_ceiling
         window_end = 0  # nothing at or after this index has been sent yet
         in_flight: dict[int, float] = {}  # index -> when it last went out
         lost_rounds = 0
@@ -2668,19 +2749,42 @@ class ChatManager:
                     start_index=min(in_flight) if in_flight else window_end,
                 )
 
+            # Re-read the route before choosing this window.  The closure flips
+            # lan_connected the moment a frame has to take the relay, so a LAN
+            # window cannot survive a fallback: the very next window is the
+            # relay's two chunks at the relay's ceiling.
+            lan_mode = _on_lan()
+            ceiling = lan_ceiling if lan_mode else relay_ceiling
+            if rate > ceiling:
+                rate = ceiling
+            window = lan_window if lan_mode else self.RELAY_CHUNK_WINDOW
             # Whatever is still in flight is the last round's loss, and goes
             # again before any new chunk takes the window.  Nothing new is
             # admitted until the window has room, which is what stops a silent
-            # relay from being handed the whole file.
-            to_send = sorted(in_flight)
-            while len(to_send) < self.RELAY_CHUNK_WINDOW and window_end < total_chunks:
+            # relay from being handed the whole file.  A window that just shrank
+            # (LAN -> relay) takes only `window` of the backlog per round; the
+            # rest stays in in_flight for the rounds after, so a relay is never
+            # handed the whole old LAN window at once.
+            to_send = sorted(in_flight)[:window]
+            while len(to_send) < window and window_end < total_chunks:
                 to_send.append(window_end)
                 window_end += 1
+
+            round_start = time.monotonic()
             for index in to_send:
-                now = time.monotonic()
-                if now < pace_at:
-                    time.sleep(pace_at - now)
+                # The route can change between chunks of one window too (a LAN
+                # send fails and the closure relays that frame): stop bursting
+                # and take up the relay pace for the rest of this window.
+                if lan_mode and not _on_lan():
+                    lan_mode = False
+                    ceiling = relay_ceiling
+                    if rate > ceiling:
+                        rate = ceiling
+                if not lan_mode:
                     now = time.monotonic()
+                    if now < pace_at:
+                        time.sleep(pace_at - now)
+                        now = time.monotonic()
                 sent = self._send_one_chunk(
                     transfer_id, session, fh, index, total_chunks, chunk_size, send_fn
                 )
@@ -2691,14 +2795,19 @@ class ChatManager:
                     self._fail_send(transfer_id, session.session_id, "error_disk")
                     return "failed"
                 in_flight[index] = time.monotonic()
-                pace_at = max(pace_at, now) + chunk_size / rate
+                if not lan_mode:
+                    pace_at = max(pace_at, now) + chunk_size / rate
+            round_rate = rate
 
             # Wait out this window.  The deadline — not the absence of acks —
             # is what ends the round: an ack for one chunk of the window says
             # nothing about the other, so the round is over when they have all
-            # answered or when they have had long enough.
+            # answered or when they have had long enough.  Only the chunks sent
+            # in *this* round hold the round open; an older unacked index that
+            # did not fit the shrunken window is retried next round.
             deadline = time.monotonic() + self.CHUNK_ACK_TIMEOUT
-            while in_flight:
+            waiting = set(to_send)
+            while waiting:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -2709,16 +2818,35 @@ class ChatManager:
                     if state is None or state["cancel"]:
                         return "cancelled"
                     got = set(acked)
+                waiting -= got
                 for index in [i for i in in_flight if i in got]:
                     del in_flight[index]
             round_no += 1
 
-            if not in_flight:
+            if not waiting:
                 # A clean round: everything the window carried was confirmed.
                 # Try a little faster next time, up to the ceiling the settings
                 # asked for — this is the estimate of what the relay will take.
                 lost_rounds = 0
                 rate = min(ceiling, max(self.RELAY_RATE_MIN, int(rate * self.RELAY_RATE_GROWTH)))
+                if lan_mode:
+                    # LAN: sleep what is left of this window's byte budget in one
+                    # go, after the acks, so their round trip is part of the
+                    # budget instead of being added on top of it.  One sleep per
+                    # window rather than one per chunk is what keeps the
+                    # requested LAN rate reachable through Windows' ~0.5 ms
+                    # sleep granularity; the sleep is sliced so a cancel is
+                    # noticed promptly even at a low rate.
+                    pace_end = round_start + len(to_send) * chunk_size / round_rate
+                    while True:
+                        remaining = pace_end - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        time.sleep(min(remaining, self.LAN_PACE_SLICE))
+                        with self._lock:
+                            state = self._sends.get(transfer_id)
+                            if state is None or state["cancel"]:
+                                return "cancelled"
                 continue
             lost_rounds += 1
             if lost_rounds > self.MAX_RETRANSMIT_ROUNDS:
@@ -2768,6 +2896,7 @@ class ChatManager:
             return "refused"
         fraction = (index + 1) / total_chunks
         progressed = False
+        emit = False
         with self._lock:
             state = self._sends.get(transfer_id)
             if state is not None:
@@ -2778,7 +2907,20 @@ class ChatManager:
                 if fraction > state["entry"].fraction:
                     state["entry"].fraction = fraction
                     progressed = True
-        if progressed:
+                # The entry's fraction (read by the UI row) still moves every
+                # chunk; the callback is spaced out.  The first chunk and the
+                # final 1.0 always go out, so a fast LAN transfer still shows
+                # progress and always ends at 100%.
+                if progressed:
+                    now = time.monotonic()
+                    if (
+                        fraction >= 1.0
+                        or now - state.get("progress_emit_mono", 0.0)
+                        >= self.PROGRESS_EMIT_INTERVAL
+                    ):
+                        state["progress_emit_mono"] = now
+                        emit = True
+        if emit:
             self._fire("_on_file_progress", session.session_id, transfer_id, fraction)
         return "ok"
 

@@ -40,6 +40,18 @@ MAX_ROW_OVERHEAD_BYTES = 128 * 1024
 MAX_SEQUENCE = 2**63 - 1
 # encrypt() adds a four-byte marker, a 12-byte nonce and a 16-byte GCM tag.
 _GCM_OVERHEAD_BYTES = 32
+# The queue file may be up to 1 GiB, but a read must not ask the OS for that
+# much at once: `BufferedReader.read(1 GiB)` allocates and zero-fills the whole
+# buffer even when the file holds 400 bytes (~200 ms on Windows).  Read in
+# bounded chunks up to limit+1 instead.
+_READ_CHUNK_BYTES = 1024 * 1024
+# Persisting an encrypted row re-runs AES-GCM + base64 over its frame.  Keep
+# the sealed fields of unchanged rows in memory so a later persist (attempt
+# counters, ACK removal, another row being added) does not re-encrypt every
+# pending frame.  Only queues with at most this many raw frame bytes use the
+# cache: a large offline backlog must not double its memory just to save CPU.
+_SEALED_CACHE_MAX_RAW_BYTES = 32 * 1024 * 1024
+_SEALED_FIELDS = ("frame_b64", "preview", "content_hash")
 
 
 class _RelayQueueDecryptionError(RuntimeError):
@@ -156,6 +168,11 @@ class RelayDeliveryQueue:
         self._peers: dict[str, OrderedDict[str, dict]] = {}
         self._next_sequence = 0
         self._persistence_blocked = False
+        # Identifies the key the in-memory sealed fields were produced with.
+        # A fresh token per key change (never reused) makes stale ciphertext
+        # impossible to mistake for ciphertext under the current key, even
+        # after a failed rekey rollback.
+        self._secret_epoch = uuid.uuid4().hex
         self.load()
 
     def _snapshot_locked(self):
@@ -532,11 +549,17 @@ class RelayDeliveryQueue:
             raise ValueError("storage_key must contain 32 bytes for AES-256-GCM")
         with self._lock:
             previous = self._storage_key
+            previous_epoch = self._secret_epoch
             self._storage_key = storage_key or None
+            # A new epoch invalidates every cached sealed field: ciphertext
+            # under the old key must never be written as if it were under the
+            # new one.  A rollback restores the old epoch with the old key.
+            self._secret_epoch = uuid.uuid4().hex
             try:
                 self.persist()
             except BaseException:
                 self._storage_key = previous
+                self._secret_epoch = previous_epoch
                 raise
 
     def remove(self, peer_id: str, msg_id: str):
@@ -586,11 +609,19 @@ class RelayDeliveryQueue:
             if not self._peers and not self.path.exists():
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Keep the sealed-field cache only while the queue is small enough
+            # that holding an encrypted copy of every row is cheap.  A big
+            # offline backlog drops the caches before re-encrypting, so peak
+            # and steady memory stay bounded.
+            cache_sealed = self._sealed_cache_allowed_locked()
             payload = {
                 "version": QUEUE_VERSION,
                 "encrypted": self._storage_key is not None,
                 "peers": {
-                    peer_id: {msg_id: self._serialize_row(row) for msg_id, row in queue.items()}
+                    peer_id: {
+                        msg_id: self._serialize_row(row, cache_sealed=cache_sealed)
+                        for msg_id, row in queue.items()
+                    }
                     for peer_id, queue in self._peers.items()
                 },
             }
@@ -622,15 +653,23 @@ class RelayDeliveryQueue:
 
     def _read_payload(self) -> tuple[dict | None, bool]:
         limit = self._file_read_limit()
+        chunks: list[bytes] = []
+        total = 0
         try:
             with self.path.open("rb") as handle:
-                data = handle.read(limit + 1)
+                while total <= limit:
+                    piece = handle.read(min(limit + 1 - total, _READ_CHUNK_BYTES))
+                    if not piece:
+                        break
+                    chunks.append(piece)
+                    total += len(piece)
         except FileNotFoundError:
             return None, False
         except OSError:
             return None, True
-        if len(data) > limit:
+        if total > limit:
             return None, True
+        data = b"".join(chunks)
         try:
             payload = json.loads(data.decode("utf-8"))
         except (UnicodeError, ValueError, RecursionError):
@@ -691,7 +730,7 @@ class RelayDeliveryQueue:
                 sequence = _nonnegative_int(sequence, "sequence")
                 if sequence > MAX_SEQUENCE:
                     return None
-            return {
+            row = {
                 "msg_id": msg_id,
                 "ts": ts,
                 "expires_at": expires_at,
@@ -706,6 +745,16 @@ class RelayDeliveryQueue:
                 "sequence": sequence,
                 "_frame_size": len(frame),
             }
+            if encrypted and self._storage_key is not None:
+                # The file already holds these fields encrypted under the live
+                # key; reuse the exact ciphertext instead of decrypting and
+                # re-encrypting the whole row on the next persist (migration,
+                # limit cleanup, a new row being added).
+                row["_sealed_frame_b64"] = raw["frame_b64"]
+                row["_sealed_preview"] = raw["preview"]
+                row["_sealed_content_hash"] = raw["content_hash"]
+                row["_sealed_epoch"] = self._secret_epoch
+            return row
         except (ValueError, TypeError, OverflowError):
             return None
 
@@ -756,14 +805,46 @@ class RelayDeliveryQueue:
         except UnicodeDecodeError:
             return None
 
-    def _serialize_row(self, row: dict) -> dict:
+    def _sealed_cache_allowed_locked(self) -> bool:
+        if self._storage_key is None:
+            return False
+        return (
+            sum(
+                row["_frame_size"]
+                for queue in self._peers.values()
+                for row in queue.values()
+            )
+            <= _SEALED_CACHE_MAX_RAW_BYTES
+        )
+
+    def _serialize_row(self, row: dict, *, cache_sealed: bool = True) -> dict:
         result = self._public_row(row)
         if self._storage_key is not None:
-            for field in ("frame_b64", "preview", "content_hash"):
-                plaintext = result[field].encode("utf-8")
-                result[field] = base64.b64encode(encrypt(plaintext, self._storage_key)).decode(
-                    "ascii"
-                )
+            epoch = self._secret_epoch
+            cached_for_key = row.get("_sealed_epoch") == epoch
+            for field in _SEALED_FIELDS:
+                cache_name = f"_sealed_{field}"
+                sealed = row.get(cache_name) if (cache_sealed and cached_for_key) else None
+                if not isinstance(sealed, str):
+                    plaintext = result[field].encode("utf-8")
+                    sealed = base64.b64encode(
+                        encrypt(plaintext, self._storage_key)
+                    ).decode("ascii")
+                result[field] = sealed
+                if cache_sealed:
+                    row[cache_name] = sealed
+                else:
+                    row.pop(cache_name, None)
+            if cache_sealed:
+                row["_sealed_epoch"] = epoch
+            else:
+                row.pop("_sealed_epoch", None)
+        else:
+            # Rekeyed to plaintext: cached ciphertext is no longer useful and
+            # must not linger in memory.
+            for field in _SEALED_FIELDS:
+                row.pop(f"_sealed_{field}", None)
+            row.pop("_sealed_epoch", None)
         return result
 
     @staticmethod
