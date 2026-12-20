@@ -443,6 +443,11 @@ class LanRuntime:
     # before transport" (MacBook log, 16:31:55).  Six seconds leaves room for
     # the remaining stages; the host's Bridge::stop waits twelve.
     STOP_TIMEOUT = 6.0
+    # Chat-file transfers between two relay-enrolled devices still use the
+    # relay's ack window and relay-safe chunk size (so a mid-file LAN drop can
+    # fall back), but a LAN-connected peer must not be paced at the broker's
+    # configured bytes/s: that turned a same-Wi-Fi 100 MB send into minutes.
+    LAN_CHAT_FILE_RATE = 8 * 1024 * 1024
     REFRESH_INTERVAL = 0.25
     # How short the gap between two progress events may be.  Progress is
     # reported once per 256 KB chunk and every event costs the desktop a whole
@@ -4009,13 +4014,33 @@ class LanRuntime:
             # The same closure says the relay is not to be trusted with a burst
             # and asks the receiver to acknowledge every chunk it writes, which
             # is what turns "the broker took it" into "the peer has it" (see
-            # ChatManager's CHUNK_ACK_* block).  A LAN peer carries neither tag,
-            # so its transfers keep the blunt loop and its wire format.
+            # ChatManager's CHUNK_ACK_* block).  A LAN-only peer carries neither
+            # tag, so its transfers keep the blunt loop and its wire format.
             send.chunk_ack = True
             # The pace the transfer may hold, in bytes/s: a policy setting, not
             # a property the broker publishes, and the measured difference
             # between a burst it drops and a rate it carries.
-            send.relay_rate = self.config.relay_max_bytes_per_second
+            #
+            # The relay-safe chunk size is kept even when a LAN link is up (so
+            # a mid-transfer fallback can still use the relay), but the relay
+            # rate must not throttle a LAN transfer to 64 KiB/s.  When the peer
+            # is connected directly, start at a LAN-sized ceiling; the ack
+            # mode's loss-halving still walks it down if the route falls back
+            # to a broker mid-file.  Without this a 100 MB file between two
+            # internet-paired devices on the same Wi-Fi took minutes even
+            # though every chunk actually crossed the LAN.
+            lan_connected = False
+            try:
+                lan_connected = peer_id in (self.transport.get_connected_peers() or ())
+            except Exception:
+                lan_connected = False
+            if lan_connected:
+                send.relay_rate = max(
+                    int(self.config.relay_max_bytes_per_second),
+                    self.LAN_CHAT_FILE_RATE,
+                )
+            else:
+                send.relay_rate = self.config.relay_max_bytes_per_second
         return send
 
     def _note_chat_sent(self, peer_id, msg):

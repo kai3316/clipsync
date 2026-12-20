@@ -7,7 +7,9 @@ to avoid expensive OS queries on every clipboard poll.
 Platform support:
   - Windows: ctypes + Win32 API (GetForegroundWindow, GetWindowTextW,
              GetWindowThreadProcessId, QueryFullProcessImageNameW)
-  - macOS:   subprocess + osascript (System Events)
+  - macOS:   in-process NSWorkspace.frontmostApplication via the ctypes ObjC
+             bridge in clipboard_darwin; subprocess + osascript (System
+             Events) only as a fallback when that bridge is unavailable
   - Linux:   subprocess + xdotool + /proc/PID/comm
 """
 
@@ -212,7 +214,67 @@ def _get_active_app_info_windows() -> dict | None:
 # -- macOS -----------------------------------------------------------
 
 
+# Worst case the AppleScript fallback may add to a capture.  On the normal
+# macOS path this is never reached (NSWorkspace answers in-process, below);
+# it bounds the damage when the ctypes bridge is broken and osascript has to
+# be started.  It used to be 2 s, which sat *before* the capture debounce and
+# could stall every copy by that much.
+_OSASCRIPT_TIMEOUT = 0.75
+
+
+def _frontmost_app_via_nsworkspace() -> dict | None:
+    """Active application from AppKit's NSWorkspace, or None.
+
+    A single in-process ObjC call (``clipboard_darwin.get_frontmost_app_info``)
+    with no subprocess: on macOS it returns the localized application name in
+    well under a millisecond, where the old ``osascript`` route paid
+    100-500 ms -- and up to its 2 s timeout -- on every Mac copy, before the
+    capture had even started.  The result keeps the ``{"name", "process",
+    "title"}`` shape; ``title`` is "" because NSWorkspace does not expose the
+    window title (the AppleScript fallback can still supply one).
+
+    Never raises.  Any import/bridge problem returns None so the caller falls
+    back to the AppleScript query.
+    """
+    try:
+        from internal.clipboard.clipboard_darwin import get_frontmost_app_info
+
+        info = get_frontmost_app_info()
+    except Exception:
+        logger.debug("NSWorkspace frontmost-app lookup unavailable", exc_info=True)
+        return None
+    if not isinstance(info, dict):
+        return None
+    name = str(info.get("name") or "").strip()
+    if not name:
+        return None
+    process = str(info.get("process") or "").strip() or name
+    title = str(info.get("title") or "")
+    return {"name": name, "process": process, "title": title}
+
+
 def _get_active_app_info_darwin() -> dict | None:
+    """Active app on macOS: fast NSWorkspace path first, AppleScript fallback.
+
+    The fast path is the one that runs in practice; the osascript fallback is
+    kept for the machines whose ctypes ObjC bridge cannot be built, with a
+    bounded timeout so capture is never stalled for seconds.
+    """
+    try:
+        fast = _frontmost_app_via_nsworkspace()
+    except Exception:
+        # The helper catches its own failures, but the source-tracking lookup
+        # runs on the clipboard poll thread before every capture: nothing here
+        # may escape and kill that thread.
+        logger.debug("NSWorkspace frontmost-app lookup failed", exc_info=True)
+        fast = None
+    if fast is not None:
+        return fast
+    return _get_active_app_info_darwin_osascript()
+
+
+def _get_active_app_info_darwin_osascript() -> dict | None:
+    """Active app via System Events AppleScript (slow fallback; never raises)."""
     try:
         script = (
             'tell application "System Events" to '
@@ -222,7 +284,7 @@ def _get_active_app_info_darwin() -> dict | None:
         result = subprocess.run(
             ["osascript", "-e", script],
             capture_output=True,
-            timeout=2,
+            timeout=_OSASCRIPT_TIMEOUT,
         )
         if result.returncode != 0:
             return None

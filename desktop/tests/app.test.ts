@@ -1080,7 +1080,7 @@ describe("history rendering", () => {
         port: 20000,
         service_type: "_clipsync._tcp.local.",
         web_history_limit: 500,
-        sync_debounce: 0.3,
+        sync_debounce: 0.05,
         log_level: "ERROR",
         dedup_method: "simple",
         low_memory_mode: true,

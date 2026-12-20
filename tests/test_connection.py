@@ -24,6 +24,7 @@ from internal.transport.connection import (
     REJECT_IDENTITY_UNPROVEN,
     REJECT_REMOVED,
     REJECT_UNSPECIFIED,
+    PeerConnection,
     TransportManager,
 )
 
@@ -110,6 +111,24 @@ class MockPairingManager:
         # to do with what the test is checking.  (Signing and verifying are not
         # here: no test reaches a frame with this manager.)
         return os.urandom(32).hex()
+
+
+class _RecordingSocket:
+    def __init__(self):
+        self.options = []
+
+    def setsockopt(self, level, option, value):
+        self.options.append((level, option, value))
+
+
+def test_a_peer_connection_disables_nagle_for_small_frames():
+    """Clipboard frames are tiny; Nagle must not hold them behind a delayed ACK."""
+    conn = PeerConnection.__new__(PeerConnection)
+    conn._sock = _RecordingSocket()
+
+    conn._enable_keepalive()
+
+    assert (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in conn._sock.options
 
 
 def test_send_to_peer_unknown_peer_returns_false():

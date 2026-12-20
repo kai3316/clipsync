@@ -10,6 +10,7 @@ on) across a reload and a legacy schema.
 (merged from test_clipboard_fixes.py)
 """
 
+import ctypes
 import os
 import sqlite3
 import subprocess
@@ -1286,3 +1287,243 @@ def test_a_bare_name_is_not_a_servable_path():
 
     assert file_url_paths(b"notes.txt") == ["notes.txt"]
     assert file_ref.servable_paths(["notes.txt"]) == []
+
+
+# ── macOS source tracking: NSWorkspace fast path, AppleScript fallback ────────
+
+
+@pytest.fixture()
+def active_app_cache():
+    """The source tracker's cache, reset around each test.
+
+    It is module-global state shared by every caller of ``get_active_app_info``,
+    so one test's cached answer would otherwise be another test's answer.
+    """
+    from internal.clipboard import source_tracker as tracker
+
+    tracker._cache_valid = False
+    tracker._cache_value = None
+    tracker._cache_expires = 0.0
+    yield tracker
+    tracker._cache_valid = False
+    tracker._cache_value = None
+    tracker._cache_expires = 0.0
+
+
+def test_macos_source_tracking_prefers_nsworkspace_and_spawns_no_osascript(
+    monkeypatch, active_app_cache
+):
+    """Before every capture the poll thread used to start osascript (100-500 ms+).
+
+    The frontmost application now comes from NSWorkspace in-process.  If a
+    subprocess were still started on this path, the whole latency fix would be
+    paid back before the capture debounce even began.
+    """
+    tracker = active_app_cache
+    monkeypatch.setattr(tracker, "_SYSTEM", "Darwin")
+    fast = {"name": "Safari", "process": "Safari", "title": ""}
+    fast_calls = []
+
+    def fast_lookup():
+        fast_calls.append(1)
+        return fast
+
+    def no_subprocess(*args, **kwargs):
+        raise AssertionError("osascript must not run when NSWorkspace answered")
+
+    monkeypatch.setattr(tracker, "_frontmost_app_via_nsworkspace", fast_lookup)
+    monkeypatch.setattr(tracker.subprocess, "run", no_subprocess)
+
+    assert tracker.get_active_app_info() == fast
+    assert fast_calls == [1]
+
+
+def test_macos_source_tracking_falls_back_to_osascript_with_a_bounded_timeout(
+    monkeypatch, active_app_cache
+):
+    """No NSWorkspace answer (bridge unavailable) -> the old AppleScript query.
+
+    Its timeout is lowered from 2 s to 0.75 s: on the failing machines this is
+    the only query, and it sits before the capture debounce.  The output shape
+    and the "name, pid, title" parse (title may contain ", ") stay unchanged.
+    """
+    tracker = active_app_cache
+    monkeypatch.setattr(tracker, "_SYSTEM", "Darwin")
+    monkeypatch.setattr(tracker, "_frontmost_app_via_nsworkspace", lambda: None)
+    seen = {}
+
+    def fake_run(argv, *args, **kwargs):
+        seen["argv"] = argv
+        seen["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(
+            argv, 0, "Safari, 123, Apple \u2014 Start Page\n".encode(), b""
+        )
+
+    monkeypatch.setattr(tracker.subprocess, "run", fake_run)
+
+    info = tracker.get_active_app_info()
+
+    assert info == {"name": "Safari", "process": "Safari", "title": "Apple \u2014 Start Page"}
+    assert seen["argv"][0] == "osascript"
+    assert seen["timeout"] == 0.75
+    assert seen["timeout"] < 2
+
+
+def test_macos_source_tracking_falls_back_when_the_fast_lookup_raises(
+    monkeypatch, active_app_cache
+):
+    """A broken ObjC bridge must fall back, not kill the clipboard poll thread."""
+    tracker = active_app_cache
+    monkeypatch.setattr(tracker, "_SYSTEM", "Darwin")
+
+    def exploding_fast_path():
+        raise RuntimeError("objc bridge exploded")
+
+    monkeypatch.setattr(tracker, "_frontmost_app_via_nsworkspace", exploding_fast_path)
+    monkeypatch.setattr(
+        tracker.subprocess,
+        "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(argv, 0, b"Finder, 42, \n", b""),
+    )
+
+    info = tracker.get_active_app_info()
+
+    assert info == {"name": "Finder", "process": "Finder", "title": ""}
+
+
+def test_macos_source_tracking_reports_none_instead_of_raising(monkeypatch, active_app_cache):
+    """Both lookups failing is a cached miss, not an exception."""
+    tracker = active_app_cache
+    monkeypatch.setattr(tracker, "_SYSTEM", "Darwin")
+    monkeypatch.setattr(tracker, "_frontmost_app_via_nsworkspace", lambda: None)
+    monkeypatch.setattr(
+        tracker.subprocess,
+        "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(argv, 1, b"", b"not allowed"),
+    )
+
+    assert tracker.get_active_app_info() is None
+
+
+def test_macos_source_tracking_caches_the_fast_answer(monkeypatch, active_app_cache):
+    """Rapid multi-format writes ask again within the TTL; the OS is asked once."""
+    tracker = active_app_cache
+    monkeypatch.setattr(tracker, "_SYSTEM", "Darwin")
+    fast = {"name": "Finder", "process": "Finder", "title": ""}
+    calls = []
+
+    def fast_lookup():
+        calls.append(1)
+        return fast
+
+    monkeypatch.setattr(tracker, "_frontmost_app_via_nsworkspace", fast_lookup)
+
+    assert tracker.get_active_app_info() == fast
+    assert tracker.get_active_app_info() == fast
+    assert len(calls) == 1
+
+
+class _FakeMsgSend:
+    """Callable with settable argtypes/restype, like a ctypes function pointer."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, target, selector, *args):
+        return self.owner._send(target, selector, *args)
+
+
+class _FakeObjc:
+    """Just enough of the libobjc surface for get_frontmost_app_info()."""
+
+    def __init__(self, localized_name="Safari", bundle_id="com.apple.Safari"):
+        self.localized_name = localized_name
+        self.bundle_id = bundle_id
+        self.objc_msgSend = _FakeMsgSend(self)
+        self.sent = []
+        self._buffers = []
+
+    def objc_getClass(self, name):
+        return name.decode()
+
+    def sel_registerName(self, name):
+        return name.decode()
+
+    def _ptr(self, text):
+        buf = ctypes.create_string_buffer(text.encode("utf-8"))
+        self._buffers.append(buf)
+        return ctypes.cast(buf, ctypes.c_void_p).value
+
+    def _send(self, target, selector, *args):
+        self.sent.append((target, selector))
+        if target == "NSWorkspace" and selector == "sharedWorkspace":
+            return "workspace"
+        if target == "workspace" and selector == "frontmostApplication":
+            return "app"
+        if target == "app" and selector == "localizedName":
+            return "name-ns" if self.localized_name is not None else None
+        if target == "app" and selector == "bundleIdentifier":
+            return "bundle-ns" if self.bundle_id is not None else None
+        if target == "name-ns" and selector == "UTF8String":
+            return self._ptr(self.localized_name)
+        if target == "bundle-ns" and selector == "UTF8String":
+            return self._ptr(self.bundle_id)
+        return None
+
+
+def _wire_fake_objc(monkeypatch, fake):
+    monkeypatch.setattr(darwin, "sys", type("S", (), {"platform": "darwin"})())
+    monkeypatch.setattr(darwin, "_init_nspasteboard", lambda: (fake, object()))
+    monkeypatch.setattr(darwin, "_autorelease_pool_push", lambda objc: "pool")
+    monkeypatch.setattr(darwin, "_autorelease_pool_drain", lambda objc, pool: None)
+
+
+def test_the_frontmost_app_comes_from_nsworkspace_without_a_subprocess(monkeypatch):
+    """The in-process fast path: sharedWorkspace -> frontmostApplication -> localizedName."""
+    fake = _FakeObjc("Safari", "com.apple.Safari")
+    _wire_fake_objc(monkeypatch, fake)
+
+    assert darwin.get_frontmost_app_info() == {
+        "name": "Safari",
+        "process": "Safari",
+        "title": "",
+    }
+    assert ("NSWorkspace", "sharedWorkspace") in fake.sent
+    assert ("workspace", "frontmostApplication") in fake.sent
+    assert ("app", "localizedName") in fake.sent
+
+
+def test_a_helper_without_a_localized_name_falls_back_to_its_bundle_id(monkeypatch):
+    """Some agents have no localizedName; the bundle id still identifies them."""
+    fake = _FakeObjc(None, "com.example.helper")
+    _wire_fake_objc(monkeypatch, fake)
+
+    assert darwin.get_frontmost_app_info() == {
+        "name": "helper",
+        "process": "helper",
+        "title": "",
+    }
+
+
+def test_frontmost_app_info_is_none_off_macos_without_touching_the_bridge(monkeypatch):
+    """Windows tests never enter the ObjC runtime."""
+    calls = []
+    monkeypatch.setattr(darwin, "sys", type("S", (), {"platform": "win32"})())
+    monkeypatch.setattr(darwin, "_init_nspasteboard", lambda: calls.append(1))
+
+    assert darwin.get_frontmost_app_info() is None
+    assert calls == []
+
+
+def test_frontmost_app_info_never_raises_when_the_bridge_fails(monkeypatch):
+    """A failed lookup returns None (so osascript can be tried), never raises."""
+    monkeypatch.setattr(darwin, "sys", type("S", (), {"platform": "darwin"})())
+
+    def broken_bridge():
+        raise RuntimeError("no libobjc")
+
+    monkeypatch.setattr(darwin, "_init_nspasteboard", broken_bridge)
+
+    assert darwin.get_frontmost_app_info() is None

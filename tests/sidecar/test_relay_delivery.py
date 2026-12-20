@@ -1211,7 +1211,13 @@ def test_an_internet_only_peer_gets_relay_safe_file_chunks(relay_rig):
     # costs a LAN-connected peer a little framing and makes the route change
     # work.
     transport.connected.add("remote")
-    assert runtime._chat_send_fn("remote").chunk_size == big.chunk_size
+    lan_send = runtime._chat_send_fn("remote")
+    assert lan_send.chunk_size == big.chunk_size
+    # The ack protocol stays armed for a possible relay fallback, but its
+    # initial pace must not be the relay's 64 KiB/s on a live LAN link.
+    assert lan_send.chunk_ack is True
+    assert lan_send.relay_rate == runtime.LAN_CHAT_FILE_RATE
+    assert lan_send.relay_rate > runtime.config.relay_max_bytes_per_second
 
     # A peer with no relay credential is untouched: it has no fallback to size
     # for, and keeps the LAN wire format peers already speak.

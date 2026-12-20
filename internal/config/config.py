@@ -165,6 +165,14 @@ _V6_DEFAULT_COMPANION_REMOTE_BROKERS = (
     "wss://test.mosquitto.org:8081/mqtt",
 )
 
+# The capture defaults v7-and-earlier builds shipped, kept only for the one-way
+# v8 migration.  A stored value still equal to one of these was never edited by
+# the user, so v8 may replace it with the faster default (0.05 s debounce,
+# 0.1 s poll); any other value is a choice and is left alone.  A v8 config is
+# never touched, even if it spells out the old 0.3 / 1.0 on purpose.
+_V7_DEFAULT_SYNC_DEBOUNCE = 0.3
+_V7_DEFAULT_CLIPBOARD_POLL_INTERVAL = 1.0
+
 
 @dataclass
 class Config:
@@ -178,8 +186,12 @@ class Config:
     # Ctrl+1…9 away from every other application; v6 turns launch-at-login on
     # by default, because a clipboard manager that is not running cannot paste;
     # v7 replaces the old shipped relay defaults with secure-first lists (see
-    # DEFAULT_RELAY_PRIVATE_BROKERS / DEFAULT_COMPANION_REMOTE_BROKERS).
-    config_version: int = 7
+    # DEFAULT_RELAY_PRIVATE_BROKERS / DEFAULT_COMPANION_REMOTE_BROKERS);
+    # v8 shortens the capture defaults to sync_debounce=0.05 and
+    # clipboard_poll_interval=0.1 so a copy reaches the other machine without
+    # the old ~0.3 s quiet window / ~1 s poll wait, migrating only configs that
+    # still carry the old defaults (see load()).
+    config_version: int = 8
     device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     device_name: str = field(default_factory=platform.node)
     port: int = 19990
@@ -222,8 +234,14 @@ class Config:
     # backups have their own, separate retention.
     auto_backup_keep: int = 7
     file_receive_dir: str = ""
-    sync_debounce: float = 0.3
-    clipboard_poll_interval: float = 1.0
+    # How long a local clipboard change waits for the clipboard to go quiet
+    # before it is read and sent.  Short on purpose: the old 0.3 s was most of
+    # the perceived latency for a text copy, while the crossed-write decision
+    # keeps its own floor (CROSSED_WRITE_GRACE in sync/manager.py).
+    sync_debounce: float = 0.05
+    # How often poll-based monitors (macOS) read NSPasteboard.changeCount.  The
+    # old 1.0 s meant a copy could wait a full second before capture even began.
+    clipboard_poll_interval: float = 0.1
     max_reconnect_attempts: int = 10
     transfer_timeout: float = 120.0
     log_level: str = "INFO"
@@ -1469,6 +1487,23 @@ def load() -> Config:
                 ):
                     cfg.companion_remote_brokers = list(DEFAULT_COMPANION_REMOTE_BROKERS)
                 cfg.config_version = 7
+            # v8: the capture defaults are faster now — a 0.05 s debounce and a
+            # 0.1 s poll instead of 0.3 s / 1.0 s.  Only a stored value that is
+            # still exactly the old default is rewritten: it is what a config
+            # that never touched these settings carries, and changing only the
+            # dataclass default would never reach an installed machine (the
+            # old value is saved in its config.json).  A custom value is a
+            # choice and is kept; a v8 config is never touched again, so an
+            # explicit 0.3 / 1.0 the user wrote later is respected.  The
+            # comparisons are on the validated fields (see the loader above),
+            # so a hand-edited value is either clamped/rejected first or
+            # compared in its stored type.
+            if data.get("config_version", 1) < 8:
+                if cfg.sync_debounce == _V7_DEFAULT_SYNC_DEBOUNCE:
+                    cfg.sync_debounce = Config.sync_debounce
+                if cfg.clipboard_poll_interval == _V7_DEFAULT_CLIPBOARD_POLL_INTERVAL:
+                    cfg.clipboard_poll_interval = Config.clipboard_poll_interval
+                cfg.config_version = 8
             # Migrate from legacy dict-format peers (pre-list) to list format:
             #   {"device_id": {device_name, public_key_pem, paired, notes}, ...}
             cfg.peers = _parse_peer_list(data, "peers")
@@ -1505,7 +1540,7 @@ def _read_stored_config(config_path: Path) -> dict | None:
 
 def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
     with config_lock:
-        cfg.config_version = 7
+        cfg.config_version = 8
         config_dir = _config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
         config_path = _config_path()

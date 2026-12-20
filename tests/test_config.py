@@ -463,7 +463,7 @@ def test_the_shipped_relay_defaults_are_secure_first():
     from internal.config.config import DEFAULT_RELAY_PRIVATE_BROKERS
 
     cfg = config_module.Config()
-    assert cfg.config_version == 7
+    assert cfg.config_version == 8
     assert cfg.relay_private_brokers == list(DEFAULT_RELAY_PRIVATE_BROKERS)
     assert cfg.relay_private_brokers == [
         "mqtts://mqttyyc.top:8883",
@@ -516,7 +516,7 @@ def test_a_v6_config_with_the_old_default_lists_is_upgraded(tmp_path, monkeypatc
         "wss://broker.hivemq.com:8884/mqtt",
         "wss://test.mosquitto.org:8081/mqtt",
     ]
-    assert cfg.config_version == 7
+    assert cfg.config_version == 8
 
 
 def test_the_v7_broker_migration_is_one_way_and_idempotent(tmp_path, monkeypatch):
@@ -537,10 +537,10 @@ def test_the_v7_broker_migration_is_one_way_and_idempotent(tmp_path, monkeypatch
     cfg = config_module.load()
     config_module.save(cfg)
     raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
-    assert raw["config_version"] == 7
+    assert raw["config_version"] == 8
 
     reloaded = config_module.load()
-    assert reloaded.config_version == 7
+    assert reloaded.config_version == 8
     assert reloaded.relay_private_brokers == [
         "mqtts://mqttyyc.top:8883",
         "wss://mqttyyc.top:8084/mqtt",
@@ -636,6 +636,102 @@ def test_an_absent_broker_key_keeps_the_new_default(tmp_path, monkeypatch, field
         assert cfg.relay_private_brokers == list(DEFAULT_RELAY_PRIVATE_BROKERS)
     else:
         assert cfg.companion_remote_brokers == list(DEFAULT_COMPANION_REMOTE_BROKERS)
+
+
+# ── v8: fast capture defaults (debounce 0.05 s, poll 0.1 s) ───────────
+
+
+def test_the_capture_defaults_are_fast():
+    """A fresh install (and a config without these keys) is fast out of the box."""
+    cfg = config_module.Config()
+    assert cfg.config_version == 8
+    assert cfg.sync_debounce == 0.05
+    assert cfg.clipboard_poll_interval == 0.1
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        # Both untouched old defaults move to the fast pair.
+        ({"sync_debounce": 0.3, "clipboard_poll_interval": 1.0}, (0.05, 0.1)),
+        # Only the field still at its old default moves; a custom sibling stays.
+        ({"sync_debounce": 0.3, "clipboard_poll_interval": 2.0}, (0.05, 2.0)),
+        ({"sync_debounce": 0.5, "clipboard_poll_interval": 1.0}, (0.5, 0.1)),
+        # A custom pair is a choice: neither is touched.
+        ({"sync_debounce": 0.5, "clipboard_poll_interval": 2.0}, (0.5, 2.0)),
+        # A key never written keeps the new default.
+        ({}, (0.05, 0.1)),
+    ],
+)
+def test_a_v7_config_only_moves_the_untouched_old_capture_defaults(
+    tmp_path, monkeypatch, stored, expected
+):
+    """Only the exact old defaults are rewritten; custom values are kept.
+
+    An installed config already stores ``sync_debounce: 0.3`` and
+    ``clipboard_poll_interval: 1.0``, so changing the dataclass default alone
+    would leave every existing user on the slow capture path.  The one-way v8
+    migration moves only those exact values.
+    """
+    config_module = _point_config_at(
+        tmp_path, monkeypatch, {"config_version": 7, **stored}
+    )
+    cfg = config_module.load()
+    assert (cfg.sync_debounce, cfg.clipboard_poll_interval) == expected
+    assert cfg.config_version == 8
+
+
+def test_an_older_config_with_the_old_capture_defaults_also_moves(tmp_path, monkeypatch):
+    """The v8 rule applies to every pre-v8 schema, not only v7."""
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {"config_version": 6, "sync_debounce": 0.3, "clipboard_poll_interval": 1.0},
+    )
+    cfg = config_module.load()
+    assert (cfg.sync_debounce, cfg.clipboard_poll_interval) == (0.05, 0.1)
+    assert cfg.config_version == 8
+
+
+def test_the_v8_capture_migration_is_one_way_and_saves_v8(tmp_path, monkeypatch):
+    """After one load+save the file says v8 with the fast values; reload is a no-op."""
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {"config_version": 7, "sync_debounce": 0.3, "clipboard_poll_interval": 1.0},
+    )
+    cfg = config_module.load()
+    assert (cfg.sync_debounce, cfg.clipboard_poll_interval) == (0.05, 0.1)
+
+    config_module.save(cfg)
+    raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+    assert raw["config_version"] == 8
+    assert raw["sync_debounce"] == 0.05
+    assert raw["clipboard_poll_interval"] == 0.1
+
+    reloaded = config_module.load()
+    assert reloaded.config_version == 8
+    assert (reloaded.sync_debounce, reloaded.clipboard_poll_interval) == (0.05, 0.1)
+
+
+def test_a_v8_config_keeps_an_explicit_old_default(tmp_path, monkeypatch):
+    """Once the file says v8, 0.3 / 1.0 written on purpose is a user choice."""
+    config_module = _point_config_at(
+        tmp_path,
+        monkeypatch,
+        {"config_version": 8, "sync_debounce": 0.3, "clipboard_poll_interval": 1.0},
+    )
+    cfg = config_module.load()
+    assert cfg.sync_debounce == 0.3
+    assert cfg.clipboard_poll_interval == 1.0
+    assert cfg.config_version == 8
+
+    # And a save/load round trip does not "migrate" them either.
+    config_module.save(cfg)
+    reloaded = config_module.load()
+    assert reloaded.sync_debounce == 0.3
+    assert reloaded.clipboard_poll_interval == 1.0
+    assert reloaded.config_version == 8
 
 
 @pytest.fixture()

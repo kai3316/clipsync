@@ -23,12 +23,22 @@ from internal.sync.receipts import ReceiptTracker
 
 logger = logging.getLogger(__name__)
 
-# Minimum interval between outgoing syncs (debounce).
-# Set to 0.5 s so multi-step clipboard writes (TEXT → HTML → RTF / image)
-# are coalesced into a single read.  Applications that write formats
-# sequentially typically finish within 200–400 ms; 500 ms covers the
-# vast majority of cases without feeling sluggish.
-SYNC_DEBOUNCE = 0.5
+# Default quiet window before a local clipboard change is read and sent.
+# Short (50 ms) on purpose: the clipboard is already settled for the common
+# text/image copy, and the old 0.3 s quiet window was most of the perceived
+# latency a user saw between copying on one machine and pasting on the other.
+# Multi-step clipboard writes are still coalesced by the timer reset in
+# _on_clipboard_change; rich formats that take longer are picked up by
+# capture_with_retry.  The live value comes from Config.sync_debounce.
+SYNC_DEBOUNCE = 0.05
+# Minimum window (seconds) after a local clipboard event during which an
+# arriving remote clip is treated as a crossed write (local copy wins the
+# clipboard, the remote clip is still recorded in history).  Decoupled from
+# the (now much shorter) debounce so the safety of "both copied at nearly the
+# same moment" does not shrink with the latency fix: the local event is
+# stamped when the clipboard changes, while the capture that proves it runs a
+# debounce later.  A user-configured debounce longer than this still governs.
+CROSSED_WRITE_GRACE = 0.25
 # Hash ring size for recently-synced content dedup
 DEDUP_RING_SIZE = 64
 # How long (seconds) a hash keeps suppressing re-captures.  The ring exists
@@ -77,7 +87,7 @@ class SyncManager:
         writer=None,
         monitor=None,
         history: ClipboardHistoryDB | None = None,
-        sync_debounce: float = 0.3,
+        sync_debounce: float = SYNC_DEBOUNCE,
         retry_enabled: bool = True,
     ):
         self._device_id = device_id
@@ -360,9 +370,10 @@ class SyncManager:
         A write the app performs for the user (a pulled remote file handed over
         as if it had been copied here) is not a local copy: without this the
         monitor would report it as one and broadcast it straight back to the
-        machine it came from.  The window is the receive path's own — its
-        debounce plus the monitor's longest poll gap — so a re-encoded read-back
-        cannot land after it expires either.
+        machine it came from.  The window is the receive path's own — the
+        capture debounce plus the monitor's longest poll gap and a small
+        margin (on a default Mac: 0.05 + 0.4 + 0.2 = 0.65 s) — so a re-encoded
+        read-back cannot land after it expires either.
 
         Public because the paste completion in the runtime needs it too, and the
         two paths writing that window by hand is how they would drift apart.
@@ -484,15 +495,22 @@ class SyncManager:
 
             # Crossed writes: near-simultaneous copies should resolve by copy
             # time, not arrival order.  If the local clipboard changed very
-            # recently, the local copy is probably newer — keep it.  The remote
-            # clip is still history: dropping it here used to lose the row
-            # entirely, and a user reading the list cannot tell a lost clip
-            # from one that never left the peer.
+            # recently, the local copy is probably newer — keep it.  "Recently"
+            # has a floor of CROSSED_WRITE_GRACE on top of the configured
+            # debounce: the debounce itself is now 0.05 s (the capture is read
+            # that soon after the event), and using it alone would let a remote
+            # clip arriving 0.1 s after a local copy overwrite it during the
+            # gap between the event and its capture.  A debounce longer than
+            # the floor (e.g. a user's 0.5 s) still extends the window.  The
+            # remote clip is still history: dropping it here used to lose the
+            # row entirely, and a user reading the list cannot tell a lost
+            # clip from one that never left the peer.
             #
             # Flagged inside the lock and handled outside it: the history-only
             # path takes the lock again, and this lock is not re-entrant.
             crossed = bool(self._local_capture_active) or (
-                time.time() - self._last_local_copy_time < self._sync_debounce
+                time.time() - self._last_local_copy_time
+                < max(self._sync_debounce, CROSSED_WRITE_GRACE)
             )
         if crossed:
             return self._record_history_only(msg, "crossed-write", via_relay)
@@ -537,7 +555,12 @@ class SyncManager:
 
             # Suppress the platform monitor for its longest (idle) poll interval
             # so the write — and any re-encoded read-back (e.g. BMP/TIFF -> PNG
-            # on Linux/macOS) — is not re-detected.  The loop-prevention
+            # on Linux/macOS) — is not re-detected.  The window is the capture
+            # debounce plus that worst-case poll gap plus a margin; macOS
+            # reports its pbpaste fallback interval (0.4 s) as the gap even
+            # when changeCount polling runs faster, so the fast 0.1 s poll
+            # does not shorten the protection and a default Mac suppresses
+            # for 0.65 s instead of the old 1.5 s.  The loop-prevention
             # bookkeeping (_dedup_ring_remember / _last_*_hash) happens AFTER
             # the write lands (see below), so a failed write cannot poison the
             # dedup state and silently drop the sender's retry.

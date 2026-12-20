@@ -395,6 +395,13 @@ class PeerConnection:
         (a peer that vanished without RST) are detected quickly. Best-effort:
         some platforms or socket wrappers don't support these options."""
         try:
+            # Disable Nagle's algorithm.  Clipboard frames are small and sent
+            # one at a time; with Nagle on, the second half of a text/HTML
+            # frame can sit behind the peer's delayed ACK (~40ms on LAN, more
+            # on Wi-Fi).  File chunks and the request/ack handshake benefit
+            # for the same reason.  Best-effort: a test double or an exotic
+            # socket may not implement TCP_NODELAY.
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             if hasattr(socket, "TCP_KEEPIDLE"):
                 self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, KEEPALIVE_IDLE)

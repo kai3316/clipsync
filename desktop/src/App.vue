@@ -5548,8 +5548,8 @@ async function saveSettings() {
     const storedNumbers = {
       port: clampNumber(settings.value.port, 19990, 1024, 65535),
       web_history_limit: clampNumber(settings.value.web_history_limit, 30, 1, 500),
-      sync_debounce: clampNumber(settings.value.sync_debounce, 0.3, 0.05, 10),
-      clipboard_poll_interval: clampNumber(settings.value.clipboard_poll_interval, 1, 0.1, 60),
+      sync_debounce: clampNumber(settings.value.sync_debounce, 0.05, 0.05, 10),
+      clipboard_poll_interval: clampNumber(settings.value.clipboard_poll_interval, 0.1, 0.1, 60),
       transfer_timeout: clampNumber(settings.value.transfer_timeout, 120, 5, 3600),
       max_reconnect_attempts: clampNumber(settings.value.max_reconnect_attempts, 10, 0, 100),
       // The three file limits, clamped the same way: typed numbers rather than

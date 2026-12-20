@@ -17,6 +17,7 @@ import logging
 import os
 import plistlib
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,7 +34,16 @@ from internal.clipboard.format import (
 
 logger = logging.getLogger(__name__)
 
-POLL_INTERVAL = 0.4
+# How often the changeCount monitor polls by default.  The live value comes
+# from Config.clipboard_poll_interval (0.1 s), which LanRuntime passes through
+# create_monitor; macOS has no event-driven clipboard API, so this poll is the
+# capture latency for everything copied here.
+POLL_INTERVAL = 0.1
+# Floor for the pbpaste hash fallback's poll interval.  That path spawns two
+# subprocesses per poll, so it must never inherit the fast changeCount cadence
+# (0.1 s would be twenty spawns a second, forever).  0.4 s is the old default
+# and about five spawns a second.
+_FALLBACK_POLL_FLOOR = 0.4
 
 # ---------------------------------------------------------------------------
 # ctypes → Objective-C runtime bridge for NSPasteboard
@@ -1376,6 +1386,176 @@ class _ClipboardWriter(ClipboardWriter):
 # Clipboard monitor
 # ---------------------------------------------------------------------------
 
+# Source application: the frontmost app via NSWorkspace, in-process.
+
+
+def _nsstring_value(objc, ns_string) -> str:
+    """Decode an NSString (or nil) to a Python str; "" when empty/unreadable."""
+    if not ns_string:
+        return ""
+    try:
+        sel_utf8 = objc.sel_registerName(b"UTF8String")
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        objc.objc_msgSend.restype = ctypes.c_void_p
+        c_str = objc.objc_msgSend(ns_string, sel_utf8)
+        if not c_str:
+            return ""
+        raw = ctypes.c_char_p(c_str).value
+        if not raw:
+            return ""
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        logger.debug("Could not decode an NSString from the ObjC bridge", exc_info=True)
+        return ""
+
+
+def get_frontmost_app_info() -> dict | None:
+    """Frontmost application via AppKit NSWorkspace, in-process and fast.
+
+    Returns ``{"name", "process", "title"}`` like ``source_tracker``'s other
+    backends (``title`` is "" here: NSWorkspace exposes no window title), or
+    None when the app cannot be determined.  This replaces the AppleScript
+    round trip on the common macOS path: ``osascript`` with System Events took
+    roughly 100-500 ms and could block up to its 2 s timeout *before* the
+    capture debounce even started, so every Mac copy paid it before anything
+    was sent.  NSWorkspace is a few ObjC messages through the existing ctypes
+    bridge and needs no subprocess or TCC prompt.
+
+    Never raises: any bridge failure (or running off macOS) returns None and
+    the caller falls back to the AppleScript query.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        objc, _pb = _init_nspasteboard()
+        if not objc:
+            return None
+        with _objc_lock:
+            pool = None
+            try:
+                pool = _autorelease_pool_push(objc)
+                workspace_cls = objc.objc_getClass(b"NSWorkspace")
+                sel_shared = objc.sel_registerName(b"sharedWorkspace")
+                objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                objc.objc_msgSend.restype = ctypes.c_void_p
+                workspace = objc.objc_msgSend(workspace_cls, sel_shared)
+                if not workspace:
+                    return None
+                sel_front = objc.sel_registerName(b"frontmostApplication")
+                frontmost = objc.objc_msgSend(workspace, sel_front)
+                if not frontmost:
+                    return None
+                sel_name = objc.sel_registerName(b"localizedName")
+                name = _nsstring_value(objc, objc.objc_msgSend(frontmost, sel_name))
+                if not name.strip():
+                    # A helper with no localized name still has a bundle id;
+                    # use its last component so app filtering has something
+                    # meaningful to match, and only give up if both are empty.
+                    sel_bundle = objc.sel_registerName(b"bundleIdentifier")
+                    bundle = _nsstring_value(objc, objc.objc_msgSend(frontmost, sel_bundle))
+                    if not bundle.strip():
+                        return None
+                    name = bundle.rsplit(".", 1)[-1]
+                name = name.strip()
+                # NSWorkspace has no window title without the Accessibility
+                # API, so title stays "".  ``process`` is the localized app
+                # name, the same string the osascript path used for both
+                # name and process, so existing app_filter_list patterns keep
+                # matching.
+                return {"name": name, "process": name, "title": ""}
+            finally:
+                if pool is not None:
+                    _autorelease_pool_drain(objc, pool)
+    except Exception:
+        logger.debug("NSWorkspace frontmostApplication failed", exc_info=True)
+        return None
+
+
+# App Nap: macOS may throttle timers of a background app whose windows are all
+# hidden (the sidecar is exactly that), stretching a 0.1 s poll or a 50 ms
+# capture Timer until the user brings the app forward — the "only arrives after
+# I open the menu" report.  NSProcessInfo's activity assertion opts this
+# process out for as long as it is held.  The option values are the AppKit
+# constants NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FFFFFF) and
+# NSActivityLatencyCritical (0xFF00000000): timers stay at full rate, while
+# the machine is still allowed to idle-sleep normally.
+_NSACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP = 0x00FFFFFF
+_NSACTIVITY_LATENCY_CRITICAL = 0xFF00000000
+# The activity token must stay referenced for the whole process life; keeping
+# it in a module global is what holds the assertion.  It is deliberately never
+# ended: the monitor lives as long as the process, and a restart of the
+# monitor should not briefly drop the opt-out.
+_app_nap_activity_token = None
+
+
+def _begin_app_nap_activity() -> bool:
+    """Ask macOS not to App Nap this process while it runs a clipboard monitor.
+
+    Best effort only: returns True when the activity assertion was taken and
+    False otherwise.  Every failure is logged at debug level and swallowed -- a
+    throttled timer is a latency problem, but a failed opt-out must never
+    become a startup or capture problem.  Never runs at import time and is a
+    no-op off macOS (so tests on Windows never reach the ObjC runtime); the
+    monitor calls it from ``start()``.
+    """
+    global _app_nap_activity_token
+    if _app_nap_activity_token is not None:
+        return True
+    if sys.platform != "darwin":
+        return False
+    try:
+        objc, _pb = _init_nspasteboard()
+        if not objc:
+            logger.debug("App Nap opt-out skipped: ObjC bridge unavailable")
+            return False
+        with _objc_lock:
+            ns_process_info_cls = objc.objc_getClass(b"NSProcessInfo")
+            sel_process_info = objc.sel_registerName(b"processInfo")
+            objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            objc.objc_msgSend.restype = ctypes.c_void_p
+            process_info = objc.objc_msgSend(ns_process_info_cls, sel_process_info)
+            if not process_info:
+                logger.debug("App Nap opt-out skipped: +[NSProcessInfo processInfo] was nil")
+                return False
+            # An autoreleased NSString is fine here: it is consumed by the
+            # beginActivity call below, and this thread's missing pool only
+            # means one tiny string is never freed.
+            reason = _nsstring(objc, b"ClipSync clipboard capture")
+            if not reason:
+                logger.debug("App Nap opt-out skipped: could not build the reason string")
+                return False
+            sel_begin = objc.sel_registerName(b"beginActivityWithOptions:reason:")
+            objc.objc_msgSend.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_ulonglong,
+                ctypes.c_void_p,
+            ]
+            objc.objc_msgSend.restype = ctypes.c_void_p
+            token = objc.objc_msgSend(
+                process_info,
+                sel_begin,
+                _NSACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP
+                | _NSACTIVITY_LATENCY_CRITICAL,
+                reason,
+            )
+            if not token:
+                logger.debug("App Nap opt-out refused: beginActivity returned nil")
+                return False
+            # The token is what keeps the assertion alive: when it is
+            # deallocated the activity ends.  It comes back autoreleased, so
+            # retain it explicitly and hold the pointer in the module global
+            # (never released, never ended) for the life of the process.
+            sel_retain = objc.sel_registerName(b"retain")
+            objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            objc.objc_msgSend.restype = ctypes.c_void_p
+            _app_nap_activity_token = objc.objc_msgSend(token, sel_retain) or token
+            logger.info("App Nap throttling disabled for clipboard capture")
+            return True
+    except Exception:
+        logger.debug("App Nap opt-out failed; timers may be throttled", exc_info=True)
+        return False
+
 
 class DarwinClipboardMonitor(ClipboardMonitor):
     """Poll-based clipboard monitor for macOS.
@@ -1383,17 +1563,37 @@ class DarwinClipboardMonitor(ClipboardMonitor):
     Uses NSPasteboard.changeCount via the ctypes bridge as the primary
     change-detection mechanism.  Falls back to content hashing (pbpaste)
     if the ctypes bridge fails to initialise.
+
+    The changeCount loop polls at the configured ``poll_interval`` (0.1 s by
+    default, from Config.clipboard_poll_interval).  The pbpaste fallback is
+    far more expensive per poll and keeps its own floor (0.4 s); that longer
+    interval is what the monitor reports as ``max_poll_interval`` so a
+    writer's suppression window covers whichever loop actually runs.
     """
 
     def __init__(self, poll_interval: float = POLL_INTERVAL):
         self._running = False
         self._thread = None
         self._callback = None
-        # Polls at a fixed cadence -- there is no idle back-off here, so the
-        # interval itself is the longest gap and is declared as such.
-        self.max_poll_interval = poll_interval
+        # The changeCount path polls at the configured cadence.  It is cheap
+        # (one NSPasteboard property read, no subprocess), which is why the
+        # default is 0.1 s.
+        self._poll_interval = float(poll_interval)
+        # The hash fallback spawns `pbpaste` processes (two per hash, plus the
+        # image read), so it never polls faster than the floor even when the
+        # changeCount cadence handed in is 0.1 s.
+        self._fallback_poll_interval = max(self._poll_interval, _FALLBACK_POLL_FLOOR)
+        # Polls happen at a fixed cadence -- there is no idle back-off -- so
+        # the longest gap is the fallback's interval (the slowest loop the
+        # monitor can actually run), not the faster changeCount interval.
+        # SyncManager reads this at construction for its suppression window.
+        self.max_poll_interval = self._fallback_poll_interval
 
     def start(self, callback):
+        # Take the App Nap assertion before the poll timer starts so the very
+        # first copy already benefits from full-rate timers.  No-op off macOS;
+        # failures are debug-logged and never prevent the monitor starting.
+        _begin_app_nap_activity()
         logger.info("Clipboard monitor started")
         self._callback = callback
         self._running = True
@@ -1424,7 +1624,7 @@ class DarwinClipboardMonitor(ClipboardMonitor):
 
     def _poll_change_count(self, last_cc: int):
         while self._running:
-            time.sleep(self.max_poll_interval)
+            time.sleep(self._poll_interval)
             current = _pb_change_count()
             if current is not None and current != last_cc:
                 last_cc = current
@@ -1433,16 +1633,18 @@ class DarwinClipboardMonitor(ClipboardMonitor):
     def _poll_hash(self):
         # Seeded empty rather than with a hash taken here.  Taking one before the loop and
         # another inside it meant two `_get_content_hash()` calls per poll, and each of
-        # those spawns `pbpaste` twice -- so at POLL_INTERVAL 0.4s the fallback path cost
+        # those spawns `pbpaste` twice -- so at the old 0.4s default the fallback path cost
         # **ten process spawns a second, forever**, on the machines least able to afford it:
-        # the ones whose ctypes bridge failed, which is why they are here at all.
+        # the ones whose ctypes bridge failed, which is why they are here at all.  It
+        # therefore polls at `_fallback_poll_interval` (never below 0.4 s), not at the fast
+        # changeCount cadence the caller configured.
         #
         # Nothing is lost by starting empty: the first iteration computes a hash, it differs
         # from "", and the change that would have been reported immediately is reported one
         # poll interval later.
         last_hash = ""
         while self._running:
-            time.sleep(self.max_poll_interval)
+            time.sleep(self._fallback_poll_interval)
             current = self._get_content_hash()
             if current == last_hash:
                 continue
