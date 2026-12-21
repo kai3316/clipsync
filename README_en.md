@@ -26,6 +26,10 @@
 
 ---
 
+> **Final release 1.4.6 · no longer maintained (2026-12-21)**
+>
+> 1.4.6 is the last version of ClipSync. The project is no longer maintained as of 2026-12-21: **there will be no new features, compatibility updates or security updates**. Security reports are no longer guaranteed a response or a fix after 2026-12-21; you are welcome to leave reproduction steps in [Issues](https://github.com/kai3316/clipsync/issues) for other users. The existing 1.4.6 installers, update manifest and source remain available as-is. GitHub Releases and the Cloudflare R2 mirror are best-effort, with no long-term availability or SLA; if the `kai3316.dpdns.org` / `dl.kai3316.dpdns.org` domains or R2 stop working, treat [GitHub Releases](https://github.com/kai3316/clipsync/releases) as the source of truth. Installed copies keep working for offline, LAN and internet sync. The sponsor page remains only as a thank-you for past work; it no longer stands for continued maintenance or updates. See the [final maintenance notice](docs/FINAL-MAINTENANCE.md).
+
 ## What it is
 
 ClipSync lets you copy and paste naturally between computers: copy on one, paste on another. Text, pictures, links and files all work.
@@ -62,18 +66,34 @@ The first time two devices connect, both show the same 8-digit number. Check tha
 
 ## Download
 
-Get the installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest):
+Get the installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest) (final release 1.4.6):
 
 | System | Installer |
 |---|---|
-| Windows 10 / 11 (64-bit) | `ClipSync_<version>_x64-setup.exe` |
-| macOS 12+ (Apple silicon) | `ClipSync_<version>_aarch64.dmg` |
-| macOS 12+ (Intel) | `ClipSync_<version>_x64.dmg` |
-| Linux (x86_64) | `ClipSync_<version>_amd64.deb` or `.AppImage` |
-| Linux (ARM64) | `ClipSync_<version>_arm64.deb` or `.AppImage` |
+| Windows 10 / 11 (64-bit) | `ClipSync_1.4.6_x64-setup.exe` |
+| macOS 12+ (Apple silicon) | `ClipSync_1.4.6_aarch64.dmg` |
+| macOS 12+ (Intel) | `ClipSync_1.4.6_x64.dmg` |
+| Linux (x86_64) | `ClipSync_1.4.6_amd64.deb` or `.AppImage` |
+| Linux (ARM64, best-effort build) | `ClipSync_1.4.6_arm64.deb` or `ClipSync_1.4.6_aarch64.AppImage` |
 
-Download, install and open. If macOS cannot verify ClipSync on first launch, right-click it in Finder and choose Open.
-A Cloudflare mirror is also available: [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+Download, install and open. **macOS 12 (Monterey) or later is required**; use the Apple silicon or Intel DMG above for your Mac. The app is only ad-hoc signed, uses no Developer ID and is not notarized by Apple, so Gatekeeper blocks the first launch:
+
+- **macOS 15 (Sequoia) and later**: if double-clicking is blocked, open System Settings → Privacy & Security → Security, click "Open Anyway", enter your password and confirm. macOS 15 removed the Finder right-click → Open bypass.
+- **macOS 12–14**: right-click ClipSync in Finder, choose Open and confirm.
+- If it still says the app is damaged or will not open, run `xattr -dr com.apple.quarantine /Applications/ClipSync.app` in Terminal and open it again.
+- On first launch macOS asks for Local Network access (used to find nearby devices); allow it.
+
+**Windows**: the installer has no Authenticode signature, so SmartScreen may say "Windows protected your PC": click More info → Run anyway. After downloading, check the SHA-256 against the value published in the release notes (do not run it if they differ):
+
+```powershell
+Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256
+# or
+certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
+```
+
+**Linux**: the `.deb` depends on `libayatana-appindicator3-1`, `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `xclip`, and recommends `wl-clipboard` (apt installs Recommends by default). With the AppImage, make sure `xclip` (X11) or `wl-clipboard` (Wayland) is installed yourself.
+
+A Cloudflare R2 mirror is also available (the same 1.4.6 bytes as GitHub Releases, checked before publication; use Releases if the mirror is unavailable): [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## First time
 
@@ -140,7 +160,11 @@ Choose Simplified Chinese, Traditional Chinese or English, and a theme that foll
 
 ## Updates
 
-ClipSync checks for a new version in Settings → Software update and asks before installing. If another computer on the same network has already updated, it can update from that one too.
+ClipSync checks for updates in Settings → Software update (it queries GitHub Releases). To download and install an update, the built-in updater reads the GitHub Releases `latest.json` first and falls back to the Cloudflare R2 mirror (`dl.kai3316.dpdns.org`) when GitHub cannot be read. If another computer on the same network has already updated, it can fetch the update from that device too (a peer's copy is still checked against the release signature).
+
+**No update is ever installed in the background, whatever its source; an install only happens after you click.** Clicking "Download and install" is your consent for that one click to download, verify and install right away. When an update is already in the ready state — for example one sent by a device on the same LAN, or one fetched with "Download update" — the app only says the new version is ready, and nothing is installed or restarted until you click "Install now" on this machine; a peer-sent update is never installed on its own. On macOS / Linux, when the ready file is a `.dmg`, `.deb` or AppImage, the app opens its folder and you finish the replacement by hand.
+
+1.4.6 is the final version; no newer release will appear, so the update check will not find one. See the [final maintenance notice](docs/FINAL-MAINTENANCE.md) for how the manifest and R2 mirror are kept.
 
 ## FAQ
 
@@ -196,12 +220,17 @@ ClipSync checks for a new version in Settings → Software update and asks befor
 
 <details>
 <summary>macOS says the app cannot be verified. What should I do?</summary>
-<p>Right-click ClipSync in Finder, choose Open and confirm. If it still says the app is damaged, run <code>xattr -dr com.apple.quarantine /Applications/ClipSync.app</code> in Terminal and open it again.</p>
+<p>ClipSync is only ad-hoc signed and is not notarized by Apple, so Gatekeeper blocks the first launch. <b>macOS 15 (Sequoia) and later</b>: open System Settings → Privacy &amp; Security → Security, click "Open Anyway" next to the blocked ClipSync, enter your password and click "Open Anyway" again; macOS 15 removed the Finder right-click → Open bypass. <b>macOS 12–14</b>: right-click ClipSync in Finder, choose Open and confirm. If it still says the app is damaged, run <code>xattr -dr com.apple.quarantine /Applications/ClipSync.app</code> in Terminal and open it again. macOS 12 (Monterey) or later is required.</p>
 </details>
 
 <details>
 <summary>Clipboard does not work on Linux?</summary>
-<p>X11 needs <code>xclip</code>, Wayland needs <code>wl-clipboard</code>. A <code>.deb</code> install usually handles it; with the <code>.AppImage</code>, install one of them manually.</p>
+<p>X11 sessions need <code>xclip</code>; Wayland sessions need <code>wl-clipboard</code>. With the <code>.deb</code>, Depends installs <code>xclip</code> and Recommends installs <code>wl-clipboard</code>; if apt is configured without Recommends, or clipboard access still fails on Wayland, run <code>sudo apt install wl-clipboard</code>. The <code>.AppImage</code> installs neither, so install the one your session needs.</p>
+</details>
+
+<details>
+<summary>Windows says "Windows protected your PC" — or how do I check the installer?</summary>
+<p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code>Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code> (or <code>certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
 </details>
 
 <details>
@@ -211,15 +240,16 @@ ClipSync checks for a new version in Settings → Software update and asks befor
 
 ## Links
 
-- [Releases](https://github.com/kai3316/clipsync/releases): versions and installers
-- [Issues](https://github.com/kai3316/clipsync/issues): bug reports
-- [Website](https://kai3316.dpdns.org/index_en.html): screenshots and a fuller introduction
-- [Downloads](https://kai3316.dpdns.org/index_en.html#download): Windows / macOS / Linux installers
-- [Support](https://kai3316.dpdns.org/sponsor/?lang=en): help keep the project maintained
+- [Releases](https://github.com/kai3316/clipsync/releases): the 1.4.6 final installers and update manifest (authoritative download source)
+- [Issues](https://github.com/kai3316/clipsync/issues): bug reports; security reports are no longer guaranteed a response or fix after 2026-12-21, but reproduction steps are welcome for other users
+- [Final maintenance notice](docs/FINAL-MAINTENANCE.md): maintenance status, update channel, R2/domain and download retention, security-report cutoff
+- [Website](https://kai3316.dpdns.org/index_en.html): screenshots and a fuller introduction (fall back to GitHub if the domain stops working)
+- [Downloads](https://kai3316.dpdns.org/index_en.html#download): Windows / macOS / Linux installers (Cloudflare R2 mirror)
+- [Support](https://kai3316.dpdns.org/sponsor/?lang=en): the project is no longer maintained; the sponsor page remains only as a thank-you for past work and no longer stands for continued maintenance
 
 ## Development
 
-For running from source or contributing, see `scripts/build-tauri.ps1`, `Start-ClipSync.bat` and `.github/workflows/`. You do not need any of that to use ClipSync.
+For running from source, see `scripts/build-tauri.ps1`, `Start-ClipSync.bat`, `scripts/tauri.mjs` and `.github/workflows/` (the cross-platform release steps in `.github/workflows/desktop.yml` are authoritative). You do not need any of that to use ClipSync. The project is no longer maintained; the source stays as-is and no further feature or compatibility work is planned.
 
 ## License
 

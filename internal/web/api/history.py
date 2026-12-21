@@ -32,6 +32,13 @@ def _storage_unavailable():
 # owns this field's bounds so the API and the config loader cannot disagree.
 WEB_HISTORY_LIMIT_MAX = FIELD_RULES["web_history_limit"][2]
 
+#: Largest single text a web client may push into the clipboard/history.  The
+#: same bound the LAN runtime applies to a pushed snippet (see
+#: ``LanRuntime.MAX_PUSH_CHARS``); without it a token holder could send a
+#: multi-megabyte body that is decoded, stripped, written to the OS clipboard
+#: and stored in history before anything else refuses it.
+MAX_PUSH_CHARS = 100_000
+
 
 def _source_label(sid: str, device_names: dict, cfg) -> str:
     """Map a history row's ``source_device`` to a display name.
@@ -355,6 +362,8 @@ def push_text(body, cfg, sync_mgr, history):
     if not isinstance(text, str) or not text.strip():
         return {"ok": False, "error": "empty text"}, 400
     text = text.strip()
+    if len(text) > MAX_PUSH_CHARS:
+        return {"ok": False, "error": "text too long"}, 400
 
     from internal.clipboard.format import ClipboardContent, ContentType, SyncMessage
 

@@ -210,8 +210,19 @@ def _xml_escape(text: str) -> str:
 
 
 def _desktop_path():
-    """Absolute path to the XDG autostart .desktop file."""
-    return os.path.expanduser("~/.config/autostart/clipsync.desktop")
+    """Absolute path to the XDG autostart .desktop file.
+
+    Follows the XDG Base Directory Specification: ``$XDG_CONFIG_HOME`` when
+    it is set to an absolute path, else ``~/.config``.  The hard-coded
+    ``~/.config`` ignored a user who had moved their config home (a common
+    setup on Linux), so the switch wrote an entry the desktop never read.
+    """
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config and os.path.isabs(xdg_config):
+        config_home = xdg_config
+    else:
+        config_home = os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(config_home, "autostart", "clipsync.desktop")
 
 
 def _xdg_quote(token: str) -> str:

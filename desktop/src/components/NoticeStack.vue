@@ -79,6 +79,9 @@ function title(name: string): string {
     case "ui.ai": return t("AI 配置");
     case "ui.settings": return t("设置");
     case "ui.sync": return t("剪贴板同步");
+    // W1: a copy queued for a device that is offline or asleep is clipboard
+    // sync news; without this line it fell through to the generic heading.
+    case "ui.delivery": return t("剪贴板同步");
     case "ui.hotkey": return t("全局快捷键");
     case "runtime.error": return t("错误");
     case "pairing.request": return t("配对请求");

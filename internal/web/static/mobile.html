@@ -3431,6 +3431,12 @@ body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0
     server_error: ZH
       ? '电脑上出了问题，详情在桌面端的日志里。'
       : 'Something went wrong on the computer — the desktop log has the details.',
+    admin_action_local_only: ZH
+      ? '这项安全操作只能在电脑本机上完成，请在桌面端的设置里操作。'
+      : 'This security action can only be done on the computer itself — use the desktop settings.',
+    use_post: ZH
+      ? '手机页面版本太旧，请刷新页面后再试一次。'
+      : 'The phone page is out of date. Reload the page and try again.',
   };
 
   /* A failed answer as one sentence.  `data` is the parsed body and may be
@@ -6179,7 +6185,18 @@ body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0
         phoneChatLoaded = true;
       }
       if (sessionId === PHONE_CHAT_ID) {
-        getJson('/api/phone-chat/messages?after_id=0&mark_read=1')
+        // Marking the conversation read is a write, so it goes through the
+        // same-origin POST route first; the follow-up GET has no side effects
+        // (a GET that asks to mark read is refused now).
+        apiFetch('/api/phone-chat/read', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+          .then(function (res) {
+            if (res.status >= 400) {
+              var err = new Error('HTTP ' + res.status);
+              err.status = res.status;
+              throw err;
+            }
+            return getJson('/api/phone-chat/messages?after_id=0');
+          })
           .then(function (d) {
             if (!current()) return;
             phoneChatMessages = (d && d.messages) || phoneChatMessages;

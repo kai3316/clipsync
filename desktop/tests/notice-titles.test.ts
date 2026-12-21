@@ -55,6 +55,7 @@ const PUSHED_NOTICE_NAMES = [
   "ui.ai",
   "ui.settings",
   "ui.sync",
+  "ui.delivery",
 ] as const;
 
 describe("notice titles", () => {

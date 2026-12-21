@@ -2320,7 +2320,10 @@ class Discovery:
                 self._service_to_peer.pop(name, None)
             on_lost = self._on_peer_lost
         for pid in lost:
-            logger.info("Peer lost: %s", pid)
+            # Sighting churn (sleep, Wi-Fi switches, unrelated devices) used to
+            # fill the exported log with Peer lost/Discovered pairs.  State and
+            # UI events are unchanged; the pair is a debug detail.
+            logger.debug("Peer lost: %s", pid)
             if on_lost:
                 try:
                     on_lost(pid)
@@ -2823,6 +2826,11 @@ class Discovery:
             peer_id_hash = (
                 raw_hash.decode("utf-8", errors="replace") if isinstance(raw_hash, bytes) else ""
             )
+            # A TXT record is another machine's bytes, and this string becomes
+            # a dict key, an id in the UI and a log field.  Keep it printable
+            # and bounded like every other peer-supplied string; the honest
+            # value is 12 hex characters, so the cap changes nothing real.
+            peer_id_hash = _sanitize_peer_str(peer_id_hash)
 
         # Skip our own service by comparing the hashed identity.
         if peer_id_hash == self._device_id_hash:
@@ -2832,18 +2840,33 @@ class Discovery:
         # cannot be addressed as a peer.  Skip it instead of creating a bogus
         # _known_peers entry keyed by "" (which ghosts the Discovered list).
         if not peer_id_hash:
-            logger.debug("Discovered service %s with no device_id_hash — skipping", name)
+            logger.debug(
+                "Discovered service %s with no device_id_hash — skipping",
+                _sanitize_peer_str(name),
+            )
             return
 
         # Advertised version/platform/arch (M2 P2P update). Absent for older
-        # peers that predate these TXT fields.
-        peer_version = props.get(b"v", b"").decode("utf-8", errors="replace")
-        peer_os = props.get(b"os", b"").decode("utf-8", errors="replace")
-        peer_arch = props.get(b"arch", b"").decode("utf-8", errors="replace")
+        # peers that predate these TXT fields.  All four are attacker-written
+        # mDNS strings that reach log lines and the device list, so they go
+        # through the same printable/bounded sanitizer as names: a TXT record
+        # carrying control characters or a terminal-escape sequence used to
+        # land in the log verbatim, and an unbounded value in every UI row.
+        peer_version = _sanitize_peer_str(
+            props.get(b"v", b"").decode("utf-8", errors="replace"), 32
+        )
+        peer_os = _sanitize_peer_str(
+            props.get(b"os", b"").decode("utf-8", errors="replace"), 32
+        )
+        peer_arch = _sanitize_peer_str(
+            props.get(b"arch", b"").decode("utf-8", errors="replace"), 32
+        )
         # Which application the peer runs (see ``_service_props``).  Empty for
         # any build that predates the field, which is not the same as this
         # one's shell -- an unknown peer is one whose answer cannot be read.
-        peer_app = props.get(b"app", b"").decode("utf-8", errors="replace")
+        peer_app = _sanitize_peer_str(
+            props.get(b"app", b"").decode("utf-8", errors="replace"), 32
+        )
         raw_max_clip = props.get(b"max_clip")
         peer_max_clip = 0
         if raw_max_clip is not None:
@@ -2900,7 +2923,7 @@ class Discovery:
             logger.warning(
                 "Discovered service %s with no usable address (records: %d, "
                 "alt_ip fields: %d) — listing it needs an address a peer can dial",
-                name,
+                _sanitize_peer_str(name),
                 len(getattr(info, "addresses", None) or []),
                 sum(1 for key in props if key.startswith(b"alt_ip_")),
             )
@@ -3049,7 +3072,7 @@ class Discovery:
         # sighting arrived but not what it said.  A peer that publishes no
         # version at all (a build older than the TXT field) reads "unknown",
         # which is a different thing from "unchanged".
-        logger.info(
+        logger.debug(
             "Discovered peer: %s at %s:%d version=%s (candidates: %s)",
             peer_display,
             address,
@@ -3131,7 +3154,7 @@ class Discovery:
                 logger.debug(
                     "Service %s removed but peer %s answered %.1fs ago — "
                     "leaving it to the presence sweep",
-                    name,
+                    _sanitize_peer_str(name),
                     peer_id[:12],
                     age,
                 )
@@ -3160,7 +3183,7 @@ class Discovery:
                 logger.debug(
                     "Service %s removed but peer %s still advertised under "
                     "another name — not reporting loss",
-                    name,
+                    _sanitize_peer_str(name),
                     peer_id[:12],
                 )
                 return
@@ -3170,6 +3193,6 @@ class Discovery:
             self._stale_since.pop(peer_id, None)
             on_lost = self._on_peer_lost
         if peer_id:
-            logger.info("Peer lost: %s", peer_id)
+            logger.debug("Peer lost: %s", peer_id)
             if on_lost:
                 on_lost(peer_id)

@@ -19,6 +19,7 @@ import pytest
 from internal.application.errors import ApplicationError
 from internal.config.config import Config
 from internal.infrastructure.runtime.internet_pairing import (
+    CODE_KEY_GRACE,
     DECRYPT_REPORT_COOLDOWN,
     WAIT_TIMEOUT,
     InternetPairingService,
@@ -318,29 +319,140 @@ def test_a_confirmation_that_could_not_be_published_is_retried_by_the_tick():
 
 
 def test_the_generator_keeps_accepting_code_key_frames_until_the_peer_moves_to_the_session_key():
-    config, service, _saves = make_service()
-    secret = generate_netpair_secret()
+    relay = FakeRelay()
+    config, service, _saves = make_service(relay=relay)
     pinned = generate_keypair()[1]
-    config.netpair_secrets = {B_ID: secret}
-    config.netpair_peer_keys = {B_ID: pinned}
+    result = service.generate()
+    _tag, secret = decode_netpair_code(result["code"])
     topic = netpair_topic(secret)
 
+    # Nothing is in flight yet: a confirmed id gets no grace, and a made-up
+    # provisional-looking source is not a pairing this machine holds.
     assert service.accepts_code_key(B_ID, "clipboard") is False
-    assert service.accepts_code_key(netpair_device_tag(A_ID), "clipboard") is True
+    assert service.accepts_code_key(netpair_device_tag(A_ID), "clipboard") is False
     assert service.accepts_code_key(B_ID, "netpair_hello") is True
 
-    # The generator accepted B's hello: the reply may be lost from here on, so
-    # B's ordinary frames still ride the code key for a bounded grace window.
-    result = service.handle_hello(
+    # The generator accepts B's hello on its still-pending channel: the reply
+    # may be lost from here on, so B's ordinary frames still ride the code key
+    # for a bounded first-pairing grace window.
+    hello = service.handle_hello(
         B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned
     )
-    assert result["accepted"] is True and result["role"] == "generator"
+    assert hello["accepted"] is True and hello["role"] == "generator"
     assert service.accepts_code_key(B_ID, "clipboard") is True
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is True
 
     # A frame under the agreed key proves B has the session key: the old rule
     # applies again immediately.
     service.note_relay_source(B_ID, topic, 0)
     assert service.accepts_code_key(B_ID, "clipboard") is False
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
+
+
+# ------------------------------------- T3: code key after the session is up
+
+
+def test_a_repeated_hello_on_a_confirmed_channel_does_not_reopen_the_code_key_window():
+    """The 35-bit code key buys nothing once the pairing is established.
+
+    The hello is readable by whoever holds the code, so a holder could repeat
+    it -- with the pinned ``dh_pub`` the earlier hello exposed -- to re-arm
+    ``_code_key_until`` and then inject ordinary frames as this peer whenever
+    no session-key frame had been seen yet.  A repeated hello on a confirmed
+    channel is still accepted (retries and password-change refreshes rely on
+    that), but only the hello that *creates* the pairing opens the grace.
+    """
+    config, service, _saves = make_service(relay=FakeRelay())
+    pinned = generate_keypair()[1]
+    _tag, secret = decode_netpair_code(service.generate()["code"])
+    topic = netpair_topic(secret)
+
+    hello = service.handle_hello(
+        B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned
+    )
+    assert hello["accepted"] is True
+    assert service.accepts_code_key(B_ID, "clipboard") is True  # first-pairing grace
+    service.note_relay_source(B_ID, topic, 0)
+    assert service.accepts_code_key(B_ID, "clipboard") is False
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
+
+    # Worst case: a restart forgot both the session mark and the grace, so the
+    # only thing between the code-key holder and an ordinary frame is whether
+    # the repeated hello will re-open the window.  It must not.
+    service._session_seen.clear()
+    service._code_key_until.clear()
+    again = service.handle_hello(
+        B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned
+    )
+    assert again["accepted"] is True and again["role"] == "generator"
+    assert B_ID not in service._code_key_until
+    assert service.accepts_code_key(B_ID, "clipboard") is False
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
+
+
+def test_a_repeated_hello_does_not_refresh_a_grace_that_has_not_expired_yet():
+    """Even inside the grace, a hello must not push the 300 s deadline out."""
+    config, service, _saves = make_service(relay=FakeRelay())
+    pinned = generate_keypair()[1]
+    _tag, secret = decode_netpair_code(service.generate()["code"])
+    topic = netpair_topic(secret)
+
+    service.handle_hello(B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned)
+    deadline = service._code_key_until[B_ID]
+    # Pretend the first grace is nearly over, then replay the hello.
+    expired = time.time() - 1.0
+    service._code_key_until[B_ID] = expired
+    again = service.handle_hello(
+        B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned
+    )
+    assert again["accepted"] is True
+    assert service._code_key_until[B_ID] == expired
+    assert expired < deadline
+    assert service.accepts_code_key(B_ID, "clipboard") is False
+
+
+def test_a_made_up_provisional_source_cannot_open_the_code_key_gate():
+    """``is_provisional_key`` is shape-only; the gate needs a stored owner."""
+    config, service, _saves = make_service()
+    secret = generate_netpair_secret()
+    config.netpair_secrets = {B_ID: secret}
+    tag = netpair_device_tag(A_ID)
+    assert is_provisional_key("AAAA") is True and tag != "AAAA"
+
+    for claimed in ("AAAA", tag):
+        assert service.accepts_code_key(claimed, "clipboard") is False
+        assert service.accepts_code_key(claimed, "netpair_unpair") is False
+
+    # A provisional owner this machine really holds (an entered code still
+    # waiting) keeps the code-key allowance for ordinary frames -- but an
+    # unpair notice is never a wait's to receive.
+    config.netpair_secrets = {tag: secret}
+    assert service.accepts_code_key(tag, "clipboard") is True
+    assert service.accepts_code_key(tag, "netpair_unpair") is False
+
+
+def test_a_code_key_unpair_is_only_admitted_inside_the_first_pairing_grace():
+    config, service, _saves = make_service()
+    secret = generate_netpair_secret()
+    config.netpair_secrets = {B_ID: secret}
+    config.netpair_peer_keys = {B_ID: generate_keypair()[1]}
+
+    # No grace (fresh process, expired window): a code-key unpair is refused.
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
+    service._code_key_until[B_ID] = time.time() - 1.0
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
+
+    # Inside the first-pairing grace it is admissible -- the same window in
+    # which a peer that lost the confirmation reply may still be speaking the
+    # code key for ordinary frames.
+    service._code_key_until[B_ID] = time.time() + CODE_KEY_GRACE
+    assert service.accepts_code_key(B_ID, "clipboard") is True
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is True
+
+    # One session-key frame closes both exemptions even before the clock does.
+    service._session_seen.add(B_ID)
+    assert service.accepts_code_key(B_ID, "clipboard") is False
+    assert service.accepts_code_key(B_ID, "netpair_unpair") is False
 
 
 # ------------------------------- 中-1: pending self-heal and generate while offline
@@ -606,15 +718,14 @@ def test_a_code_keyed_frame_on_a_single_key_channel_is_not_the_session_key():
 def test_undecryptable_frames_during_a_lost_reply_window_are_not_a_mismatch():
     """While a pairing settles, frames we cannot open are expected, not alarming."""
     config, service, _saves = make_service()
-    secret = generate_netpair_secret()
     pinned = generate_keypair()[1]
-    config.netpair_secrets = {B_ID: secret}
-    config.netpair_peer_keys = {B_ID: pinned}
+    _tag, secret = decode_netpair_code(service.generate()["code"])
     topic = netpair_topic(secret)
     now = time.time()
 
-    # The generator accepted B's hello: the reply is being retried, and B may
-    # still be speaking under the code key.
+    # The generator accepted B's hello on its still-pending channel -- the
+    # first-pairing case that opens the grace: the reply is being retried, and
+    # B may still be speaking under the code key.
     assert (
         service.handle_hello(B_ID, netpair_device_tag(config.device_id), "B", topic, dh_pub=pinned)[
             "accepted"

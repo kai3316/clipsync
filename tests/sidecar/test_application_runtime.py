@@ -9,7 +9,7 @@ from internal.adapters.sidecar.rpc import Dispatcher
 from internal.application.bootstrap import SidecarApplication
 from internal.application.errors import ApplicationError
 from internal.clipboard.format import ClipboardContent, ContentType
-from internal.config.config import Config, save
+from internal.config.config import Config, load, save
 from internal.infrastructure.security.device_identity import prepare_identity
 
 
@@ -724,3 +724,73 @@ def test_a_password_set_says_nothing(caplog):
     with caplog.at_level(logging.WARNING, logger="internal.security.encryption"):
         encryption_module.EncryptionManager(fingerprint, "hunter2")
     assert [r for r in caplog.records if "obfuscation only" in r.getMessage()] == []
+
+
+# ---------------------------------------------------------------------------
+# AI-config path safety on the RPC save/operate paths (W1/W2-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [["~"], ["~/.ssh"], ["~/.aws"], ["/"], ["/etc"], ["~/.."], ["~/.config/autostart"]],
+)
+def test_ai_profiles_update_refuses_dangerous_custom_watch_paths(runtime_app, bad):
+    """`ai.profiles.update` is the desktop's save path; it must enforce the same
+    policy as the HTTP settings route, not only dedupe and truncate."""
+    previous = list(runtime_app.config.ai_config_custom_paths)
+    with pytest.raises(ApplicationError) as caught:
+        runtime_app.update_ai_profiles(["codex"], bad)
+    assert caught.value.code == "VALIDATION_ERROR"
+    assert runtime_app.config.ai_config_custom_paths == previous
+    assert list(load().ai_config_custom_paths) == previous
+
+
+def test_ai_profiles_update_keeps_an_ordinary_user_folder(runtime_app):
+    result = runtime_app.update_ai_profiles(["codex"], ["~/ai-configs"])
+    assert result["custom_paths"] == ["~/ai-configs"]
+    assert runtime_app.config.ai_config_custom_paths == ["~/ai-configs"]
+    assert list(load().ai_config_custom_paths) == ["~/ai-configs"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [["~"], ["~/.ssh"], ["/"], ["/etc"], ["~/.."]],
+)
+def test_rpc_settings_update_refuses_dangerous_ai_custom_paths(runtime_app, bad):
+    previous = list(runtime_app.config.ai_config_custom_paths)
+    with pytest.raises(ApplicationError) as caught:
+        Dispatcher(runtime_app).call("settings.update", {"ai_config_custom_paths": bad})
+    assert caught.value.code == "VALIDATION_ERROR"
+    assert runtime_app.config.ai_config_custom_paths == previous
+
+
+def test_rpc_settings_update_accepts_safe_ai_custom_paths(runtime_app):
+    result = Dispatcher(runtime_app).call(
+        "settings.update",
+        {"ai_config_tools": ["codex"], "ai_config_custom_paths": ["~/ai-configs"]},
+    )
+    assert result["ok"] is True
+    assert runtime_app.config.ai_config_custom_paths == ["~/ai-configs"]
+    assert runtime_app.config.ai_config_tools == ["codex"]
+
+
+def test_ai_local_open_refuses_an_executable_watched_file(runtime_app, tmp_path):
+    """Even with the unbound REST surface gone, RPC `ai.local.open` must not
+    hand an executable/script to the OS default handler."""
+    from internal.sync.ai_config import AIConfigManager
+
+    root = tmp_path / "watched"
+    root.mkdir()
+    (root / "setup.exe").write_bytes(b"MZ\x90\x00fake pe")
+    (root / "run.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    (root / "notes.md").write_text("plain notes", encoding="utf-8")
+    runtime_app.config.ai_config_custom_paths = [str(root)]
+    runtime_app.runtime.ai_config = AIConfigManager(runtime_app.config, lambda *_: False)
+
+    for name in ("setup.exe", "run.sh"):
+        result = Dispatcher(runtime_app).call(
+            "ai.local.open", {"tool": "custom", "rel_path": name}
+        )
+        assert result["ok"] is False, name
+        assert result["error"] in {"unsafe_extension", "executable_header"}, result

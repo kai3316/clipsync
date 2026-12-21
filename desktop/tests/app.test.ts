@@ -2121,7 +2121,7 @@ describe("history rendering", () => {
       await flushPromises();
       expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("a", [
         { tool: "custom", root: "", rel_path: "remote.md", is_dir: false },
-      ], mode);
+      ], mode, expect.any(String));
     } finally { app.unmount(); }
   });
 
@@ -2162,7 +2162,7 @@ describe("history rendering", () => {
       expect(bridge.aiPull).toHaveBeenLastCalledWith("a", [
         { tool: "custom", root: "", rel_path: "one.md", is_dir: false },
         { tool: "custom", root: "", rel_path: "two.md", is_dir: false },
-      ], "copy");
+      ], "copy", expect.any(String));
     } finally { app.unmount(); }
   });
 
@@ -2220,7 +2220,7 @@ describe("history rendering", () => {
       await flushPromises();
       expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("a", [
         { tool: "custom", root: "", rel_path: "absent.md", is_dir: false },
-      ], "copy");
+      ], "copy", expect.any(String));
       // "Copy" takes the differing files too, and still nothing is replaced, so
       // it also goes straight through.
       vi.mocked(bridge.aiPull).mockClear();
@@ -2232,7 +2232,7 @@ describe("history rendering", () => {
       expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("a", [
         { tool: "custom", root: "", rel_path: "absent.md", is_dir: false },
         { tool: "custom", root: "", rel_path: "here.md", is_dir: false },
-      ], "copy");
+      ], "copy", expect.any(String));
       // Overwrite is the one strategy that destroys local content, so it stops
       // at the confirmation instead of sending.
       vi.mocked(bridge.aiPull).mockClear();
@@ -2247,7 +2247,7 @@ describe("history rendering", () => {
       expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("a", [
         { tool: "custom", root: "", rel_path: "absent.md", is_dir: false },
         { tool: "custom", root: "", rel_path: "here.md", is_dir: false },
-      ], "overwrite");
+      ], "overwrite", expect.any(String));
     } finally { app.unmount(); }
   });
 
@@ -2326,7 +2326,7 @@ describe("history rendering", () => {
       await flushPromises();
       expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("new", [
         { tool: "custom", root: "", rel_path: "theirs.md", is_dir: false },
-      ], "copy");
+      ], "copy", expect.any(String));
     } finally { app.unmount(); }
   });
 
@@ -2371,7 +2371,7 @@ describe("history rendering", () => {
         { tool: "custom", root: "", rel_path: "one.md", is_dir: false },
         { tool: "custom", root: "", rel_path: "two.md", is_dir: false },
         { tool: "custom", root: "", rel_path: "three.md", is_dir: false },
-      ], "copy");
+      ], "copy", expect.any(String));
       // What the peer accepted is the number of files to expect, and the page
       // reports those as they land — the line the reader waits on, rather than a
       // count of requests that never says whether anything arrived.
@@ -2395,6 +2395,162 @@ describe("history rendering", () => {
       await app.get('[aria-label="选择本页全部远程配置"]').setValue(false);
       expect(batch().attributes("disabled")).toBeDefined();
     } finally { app.unmount(); }
+  });
+
+  /** Open the peer panel for device "a", read its inventory and tick every row. */
+  async function openAiBatch(app: VueWrapper, entries: Array<Record<string, unknown>>) {
+    vi.mocked(bridge.devices).mockResolvedValue({ items: [
+      { id: "a", name: "First", paired: true } as any,
+    ] });
+    vi.mocked(bridge.aiLocal).mockReset().mockResolvedValue({ entries: [] });
+    vi.mocked(bridge.aiInventory).mockReset().mockResolvedValue({ peers: { a: { entries } } });
+    await app.get('[aria-label="AI 配置"]').trigger("click");
+    await flushPromises();
+    await openPanel(app, "其他设备");
+    await app.get('[aria-label="AI 配置远程设备"]').setValue("a");
+    await app.findAll("button").find(button => button.text().includes("读取远程库存"))!.trigger("click");
+    await flushPromises();
+    await app.get('[aria-label="选择本页全部远程配置"]').setValue(true);
+    await flushPromises();
+  }
+
+  it("counts files that land before ai.pull answers, and a same-tick burst after it", async () => {
+    // F2: the sidecar answers `ai.pull` without waiting for the async replies,
+    // so a fast peer's `aiconfig_file` events can land first — and several in
+    // the same tick.  The batch is built before the request leaves, keyed by
+    // its own batch id, and the events that arrived early are reconciled once
+    // the answer says how many were requested.
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    let answerPull!: (value: { requested: number; errors?: string[] }) => void;
+    vi.mocked(bridge.aiPull).mockReset().mockImplementation(
+      () => new Promise((resolve) => { answerPull = resolve; }));
+    vi.mocked(bridge.devices).mockResolvedValue({ items: [
+      { id: "a", name: "First", paired: true } as any,
+    ] });
+    const entries = ["one.md", "two.md", "three.md", "four.md"].map(rel_path => ({ tool: "custom", root: "", rel_path }));
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await openAiBatch(app, entries);
+      await app.findAll("button").find(button => button.text().includes("拉取选中项"))!.trigger("click");
+      await flushPromises();
+      expect(bridge.aiPull).toHaveBeenCalledTimes(1);
+      const batchId = vi.mocked(bridge.aiPull).mock.calls[0][3];
+      expect(typeof batchId).toBe("string");
+      expect(String(batchId).length).toBeGreaterThan(0);
+      const landing = (rel_path: string) => ({
+        type: "event" as const, session_id: "s", name: "aiconfig.file",
+        data: { type: "aiconfig_file", peer_id: "a", rel_path, status: "copied", batch_id: batchId },
+      });
+      // Two files have already landed, in the same tick, while ai.pull's own
+      // answer is still in the air.
+      emit(landing("one.md"));
+      emit(landing("two.md"));
+      await flushPromises();
+      answerPull({ requested: 4, errors: [] });
+      await flushPromises();
+      expect(app.text()).toContain("正在接收 2 / 4 个文件");
+      // The remaining two land in one tick.  Both count: the page must not keep
+      // only the last event of the burst.
+      emit(landing("three.md"));
+      emit(landing("four.md"));
+      await flushPromises();
+      expect(app.text()).toContain("拉取完成：4 个文件已更新");
+      expect(app.text()).not.toContain("正在接收");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.aiPull).mockReset();
+    }
+  });
+
+  it("ignores another batch's file events while a pull is running", async () => {
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.aiPull).mockReset().mockResolvedValue({ requested: 2 });
+    vi.mocked(bridge.devices).mockResolvedValue({ items: [
+      { id: "a", name: "First", paired: true } as any,
+    ] });
+    const entries = ["one.md", "two.md"].map(rel_path => ({ tool: "custom", root: "", rel_path }));
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await openAiBatch(app, entries);
+      await app.findAll("button").find(button => button.text().includes("拉取选中项"))!.trigger("click");
+      await flushPromises();
+      const batchId = vi.mocked(bridge.aiPull).mock.calls[0][3];
+      // A different batch (another window's pull, or a peer push) is not this
+      // page's completion and must not advance its count.
+      emit({ type: "event", session_id: "s", name: "aiconfig.file", data: {
+        type: "aiconfig_file", peer_id: "a", rel_path: "one.md", status: "copied", batch_id: "someone-else",
+      } });
+      await flushPromises();
+      expect(app.text()).toContain("正在接收 0 / 2 个文件");
+      emit({ type: "event", session_id: "s", name: "aiconfig.file", data: {
+        type: "aiconfig_file", peer_id: "a", rel_path: "one.md", status: "copied", batch_id: batchId,
+      } });
+      emit({ type: "event", session_id: "s", name: "aiconfig.file", data: {
+        type: "aiconfig_file", peer_id: "a", rel_path: "two.md", status: "copied", batch_id: batchId,
+      } });
+      await flushPromises();
+      expect(app.text()).toContain("拉取完成：2 个文件已更新");
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.aiPull).mockReset();
+    }
+  });
+
+  it("times out a pull whose files never report back, and retries only what is missing", async () => {
+    vi.useFakeTimers();
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.aiPull).mockReset().mockResolvedValue({ requested: 2 });
+    vi.mocked(bridge.devices).mockResolvedValue({ items: [
+      { id: "a", name: "First", paired: true } as any,
+    ] });
+    const entries = ["one.md", "two.md"].map(rel_path => ({ tool: "custom", root: "", rel_path }));
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await openAiBatch(app, entries);
+      await app.findAll("button").find(button => button.text().includes("拉取选中项"))!.trigger("click");
+      await flushPromises();
+      const batchId = vi.mocked(bridge.aiPull).mock.calls[0][3];
+      emit({ type: "event", session_id: "s", name: "aiconfig.file", data: {
+        type: "aiconfig_file", peer_id: "a", rel_path: "one.md", status: "copied", batch_id: batchId,
+      } });
+      await flushPromises();
+      expect(app.text()).toContain("正在接收 1 / 2 个文件");
+      // The second file never answers; the page must not sit at 1 / 2 forever.
+      await vi.advanceTimersByTimeAsync(75_000);
+      await flushPromises();
+      expect(app.text()).toContain("拉取完成：1 个成功、1 个失败");
+      expect(app.text()).toContain("等待接收超时，还有 1 个文件未收到");
+      const retry = app.findAll("button").find(button => button.text().includes("重试失败的 1 项"))!;
+      expect(retry.exists()).toBe(true);
+      vi.mocked(bridge.aiPull).mockClear();
+      await retry.trigger("click");
+      await flushPromises();
+      expect(bridge.aiPull).toHaveBeenCalledExactlyOnceWith("a", [
+        { tool: "custom", root: "", rel_path: "two.md", is_dir: false },
+      ], "copy", expect.any(String));
+    } finally {
+      app.unmount();
+      vi.useRealTimers();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.aiPull).mockReset();
+    }
   });
 
   it("does not expose a writable editor for a truncated AI file", async () => {
@@ -2900,6 +3056,99 @@ describe("history rendering", () => {
       expect(app.text()).toContain(t("已取消取回文件"));
     } finally {
       app.unmount();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
+    }
+  });
+
+  it("ends a fast paste whose ready event lands before prepare returns", async () => {
+    // The event can be published before prepare_paste_entry's own answer gets
+    // back to the window; the watch is listening before the request is sent, so
+    // the bar ends instead of sitting at 100 % until the stall timer.
+    let releasePrepare!: (value: { requested: boolean }) => void;
+    const app = await mountRemote();
+    try {
+      // After mounting: mountRemote resets the mocks to an immediately resolved prepare.
+      vi.mocked(bridge.preparePasteEntry).mockReset().mockImplementation(
+        () => new Promise((resolve) => { releasePrepare = resolve; }));
+      await app.get('[aria-label="取回并粘贴"]').trigger("click");
+      await flushPromises();
+      // Listening before the fetch was prepared.
+      expect(sidecar).toBeTypeOf("function");
+      expect(bridge.preparePasteEntry).toHaveBeenCalledWith("7", false);
+      expect(app.find(".paste-fetch").exists()).toBe(false);
+      // The outcome arrives while prepare_paste_entry is still in the air.
+      await emitPasteEvent("clip_files.paste_ready", { entry_id: "7", paths: ["C:/files/report.pdf"] });
+      expect(app.find(".paste-fetch").exists()).toBe(false);
+      releasePrepare({ requested: true });
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.hideMainAndPaste).toHaveBeenCalledOnce();
+      expect(app.text()).toContain(t("已取回 {count} 个文件并粘贴", { count: 1 }));
+      expect(app.find(".paste-fetch").exists()).toBe(false);
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
+    }
+  });
+
+  it("reports a fast failure that arrives before prepare returns", async () => {
+    let releasePrepare!: (value: { requested: boolean }) => void;
+    const app = await mountRemote();
+    try {
+      vi.mocked(bridge.preparePasteEntry).mockReset().mockImplementation(
+        () => new Promise((resolve) => { releasePrepare = resolve; }));
+      await app.get('[aria-label="取回并粘贴"]').trigger("click");
+      await flushPromises();
+      await emitPasteEvent("clip_files.paste_failed", { entry_id: "7", reason: "not_available" });
+      releasePrepare({ requested: true });
+      await flushPromises();
+      await flushPromises();
+      expect(app.find(".paste-fetch").exists()).toBe(false);
+      expect(app.text()).toContain(t("这个条目已无法从另一台设备取回"));
+      expect(bridge.hideMainAndPaste).not.toHaveBeenCalled();
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
+    }
+  });
+
+  it("ends the bar on a failed transfer row when the terminal event is lost", async () => {
+    // The poll is the fallback: the row is remembered while it carries
+    // `paste_entry`, and its later failed state ends the paste even if
+    // `clip_files.paste_failed` never reaches this window.
+    vi.useFakeTimers();
+    const app = await mountRemote();
+    try {
+      vi.mocked(bridge.transfers).mockResolvedValue({ active: [
+        { id: "t1", filename: "report.pdf", size: 2048, direction: "down", status: "running",
+          progress: 40, speed: 1024, eta: "", paste_entry: "7" },
+      ], history: [], speed_test: {} } as any);
+      await app.get('[aria-label="取回并粘贴"]').trigger("click");
+      await flushPromises();
+      expect(app.find(".paste-fetch").exists()).toBe(true);
+      // It moved to history and lost its paste_entry; the failure event is lost.
+      vi.mocked(bridge.transfers).mockResolvedValue({ active: [], history: [
+        { id: "t1", filename: "report.pdf", size: 2048, direction: "down", status: "failed",
+          reason: "peer_offline", progress: 40, speed: 0, eta: "", paste_entry: "" },
+      ], speed_test: {} } as any);
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+      expect(app.find(".paste-fetch").exists()).toBe(false);
+      expect(app.text()).toContain(t("取回失败：{reason}", { reason: "peer_offline" }));
+      expect(bridge.hideMainAndPaste).not.toHaveBeenCalled();
+    } finally {
+      app.unmount();
+      vi.useRealTimers();
+      vi.mocked(bridge.transfers).mockResolvedValue({ active: [], history: [], speed_test: {} } as any);
       vi.mocked(bridge.devices).mockResolvedValue({ items: [] });
       vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
         preview: '<img src=x onerror="window.injected=true">',
@@ -3467,7 +3716,9 @@ describe("history rendering", () => {
         data: { state: { phase: "ready", fraction: 1, downloaded: 100, total: 100,
           error: "", version: "v2.0.0", path: "C:/Users/me/Downloads/clipsync-update/a.exe" } } });
       await flushPromises();
-      expect(app.text()).toContain("新版本 v2.0.0 已就绪");
+      // Manual-download build: the archive is on disk, but installing it is a
+      // click the reader makes (or a manual replacement) — never automatic.
+      expect(app.text()).toContain("新版本 v2.0.0 已下载，请手动完成安装。");
       expect(app.text()).toContain("clipsync-update/a.exe");
       await app.findAll("button").find((button) => button.text().includes("打开所在文件夹"))!
         .trigger("click");
@@ -3542,6 +3793,136 @@ describe("history rendering", () => {
       vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
         device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
       vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+    }
+  });
+
+  it("waits for the click on a ready archive instead of installing by itself", async () => {
+    // The background check and a peer's push only download and verify: the
+    // archive sits ready until the reader presses 立即安装, which is the call
+    // that installs.  The card asks for that click rather than claiming the
+    // update is already being applied.
+    vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+      device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started",
+      capabilities: ["update.status"] } as any);
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.updateCheck).mockResolvedValueOnce({
+      available: true, latest: "v2.0.0", current: "1.0.0", url: "https://example.com",
+      installable: true });
+    vi.mocked(bridge.updateInstall).mockClear();
+    vi.mocked(bridge.updateInstallReady).mockClear().mockResolvedValue({ ok: true, installed: false, reason: "up_to_date" });
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      await app.findAll("button").find(button => button.text().includes("立即检查更新"))!.trigger("click");
+      await flushPromises();
+      emit({ type: "event", session_id: "s", name: "update.state", data: { state: {
+        phase: "ready", fraction: 1, downloaded: 100, total: 100, error: "",
+        version: "v2.0.0", path: "C:/Users/me/Downloads/clipsync-update/a.exe",
+      } } });
+      await flushPromises();
+      // The ready event starts nothing by itself.
+      expect(bridge.updateInstall).not.toHaveBeenCalled();
+      expect(bridge.updateInstallReady).not.toHaveBeenCalled();
+      expect(app.text()).toContain("新版本 v2.0.0 已下载，点击「立即安装」完成安装并重启。");
+      expect(app.text()).toContain("更新不会自动安装：点击「立即安装」后才会替换当前版本并重启。");
+      expect(app.text()).not.toContain("请退出当前应用");
+      const install = app.findAll("button").find(button => button.text() === "立即安装")!;
+      expect(install.exists()).toBe(true);
+      await install.trigger("click");
+      await flushPromises();
+      expect(bridge.updateInstallReady).toHaveBeenCalledOnce();
+      // `up_to_date` is the one answer that may claim the app is current.
+      expect(app.text()).toContain(t("已是最新版本"));
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+        device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
+      vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+    }
+  });
+
+  it("does not report a manual install reply as being up to date", async () => {
+    // F4: `{installed:false, reason:"manual"}` means the archive was handed
+    // back for the reader to open — a pending update, not "nothing newer".
+    vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+      device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started",
+      capabilities: ["update.status"] } as any);
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.updateCheck).mockResolvedValueOnce({
+      available: true, latest: "v2.0.0", current: "1.0.0", url: "https://example.com",
+      installable: true });
+    vi.mocked(bridge.updateInstallReady).mockClear()
+      .mockResolvedValue({ ok: true, installed: false, reason: "manual" });
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      await app.findAll("button").find(button => button.text().includes("立即检查更新"))!.trigger("click");
+      await flushPromises();
+      emit({ type: "event", session_id: "s", name: "update.state", data: { state: {
+        phase: "ready", fraction: 1, downloaded: 100, total: 100, error: "",
+        version: "v2.0.0", path: "C:/Users/me/Downloads/clipsync-update/a.exe",
+      } } });
+      await flushPromises();
+      await app.findAll("button").find(button => button.text() === "立即安装")!.trigger("click");
+      await flushPromises();
+      expect(app.text()).toContain(t("已为你打开更新文件所在位置，请手动完成安装"));
+      expect(app.text()).toContain("请退出当前应用，然后用下方文件替换旧版本。");
+      expect(app.text()).not.toContain(t("已是最新版本"));
+      // Still offered: the reader can try the install again after replacing.
+      expect(app.findAll("button").some(button => button.text() === "立即安装")).toBe(true);
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+        device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
+      vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+      vi.mocked(bridge.updateInstallReady).mockResolvedValue({ ok: true, installed: false, reason: "up_to_date" });
+    }
+  });
+
+  it("does not report a manual answer from 下载并安装 as being up to date", async () => {
+    vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+      device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started",
+      capabilities: ["update.status"] } as any);
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    vi.mocked(bridge.updateCheck).mockResolvedValueOnce({
+      available: true, latest: "v2.0.0", current: "1.0.0", url: "https://example.com",
+      installable: true });
+    vi.mocked(bridge.updateInstall).mockClear()
+      .mockResolvedValue({ ok: true, installed: false, reason: "manual" });
+    const app = mount(App);
+    try {
+      await flushPromises();
+      await app.get('[aria-label="设置"]').trigger("click");
+      await flushPromises();
+      await app.findAll("button").find(button => button.text().includes("立即检查更新"))!.trigger("click");
+      await flushPromises();
+      await app.findAll("button").find(button => button.text() === "下载并安装")!.trigger("click");
+      await flushPromises();
+      expect(bridge.updateInstall).toHaveBeenCalledOnce();
+      expect(app.text()).toContain(t("已为你打开更新文件所在位置，请手动完成安装"));
+      expect(app.text()).not.toContain(t("已是最新版本"));
+    } finally {
+      app.unmount();
+      vi.mocked(bridge.status).mockResolvedValue({ version: "test", health: "ready",
+        device_name: "Local", session_id: "s", seq: 0, sync_state: "not_started" } as any);
+      vi.mocked(bridge.subscribe).mockResolvedValue(() => {});
+      vi.mocked(bridge.updateInstall).mockResolvedValue({ ok: true, installed: false, reason: "up_to_date" });
     }
   });
 
@@ -4014,6 +4395,45 @@ describe("history rendering", () => {
       vi.useRealTimers();
       vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [], muted: [] });
       vi.mocked(bridge.chatMessages).mockResolvedValue({ messages: [] });
+    }
+  });
+
+  it("shows queued sends for an offline or sleeping device in the bottom bar, without toast spam", async () => {
+    // W1: a copy that did not arrive is queued, not lost.  The bottom bar is the
+    // surface that stays on screen, and it reads the delivery mirror's total.
+    let emit!: Parameters<typeof bridge.subscribe>[0];
+    vi.mocked(bridge.subscribe).mockImplementationOnce(async callback => {
+      emit = callback;
+      return () => {};
+    });
+    const app = mount(App);
+    try {
+      await flushPromises();
+      expect(app.get(".bottom-status").text()).not.toContain("离线/休眠中");
+      emit({ type: "event", session_id: "s", name: "relay.delivery.changed",
+        data: { peer_id: "peer-one", msg_id: "m1", status: "queued" } });
+      await flushPromises();
+      expect(app.get(".bottom-status").text()).toContain(
+        t("待补发 {count} 条 · 离线/休眠中，上线后自动补发", { count: 1 }));
+      // A second queued row increments the total, and the repeated sentence is
+      // deduplicated: one card says the queue exists, not one per message.
+      emit({ type: "event", session_id: "s", name: "relay.delivery.changed",
+        data: { peer_id: "peer-one", msg_id: "m2", status: "queued" } });
+      await flushPromises();
+      expect(app.get(".bottom-status").text()).toContain(
+        t("待补发 {count} 条 · 离线/休眠中，上线后自动补发", { count: 2 }));
+      expect(app.findAll(".notice").filter(node => node.text().includes(
+        t("对方离线/休眠中，已排队，上线后自动补发")))).toHaveLength(1);
+      // Two receipts settle the queue and the bar goes quiet.
+      emit({ type: "event", session_id: "s", name: "relay.delivery.changed",
+        data: { peer_id: "peer-one", msg_id: "m1", status: "delivered" } });
+      emit({ type: "event", session_id: "s", name: "relay.delivery.changed",
+        data: { peer_id: "peer-one", msg_id: "m2", status: "delivered" } });
+      await flushPromises();
+      expect(app.find(".delivery-pending").exists()).toBe(false);
+      expect(app.get(".bottom-status").text()).not.toContain("待补发");
+    } finally {
+      app.unmount();
     }
   });
 

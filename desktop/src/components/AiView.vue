@@ -595,18 +595,48 @@ function aiFolderDiff(row: AiRow): Array<{ state: string; label: string; count: 
  * a sent-requests line and then nothing — the files landing changed the
  * inventory silently.  This is the second half: which peer, how many were
  * asked for, and how they have come back. */
-const aiPullProgress = ref<{ peerId: string; mode: string; total: number; done: number; failed: number;
+/** The pull this page is waiting on, as the page tracks it. */
+interface AiPullProgress {
+  peerId: string;
+  mode: string;
+  /** The id echoed on every `aiconfig_file` event of this batch.  Generated
+   *  before the request leaves so early events can be matched to it. */
+  batchId: string;
+  total: number;
+  done: number;
+  failed: number;
   /** One line per file that did not land: "<rel_path>：<why>".  Kept so the
-   * completion message can say why instead of only how many — five files
-   * failing on every retry with nothing naming the reason is what a bare count
-   * looked like. */
+   *  completion message can say why instead of only how many — five files
+   *  failing on every retry with nothing naming the reason is what a bare count
+   *  looked like. */
   failures: string[];
   /** What this pull asked for, and which of those did not land.  A retry is a
-   * second pull of the wrong subset if the failed ones are only remembered by
-   * their `rel_path：reason` line: the entries themselves are what the sidecar
-   * takes, so they are kept as they were sent. */
+   *  second pull of the wrong subset if the failed ones are only remembered by
+   *  their `rel_path：reason` line: the entries themselves are what the sidecar
+   *  takes, so they are kept as they were sent. */
   items: Array<Record<string, any>>;
-  failedItems: Array<Record<string, any>> } | null>(null);
+  failedItems: Array<Record<string, any>>;
+  /** The rel_paths that have landed, for deciding what a timeout leaves to retry. */
+  succeeded: string[];
+}
+const aiPullProgress = ref<AiPullProgress | null>(null);
+/** A pull that has been asked for but whose `requested` count has not come back
+ *  yet.  It exists before the request leaves, so `aiconfig_file` events that
+ *  answer first still land in the batch they belong to (F2). */
+interface AiPullBatch {
+  batchId: string;
+  peerId: string;
+  events: Array<Record<string, any>>;
+}
+let aiPullBatch: AiPullBatch | null = null;
+let aiPullTimer: ReturnType<typeof setTimeout> | undefined;
+let aiPullSequence = 0;
+/** The last `state.aiFileEvents` revision this page has consumed. */
+let aiFileRevision = 0;
+/** How long the page waits after the last batch before calling the rest lost.
+ *  The sidecar expires a pending pull at 60 s and publishes a `no_reply` error
+ *  event; this sits just past that so the sidecar's own reason normally wins. */
+const AI_PULL_TIMEOUT_MS = 75_000;
 /** The failed part of the last pull, kept for one more try.  Copy mode retries
  * straight away; overwrite and append ask again, because the second request
  * lands on files the first one may already have touched. */
@@ -656,6 +686,8 @@ watch(aiPeerId, () => {
   aiRemoteSelected.value = [];
   // A pull belongs to the peer it was asked of: the files of one still arriving
   // are not this page's to report once the reader is looking at another device.
+  clearAiPullTimer();
+  aiPullBatch = null;
   aiPullProgress.value = null;
   aiPullOutcome.value = "";
 }, { flush: "sync" });
@@ -923,11 +955,19 @@ async function pullAiRemote(items: Array<Record<string, any>>, mode = "copy") {
   // A new request replaces the last one's leftovers: what failed before is only
   // worth retrying while it is the newest answer.
   aiPullRetry.value = null;
+  clearAiPullTimer();
+  // The batch exists before the request leaves: the sidecar echoes this id on
+  // every `aiconfig_file` event, so a file that lands while `bridge.aiPull` is
+  // still in the air is accounted to this batch instead of being dropped (F2).
+  const batchId = `pull-${Date.now().toString(36)}-${(++aiPullSequence).toString(36)}`;
+  aiPullBatch = { batchId, peerId, events: [] };
   try {
     const payload = items.map(item => ({
       tool: item.tool, root: item.root || "", rel_path: item.rel_path, is_dir: !!item.is_dir,
     }));
-    const result = await bridge.aiPull(peerId, payload, mode);
+    const result = await bridge.aiPull(peerId, payload, mode, batchId);
+    const batch = aiPullBatch && aiPullBatch.batchId === batchId ? aiPullBatch : null;
+    aiPullBatch = null;
     if (generation !== aiRemoteGeneration) return;
     const errors = Array.isArray(result.errors) ? result.errors.map(String) : [];
     const requested = Number(result.requested || 0);
@@ -941,7 +981,7 @@ async function pullAiRemote(items: Array<Record<string, any>>, mode = "copy") {
     // counted into the same report as the files that fail to land.
     aiPullProgress.value = requested || errors.length
       ? {
-          peerId, mode, total: requested + refused, done: 0, failed: refused,
+          peerId, mode, batchId, total: requested + refused, done: 0, failed: refused,
           failures: errors.map(aiPullErrorText),
           // A peer that refused the whole batch refused every entry in it; a
           // partial refusal names no entries, so only the events can say which
@@ -949,14 +989,26 @@ async function pullAiRemote(items: Array<Record<string, any>>, mode = "copy") {
           // landing twice in append mode.
           items,
           failedItems: errors.length && !requested ? items.slice() : [],
+          succeeded: [],
         }
       : null;
     aiRemoteMessage.value = t("已发送 {count} 个拉取请求，等待文件接收", { count: requested }) +
       (errors.length ? t("；部分请求失败：{errors}", { errors: errors.map(aiPullErrorText).join("，") }) : "");
-    if (aiPullProgress.value && aiPullProgress.value.done + aiPullProgress.value.failed >= aiPullProgress.value.total) {
-      finishAiPull();
+    const current = aiPullProgress.value;
+    if (!current) return;
+    // Reconcile: count every file that answered while the request was in the
+    // air.  `bridge.aiPull` does not wait for the async replies, so on a fast
+    // peer some — or all — of these can be older than its own answer.
+    for (const data of batch?.events || []) {
+      if (aiPullProgress.value !== current) break;
+      accountAiFileEvent(current, data);
+    }
+    if (aiPullProgress.value === current) {
+      if (current.done + current.failed >= current.total) finishAiPull();
+      else armAiPullTimer(current);
     }
   } catch (error) {
+    if (aiPullBatch && aiPullBatch.batchId === batchId) aiPullBatch = null;
     if (generation === aiRemoteGeneration) store.setError(error);
   }
 }
@@ -984,7 +1036,44 @@ function retryAiPull() {
  * Both halves are reported, because they are different failures: a file the
  * peer would not send is a refusal, and a file that was sent and did not land
  * is a write this machine could not do.  The message names which. */
-function finishAiPull() {  const pull = aiPullProgress.value;
+function clearAiPullTimer() {
+  if (aiPullTimer) clearTimeout(aiPullTimer);
+  aiPullTimer = undefined;
+}
+/** Give up on the files a timed-out pull never reported, and say so.
+ *
+ * A pull is driven by one event per file; if the stream stops one short, the
+ * page used to show N-1 of N forever with no retry.  The missing files are
+ * counted as failures so the ordinary finished line reports them and offers
+ * the retry — for the items that have not already landed. */
+function armAiPullTimer(pull: AiPullProgress) {
+  clearAiPullTimer();
+  aiPullTimer = setTimeout(() => {
+    aiPullTimer = undefined;
+    if (aiPullProgress.value !== pull) return;
+    const missing = Math.max(0, pull.total - pull.done - pull.failed);
+    if (missing <= 0) { finishAiPull(); return; }
+    pull.failed += missing;
+    pull.failures.push(t("等待接收超时，还有 {count} 个文件未收到", { count: missing }));
+    pull.failedItems = pull.items.filter(item => !aiItemLanded(item, pull.succeeded));
+    finishAiPull();
+  }, AI_PULL_TIMEOUT_MS);
+}
+/** Whether a requested item has at least partially landed.  A folder is
+ *  conservatively treated as landed once any child path has: retrying it in
+ *  append/overwrite mode could apply files that already succeeded twice. */
+function aiItemLanded(item: Record<string, any>, succeeded: string[]): boolean {
+  const rel = String(item.rel_path || "").replace(/\\/g, "/");
+  if (!rel) return false;
+  if (item.is_dir) {
+    const prefix = rel.replace(/\/+$/, "") + "/";
+    return succeeded.some(path => path === rel || path.startsWith(prefix));
+  }
+  return succeeded.includes(rel);
+}
+function finishAiPull() {
+  clearAiPullTimer();
+  const pull = aiPullProgress.value;
   if (!pull) return;
   aiPullProgress.value = null;
   if (pull.failed) {
@@ -1006,33 +1095,58 @@ function finishAiPull() {  const pull = aiPullProgress.value;
   if (pull.done) void refreshAiLocal();
 }
 
-// One file of a pull this page is waiting on, as the store reports it.  A file
-// that arrives with no pull outstanding is left alone: it is a pull someone
-// else asked for — another window's, or the peer pushing one — and counting it
-// against this page's total would report a completion that has not happened.
-watch(() => state.aiFileEvent, (update) => {
-  const pull = aiPullProgress.value;
-  if (!update || !pull) return;
-  const data = update.data || {};
-  if (String(data.peer_id || "") !== pull.peerId) return;
+/** Account one `aiconfig_file` event against the running pull. */
+function accountAiFileEvent(pull: AiPullProgress, data: Record<string, any>) {
+  const rel = String(data.rel_path || "");
   if (data.status === "error") {
     pull.failed += 1;
     // The sidecar reports why it refused to land the file next to the status
     // ("append_not_text", "io_error", …); keep it with the file it belongs to.
     const reason = String(data.reason || "");
-    pull.failures.push(
-      reason ? `${String(data.rel_path || "")}：${aiLandReasonText(reason)}`
-             : String(data.rel_path || ""),
-    );
+    pull.failures.push(reason ? `${rel}：${aiLandReasonText(reason)}` : rel);
     // And keep the entry itself, so the retry knows what it is retrying —
     // matched by its path, because that is the one field the event carries.
     for (const item of pull.items) {
-      if (String(item.rel_path || "") !== String(data.rel_path || "")) continue;
+      if (String(item.rel_path || "") !== rel) continue;
       if (!pull.failedItems.some(entry => sameAiPullItem(entry, item))) pull.failedItems.push(item);
     }
-  } else pull.done += 1;
+  } else {
+    pull.done += 1;
+    if (rel && !pull.succeeded.includes(rel)) pull.succeeded.push(rel);
+  }
   if (pull.done + pull.failed >= pull.total) finishAiPull();
-});
+}
+
+/** Feed one event from the store's queue to whichever pull it belongs to.
+ *
+ * The batch id is the sidecar's own echo (`ai_config.py` sends it back on every
+ * `aiconfig_file`); events carrying another batch — or arriving with no pull
+ * running — are left alone.  An older backend sends no batch id at all, so a
+ * batchless event is matched on the peer while a pull for it is running. */
+function routeAiFileEvent(data: Record<string, any>) {
+  const pending = aiPullBatch;
+  const pull = aiPullProgress.value;
+  const peerId = String(data.peer_id || "");
+  const batchId = String(data.batch_id || "");
+  if (batchId) {
+    if (pending && batchId === pending.batchId) { pending.events.push(data); return; }
+    if (pull && batchId === pull.batchId) accountAiFileEvent(pull, data);
+    return;
+  }
+  if (pending && peerId === pending.peerId) { pending.events.push(data); return; }
+  if (pull && peerId === pull.peerId) accountAiFileEvent(pull, data);
+}
+
+// `sync`: several files can land in one tick.  The store keeps every event in
+// order with a monotonic revision, and each is consumed exactly once here — the
+// old watcher over a single-slot mirror saw only the last of a same-tick burst.
+watch(() => state.aiFileEvents.length, () => {
+  for (const entry of state.aiFileEvents) {
+    if (entry.revision <= aiFileRevision) continue;
+    aiFileRevision = entry.revision;
+    routeAiFileEvent(entry.data || {});
+  }
+}, { flush: "sync" });
 
 async function openAiLocal(item: Record<string, any>) {
   try { await bridge.aiLocal("open", String(item.tool || ""), String(item.root || ""), String(item.rel_path || "")); }
@@ -1139,6 +1253,8 @@ function saveIfDirty(): boolean {
  * not write into it.
  */
 onUnmounted(() => {
+  clearAiPullTimer();
+  aiPullBatch = null;
   ++aiInventoryGeneration;
   ++aiReadGeneration;
   ++aiRemoteGeneration;

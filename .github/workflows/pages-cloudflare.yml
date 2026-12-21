@@ -30,6 +30,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          npx --yes wrangler@4 pages deploy docs \
+          # Pinned to the exact CLI version this site was last deployed with;
+          # `wrangler@4` floats across minor and patch releases and a surprise
+          # change to the deploy flags would fail the docs deploy.
+          npx --yes wrangler@4.176.0 pages deploy docs \
             --project-name clipsync-site \
             --branch main

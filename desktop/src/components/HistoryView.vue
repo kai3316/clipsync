@@ -288,6 +288,29 @@ function previewKey(item: HistoryItem) {
 const rowThumbs = ref<Record<string, string>>({});
 const thumbPending = new Set<string>();
 const thumbFailed = new Set<string>();
+/** How many row thumbnails the list keeps, oldest use first out.
+ *
+ * Each value is an image data URL — tens of KB — and a long session scrolling
+ * through image clips used to add one per row with nothing ever dropping them.
+ * The cap is far more than a page holds, so the visible rows always keep their
+ * picture; the bookkeeping below evicts the row that has gone longest without
+ * being on screen. */
+const ROW_THUMB_CACHE_MAX = 200;
+const thumbOrder: string[] = [];
+function touchThumb(key: string) {
+  const at = thumbOrder.indexOf(key);
+  if (at >= 0) thumbOrder.splice(at, 1);
+  thumbOrder.push(key);
+}
+function rememberThumb(key: string, image: string) {
+  touchThumb(key);
+  const next = { ...rowThumbs.value, [key]: image };
+  while (thumbOrder.length > ROW_THUMB_CACHE_MAX) {
+    const oldest = thumbOrder.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  rowThumbs.value = next;
+}
 function isImageItem(item: HistoryItem) {
   const kind = (item.content_type || "").toUpperCase();
   return kind === "IMAGE_PNG" || kind === "IMAGE" || kind === "IMAGE_EMF";
@@ -297,12 +320,15 @@ function thumbFor(item: HistoryItem): string {
 }
 async function loadRowThumb(item: HistoryItem) {
   const key = previewKey(item);
-  if (rowThumbs.value[key] || thumbPending.has(key) || thumbFailed.has(key)) return;
+  // A row still on screen counts as a use, so the entries evicted are the ones
+  // that left the visible page longest ago rather than merely the oldest loaded.
+  if (rowThumbs.value[key]) { touchThumb(key); return; }
+  if (thumbPending.has(key) || thumbFailed.has(key)) return;
   thumbPending.add(key);
   try {
     const card = await bridge.previewHistoryEntry(item.id);
     if (card.kind === "image" && card.image) {
-      rowThumbs.value = { ...rowThumbs.value, [key]: card.image };
+      rememberThumb(key, card.image);
     } else {
       thumbFailed.add(key);
     }

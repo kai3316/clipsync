@@ -16,16 +16,30 @@ platform validates the code signature of every binary written to a path that
 changes each time -- 8.5s against 0.15s warm on an M-series laptop, which is why
 macOS has always built the directory.
 
-Windows and Linux stayed onefile for the reason the release is shaped the way it
-is: ``externalBin`` takes a single executable, and a directory has nowhere to
-put itself.  That is a packaging constraint, not a preference, and it is lifted
-by shipping the tree as a bundle *resource* -- which macOS already does.  So the
-shape is now the packager's choice per platform rather than this file's.
+The shape is the packager's choice per platform rather than this file's:
 
-A caller that stages the directory form must also tell the host where to find
-it: ``internal/transport``'s sibling lookup in ``desktop/src-tauri/src/bridge.rs``
-prefers ``sidecar/clipsync-sidecar`` when it is there, and falls back to the
-onefile beside the host.
+* macOS always builds the directory form (forced by the ``sys.platform`` line
+  below).  ``.github/workflows/desktop.yml`` stages it as
+  ``desktop/src-tauri/sidecar/`` and bundles that tree as a *resource*, which is
+  then started from ``ClipSync.app/Contents/Resources/sidecar/clipsync-sidecar``.
+* Windows builds the directory form too: ``desktop.yml`` sets
+  ``CLIPSYNC_SIDECAR_ONEDIR=1`` for the ``windows-latest`` leg, stages
+  ``dist/clipsync-sidecar/`` into ``desktop/src-tauri/sidecar/`` and bundles it
+  as a resource.  PyInstaller on Windows also writes the executable as
+  ``clipsync-sidecar.exe``.
+* Linux still builds the onefile executable, shipped through ``externalBin`` as
+  ``desktop/src-tauri/binaries/clipsync-sidecar-<target-triple>``.  Setting
+  ``CLIPSYNC_SIDECAR_ONEDIR=1`` on a Linux build selects the directory form
+  instead, the same way Windows does; nothing on the release path sets it today.
+
+The host resolves the shape at startup in ``desktop/src-tauri/src/bridge.rs``
+(``pick_sidecar``): it prefers ``sidecar/clipsync-sidecar[.exe]`` beside the
+executable when that file exists (the resource form), and otherwise starts the
+onefile executable beside the host.  macOS has its own branch that starts the
+bundle resource directly.  ``scripts/build-sidecar.ps1`` and
+``scripts/build-tauri.ps1`` are the local development entry points and
+may choose differently from CI; ``desktop.yml`` is the authoritative release
+layout.
 """
 
 import os

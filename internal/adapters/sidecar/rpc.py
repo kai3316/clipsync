@@ -18,6 +18,7 @@ from internal.application.use_cases.history import KINDS, SORTS
 from internal.config.config import FIELD_RANGES, PRIVILEGED_PORT_FLOOR, valid_service_type
 from internal.diagnostics.actions import ACTIONS as DIAGNOSTIC_ACTIONS
 from internal.sync.ai_config import MAX_ENTRIES as AI_MAX_ENTRIES
+from internal.sync.ai_profiles import MAX_CUSTOM_PATHS as AI_MAX_CUSTOM_PATHS
 from internal.transport.peer_id import id_forms
 
 logger = logging.getLogger(__name__)
@@ -948,6 +949,27 @@ class Dispatcher:
                         )
                     ),
                 ),
+                # AI-config watch profiles.  The desktop's AI page saves through
+                # `ai.profiles.update`; these two are accepted here as well so
+                # the whole-form `settings.update` surface (and the HTTP
+                # `/api/settings` route, which delegates here for schema
+                # validation) applies the same path policy.  The safety check
+                # (home/root/system/autostart/dotdir refusal) lives in
+                # `internal.web.api.settings.update_settings`, which every
+                # settings save ends in.
+                "ai_config_tools": (
+                    list,
+                    lambda v: len(v) <= 32 and all(isinstance(item, str) for item in v),
+                ),
+                "ai_config_custom_paths": (
+                    list,
+                    lambda v: (
+                        len(v) <= AI_MAX_CUSTOM_PATHS
+                        and all(
+                            isinstance(item, str) and len(item) <= 4096 for item in v
+                        )
+                    ),
+                ),
             }
             # The numeric bounds come from the config schema rather than from
             # this table (see NUMERIC_SETTINGS_BOUNDS), so a bound cannot be
@@ -976,7 +998,13 @@ class Dispatcher:
                 params,
                 {
                     "tools": (list, lambda v: len(v) <= 32),
-                    "custom_paths": (list, lambda v: len(v) <= 32),
+                    "custom_paths": (
+                        list,
+                        lambda v: (
+                            len(v) <= AI_MAX_CUSTOM_PATHS
+                            and all(isinstance(item, str) and len(item) <= 4096 for item in v)
+                        ),
+                    ),
                 },
             )
             return self.app.update_ai_profiles(

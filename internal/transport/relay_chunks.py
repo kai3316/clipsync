@@ -174,6 +174,21 @@ class ClipChunkAssembler:
         with self._lock:
             state = self._pending.get(transfer_id)
             if state is None:
+                # The cap has to hold for the *first* chunk too.  This branch
+                # used to fall straight through to the store, so a single
+                # oversized chunk created a complete assembly of its own size:
+                # past the clipboard limit, and able to evict a real assembly
+                # through the four-slot ceiling.  Refuse it before anything is
+                # created, and leave the other assemblies alone.
+                if len(data) > self._max_bytes:
+                    logger.warning(
+                        "Clipboard frame %s: first chunk of %d bytes exceeds the "
+                        "%d-byte frame cap -- refused",
+                        transfer_id[:8],
+                        len(data),
+                        self._max_bytes,
+                    )
+                    return None
                 self._evict_oldest_locked()
                 state = {
                     "peer": peer_id,
@@ -204,6 +219,9 @@ class ClipChunkAssembler:
             elif chunk_index in state["chunks"]:
                 return None
             elif state["bytes"] + len(data) > self._max_bytes:
+                # Every piece after the first lands here; together with the
+                # first-chunk check above this is the one cumulative ceiling,
+                # applied before the bytes are stored.
                 logger.warning(
                     "Clipboard frame %s exceeds the %d-byte frame cap -- assembly dropped",
                     transfer_id[:8],

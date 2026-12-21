@@ -53,7 +53,10 @@ CONFIRM_TIMEOUT = 300.0
 #: carries our public half may be lost; in that window the peer's ordinary
 #: frames are accepted under the code key instead of being dropped by the
 #: "already moved to key agreement" rule.  Bounded in time, and ended for good
-#: as soon as the peer proves it has the session key.
+#: as soon as the peer proves it has the session key.  The window is opened only
+#: by the hello that creates the pairing: a repeated hello on an already
+#: confirmed channel does not re-arm it (a code-key holder could otherwise
+#: resurrect it at will -- see ``accepts_code_key`` and ``handle_hello``).
 CODE_KEY_GRACE = 300.0
 #: Consecutive undecryptable frames from one peer before a mismatched password
 #: is reported; and how long after that the report is allowed to repeat.
@@ -151,11 +154,16 @@ class InternetPairingService:
         self._state_lock = threading.RLock()
         # Peers that have sent a frame under the channel's *agreed* key (or any
         # frame we could decrypt at all): from that moment their code-keyed
-        # ordinary frames are refused again (``accepts_code_key``).
+        # ordinary frames are refused again (``accepts_code_key``).  Memory only:
+        # after a restart it is empty, as is ``_code_key_until``, so a confirmed
+        # channel's code key buys nothing until a new pairing hello (which only a
+        # provisional channel accepts as first pairing).
         self._session_seen: set[str] = set()
-        # Peers whose pairing is still young enough to accept code-keyed
+        # Peers whose first pairing is still young enough to accept code-keyed
         # ordinary frames from, because the confirmation reply may have been
-        # lost.  Value is the epoch the grace ends.
+        # lost.  Value is the epoch the grace ends.  Set by the hello that
+        # creates the pairing and by the lost-hello re-key paths only; a
+        # repeated hello on a confirmed channel must not refresh it.
         self._code_key_until: dict[str, float] = {}
         # Consecutive undecryptable frames per peer, and when we last reported
         # the mismatch, for ``note_undecryptable``.
@@ -1122,14 +1130,48 @@ class InternetPairingService:
         code key, so *everything* it sends rides it, and the fixed rule dropped
         all of it forever.  Here the window is explicit and short: until the
         peer has sent a frame under the agreed key (``_session_seen``) and while
-        the pairing is still inside its grace period.  The handshake families
-        are always admitted.
+        the pairing is still inside its first-pairing grace period
+        (``_code_key_until``).  The handshake families are always admitted.
+
+        *peer_id* must be the identity the arriving channel is bound to, not a
+        source the frame claims for itself.  Two rules depend on that:
+
+        * a provisional entry is admitted only when this machine really holds it
+          (``peer_id`` is one of our provisional secret owners).  Shape alone is
+          not enough: ``is_provisional_key`` accepts any 4-character base32
+          string, so any frame that called itself ``"AAAA"`` used to open the
+          code-key gate;
+        * ``netpair_unpair`` is a confirmed partner's notice and is only ever
+          sent under the channel's agreed key.  On the code key it is admitted
+          at most during the same first-pairing grace ordinary frames get (the
+          peer may have lost the reply and still be speaking the code key), and
+          never for a provisional entry — a wait has no partner to unpair, so
+          the only thing a code-key holder could do there is cancel it.  Once
+          the peer has spoken under the session key, or the grace has run out,
+          a code-key holder can neither inject ordinary frames nor unpair.
+
+        The grace is opened only by the hello that creates the pairing (see
+        ``handle_hello``): a repeated hello on a confirmed channel is accepted
+        idempotently but must not re-open it, or a code-key holder could keep
+        the window alive forever.  Both ``_session_seen`` and the grace are
+        per-process; after a restart neither exists, so a confirmed channel's
+        code key buys nothing at all.
         """
         if not isinstance(peer_id, str) or not peer_id:
             return False
-        if msg_type in ("netpair_hello", "netpair_unpair"):
+        if msg_type == "netpair_hello":
             return True
-        if is_provisional_key(peer_id):
+        provisional_owner = is_provisional_key(peer_id) and peer_id in (
+            self.config.netpair_secrets or {}
+        )
+        if msg_type == "netpair_unpair":
+            if is_provisional_key(peer_id):
+                return False
+            if peer_id in self._session_seen:
+                return False
+            until = self._code_key_until.get(peer_id)
+            return until is not None and time.time() < until
+        if provisional_owner:
             return True
         if peer_id in self._session_seen:
             return False
@@ -1343,7 +1385,19 @@ class InternetPairingService:
         # ordinary frames are accepted under it for a bounded grace period
         # (see ``accepts_code_key``), so the pairing still works while the reply
         # is being retransmitted.
-        self._code_key_until[source_device] = time.time() + CODE_KEY_GRACE
+        #
+        # Only the hello that *creates* the pairing opens that window.  A hello
+        # on an already-confirmed channel is accepted idempotently (a
+        # retransmitted confirmation, or a password-change refresh), but the
+        # code key is readable by anyone holding the 35-bit code: re-arming the
+        # grace here let such a holder resurrect the window with a repeated
+        # hello after the session key had closed it, and inject ordinary frames
+        # as this peer whenever no session-key frame had been seen yet (a
+        # restart, or simply a peer that had not spoken since).  The pairing
+        # hello that re-keys a provisional owner still opens it, in the two
+        # paths above and in ``_bind_pending_to``.
+        if provisional:
+            self._code_key_until[source_device] = time.time() + CODE_KEY_GRACE
         self.note_hello(source_device, name or "")
         # The peer's public key, which turns this channel from code-keyed into
         # DH-keyed.  Recorded before the reply is published (the caller does

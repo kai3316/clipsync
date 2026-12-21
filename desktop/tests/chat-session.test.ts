@@ -642,3 +642,79 @@ describe("the transcript's landmarks", () => {
     expect(vi.mocked(bridge.chatMessages).mock.calls.length).toBe(reads + 1);
   });
 });
+
+describe("failures that must outlive the poll", () => {
+  const live = { ...session, status: "active", online: true };
+
+  it("keeps a failed action on screen when the next poll succeeds", async () => {
+    // An action's failure used to share the band with the poll's load error, so
+    // the 1.5 s refresh that succeeded cleared it a moment after it appeared.
+    vi.useFakeTimers();
+    vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [live] } as any);
+    vi.mocked(bridge.sendChatText).mockRejectedValueOnce(new Error("消息发送被拒绝"));
+    wrapper = mount(ChatView);
+    try {
+      await flushPromises();
+      await wrapper.get('[aria-label="聊天消息"]').setValue("hello");
+      await wrapper.get(".chat-composer").trigger("submit");
+      await flushPromises();
+      expect(wrapper.get(".error-band").text()).toContain("消息发送被拒绝");
+      // Two polls succeed while the failure is on screen; it stays.
+      await vi.advanceTimersByTimeAsync(3000);
+      await flushPromises();
+      expect(wrapper.get(".error-band").text()).toContain("消息发送被拒绝");
+      // The next action that works replaces it.
+      vi.mocked(bridge.sendChatText).mockResolvedValue({ ok: true } as any);
+      await wrapper.get('[aria-label="聊天消息"]').setValue("again");
+      await wrapper.get(".chat-composer").trigger("submit");
+      await flushPromises();
+      expect(wrapper.find(".error-band").exists()).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("clears a failed read as soon as a later poll succeeds", async () => {
+    vi.useFakeTimers();
+    vi.mocked(bridge.chatSessions).mockRejectedValueOnce(new Error("会话读取失败"));
+    wrapper = mount(ChatView);
+    try {
+      await flushPromises();
+      expect(wrapper.get(".error-band").text()).toContain("会话读取失败");
+      vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [live] } as any);
+      await vi.advanceTimersByTimeAsync(1500);
+      await flushPromises();
+      expect(wrapper.find(".error-band").exists()).toBe(false);
+      expect(wrapper.findAll(".chat-session")).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not let a slow older refresh overwrite a newer answer", async () => {
+    // The poll and a click can overlap; the older answer arriving last used to
+    // put the previous device/session list back and drop an open conversation.
+    const one = { ...live, session_id: "one", peer_id: "peer-one", peer_name: "Pixel 8 Pro" };
+    const two = { ...session, session_id: "two", peer_id: "peer-two", peer_name: "Desk", status: "closed" };
+    vi.mocked(bridge.chatSessions).mockResolvedValueOnce({ sessions: [one] } as any);
+    vi.mocked(bridge.chatMessages).mockResolvedValue({ messages: [] } as any);
+    wrapper = mount(ChatView);
+    try {
+      await flushPromises();
+      expect(wrapper.findAll(".chat-session")).toHaveLength(1);
+      expect(wrapper.find(".chat-conversation").exists()).toBe(true);
+      let release!: (value: any) => void;
+      vi.mocked(bridge.chatSessions)
+        .mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }))
+        .mockResolvedValueOnce({ sessions: [one, two] } as any);
+      await wrapper.get('[aria-label="刷新聊天"]').trigger("click");
+      await wrapper.get('[aria-label="刷新聊天"]').trigger("click");
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.findAll(".chat-session")).toHaveLength(2);
+      // The first refresh finally answers with the older, shorter list.
+      release({ sessions: [one] });
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.findAll(".chat-session")).toHaveLength(2);
+      expect(wrapper.find(".chat-conversation").exists()).toBe(true);
+      expect(wrapper.text()).not.toContain("选择一个会话");
+    } finally { vi.clearAllMocks(); }
+  });
+});

@@ -97,6 +97,25 @@ describe("context menu component", () => {
     expect(focusedIndex(view)).toBe(0);
   });
 
+  it("tells assistive tech which entry the keyboard cursor is on", async () => {
+    // The focus stays on the menu root so one window-level handler sees every
+    // arrow press; aria-activedescendant is what names the highlighted entry,
+    // and no entry sits in the tab order as a separate stop.
+    const view = await open([item({ id: "a" }), item({ id: "b" })]);
+    const root = view.get(".context-menu");
+    expect(root.attributes("aria-activedescendant")).toBeUndefined();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    await flushPromises();
+    expect(root.attributes("aria-activedescendant")).toBe("context-menu-item-a");
+    expect(view.get("#context-menu-item-a").attributes("tabindex")).toBe("0");
+    expect(view.get("#context-menu-item-b").attributes("tabindex")).toBe("-1");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    await flushPromises();
+    expect(root.attributes("aria-activedescendant")).toBe("context-menu-item-b");
+    expect(view.get("#context-menu-item-b").attributes("tabindex")).toBe("0");
+    expect(view.get("#context-menu-item-a").attributes("tabindex")).toBe("-1");
+  });
+
   it("runs the entry under the keyboard cursor on Enter", async () => {
     const run = vi.fn();
     await open([item({ id: "a", label: "A" }), item({ id: "b", label: "B", run })]);

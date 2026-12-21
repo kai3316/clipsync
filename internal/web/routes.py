@@ -12,9 +12,6 @@ import threading
 import time
 
 from internal.data.logs import read_log_tail, redact_sensitive_line
-from internal.web.api import (
-    aiconfig as _aiconfig_api,  # Round 12 (self-contained; manager bound by src/main.py)
-)
 from internal.web.api import chat as _chat_api
 from internal.web.api import (
     internetdelivery as _internetdelivery_api,  # Round 17 (self-contained; app bound by src/main.py)  # noqa: E501
@@ -128,6 +125,12 @@ ERROR_CODES = {
     "empty url": "bad_url",
     "only http/https URLs are allowed": "bad_url",
     "path must be inside the received-files directory": "bad_path",
+    # POST /api/settings: a destructive account/data action arrived from a
+    # non-loopback HTTP client (LAN token) and was refused.
+    "admin action requires local access": "admin_action_local_only",
+    # GET /api/phone-chat/messages?mark_read=1: the read-mark is a write and
+    # moved to POST /api/phone-chat/read.
+    "mark_read requires POST /api/phone-chat/read": "use_post",
     "request failed": "failed",
     "download handler failed": "failed",
     "open-folder handler failed": "failed",
@@ -419,6 +422,7 @@ def dispatch(
     set_chat_muted=None,
     on_history_change=None,
     on_favorites_change=None,
+    client_is_loopback=None,
 ):
     """Route an API request to the appropriate handler, never raising.
 
@@ -496,6 +500,7 @@ def dispatch(
             set_chat_muted,
             on_history_change,
             on_favorites_change,
+            client_is_loopback,
         )
     except Exception:
         logger.exception("Unhandled error in API route: %s %s", method, path)
@@ -553,6 +558,7 @@ def _dispatch(
     set_chat_muted=None,
     on_history_change=None,
     on_favorites_change=None,
+    client_is_loopback=None,
 ):
     """Route an API request to the appropriate handler.
 
@@ -560,13 +566,6 @@ def _dispatch(
     Returns (status, content_type, body_bytes).
     Returns (404, "application/json", ...) for unknown paths.
     """
-
-    # ── AI-config sync (Round 12) — one self-contained branch; the handler
-    # module owns all sub-routing and holds the manager reference bound by
-    # src/main.py, so no extra dispatch() parameters are threaded through.
-    if path.startswith("/api/aiconfig"):
-        data, status = _aiconfig_api.handle(method, path, query_params, body)
-        return _json_response(data, status)
 
     # ── Internet pairing code (Round 14) — one self-contained branch; the
     # handler module holds the bound Application reference set by src/main.py.
@@ -626,10 +625,24 @@ def _dispatch(
                 after_id = int(query_params.get("after_id", ["0"])[0] or 0)
             except ValueError:
                 after_id = 0
+            # Marking the conversation read is a write, so it must not ride on
+            # a GET: with the token cleared a cross-site <img src=...> could
+            # trigger it, and an empty-token GET has no same-origin gate.  The
+            # phone now POSTs /api/phone-chat/read first (the same-origin write
+            # route); an old cached page still asking for mark_read=1 gets an
+            # explicit answer instead of a silent side effect.
             mark_read = (query_params.get("mark_read", ["0"])[0] or "").lower() in ("1", "true")
+            if mark_read:
+                return _json_response(
+                    {
+                        "ok": False,
+                        "error": "mark_read requires POST /api/phone-chat/read",
+                    },
+                    400,
+                )
             try:
                 data = get_phone_chat_store().messages(
-                    after_id=after_id, reader="phone" if mark_read else ""
+                    after_id=after_id, reader=""
                 )
             except OSError:
                 # Only a failed read-mark can raise here; the messages below it
@@ -967,7 +980,13 @@ def _dispatch(
             return _json_response(data, status)
 
         elif path == "/api/settings":
-            data, status = update_settings(body, cfg, on_settings_change, enc_mgr)
+            data, status = update_settings(
+                body,
+                cfg,
+                on_settings_change,
+                enc_mgr,
+                client_is_loopback=client_is_loopback,
+            )
             return _json_response(data, status)
 
         elif path == "/api/file/open":
@@ -1573,13 +1592,16 @@ def _dispatch(
                         chat_staging_path = str(safe) if safe is not None else None
                     else:
                         # Bare filename (legacy /api/upload flow) — resolve it
-                        # against the received-files dir. When the receive dir
-                        # is user-configured, resolve it at request time (the
-                        # server's captured upload_dir goes stale after a live
-                        # setting change). When unconfigured the default can't
-                        # change, so honor the captured root.
-                        configured = getattr(cfg, "file_receive_dir", "") or ""
-                        base_dir = os.path.expanduser(configured) if configured else upload_dir
+                        # against the same receive directory the upload route
+                        # uses.  `upload_dir` is the server's live
+                        # `_get_upload_dir(cfg)` (which re-validates
+                        # `file_receive_dir` on every read); recomputing it
+                        # here from the raw setting skipped that safety
+                        # re-check.  Fall back to the helper only when a
+                        # caller passed no root at all.
+                        from internal.web.server import _get_upload_dir
+
+                        base_dir = upload_dir or _get_upload_dir(cfg)
                         safe = confine_path(os.path.join(base_dir, fpath), base_dir)
                     if safe is None:
                         return _json_response(

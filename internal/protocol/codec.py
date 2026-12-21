@@ -200,6 +200,17 @@ CHAT_MSG_TYPES = frozenset(
 # ``kind`` against a ledger this machine armed by asking (``set_update_guard`` /
 # ``set_log_guard``) rather than against the sender's own label.
 #
+# Two details that are easy to misread from this set alone:
+#   * ``log_request`` is answered only when this machine's ``log_sharing``
+#     setting is on (off by default), and then only with a redacted copy, so
+#     the consent is the local setting rather than a ledger entry;
+#   * ``update_unavailable``, ``update_verdict`` and ``log_denied`` only change
+#     local state when the sender is paired or a matching ledger entry exists
+#     for that peer -- an unpaired first contact sending one is ignored, not
+#     obeyed.  ``update_offer`` is evaluated against the receiving machine's
+#     own version/platform before it can arm an update ledger, and the update
+#     blob itself is checked against the signed release digest before install.
+#
 # The one frame with no ledger behind it is a plain ``file_request``, and the
 # gate here is deliberately not where it is answered: the transfer manager is.
 # Its effect is either a transfer taken on arrival (``file_open_to_all``, on by

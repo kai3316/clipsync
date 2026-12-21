@@ -1283,7 +1283,6 @@ export const EN: Record<string, string> = {
   "正在下载…": "Downloading…",
   "正在安装更新，完成后应用会自动重启。":
     "Installing the update. The app restarts on its own when it finishes.",
-  "新版本 {version} 已就绪": "Version {version} is ready",
   "已核对来源设备声明的摘要：本机连不上发布服务器，无法与官方摘要比对。":
     "Checked against the checksum the sending device declared: this machine cannot reach the release server, so the published checksum could not be compared.",
   "更新失败": "Update failed",
@@ -2321,4 +2320,27 @@ export const EN: Record<string, string> = {
   "已配对的设备": "Paired devices",
   "设备需要在线才能同步，请先连接或等待它上线。":
     "The device has to be online to sync. Connect it, or wait for it to come up.",
+
+  // ── Manual install consent, queued sends, and a timed-out AI pull ──────
+  "新版本 {version} 已下载，点击「立即安装」完成安装并重启。":
+    "Version {version} has been downloaded. Click “Install now” to install it and restart.",
+  "新版本 {version} 已下载，请手动完成安装。":
+    "Version {version} has been downloaded. Finish the installation manually.",
+  "更新不会自动安装：点击「立即安装」后才会替换当前版本并重启。":
+    "The update is not installed automatically: click “Install now” to replace this version and restart.",
+  "已为你打开更新文件所在位置，请手动完成安装":
+    "Opened the folder containing the update file. Finish the installation manually.",
+  "无法打开更新页面": "Could not open the update page",
+  "待补发 {count} 条 · 离线/休眠中，上线后自动补发":
+    "{count} queued · offline or asleep; sent automatically when back online",
+  "有 {count} 条内容待补发：离线/休眠中，上线后自动补发":
+    "{count} items queued: the device is offline or asleep and will receive them automatically when back online",
+  "已配对 {count} 台 · 离线/休眠中 · 待补发 {pending}":
+    "{count} paired · offline or asleep · {pending} queued",
+  "{count} 台设备在线 · 待补发 {pending}": "{count} devices online · {pending} queued",
+  "去查看": "View",
+  "等待接收超时，还有 {count} 个文件未收到":
+    "Timed out waiting for {count} more file(s)",
+  "对方离线/休眠中，已排队，上线后自动补发":
+    "The device is offline or asleep. Queued; it will be sent automatically when the device is back online.",
 };

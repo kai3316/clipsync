@@ -7,10 +7,11 @@ anyone replaying a captured blob) could then have it routed as new.  The
 envelope's ``ts`` was plaintext outside the GCM tag as well, so an in-flight
 editor could move a recorded frame into a fresh window.
 
-These tests pin the two fixes: a hash lives for the window its own timestamp
+These tests pin the fixes: a hash lives for the window its own timestamp
 allows (and the cap is only a memory backstop much larger than the old 512),
-and a v1-compatible keyed MAC covers ``ts`` while envelopes from older builds
-(no ``mac`` field) still open.
+and a keyed MAC covers ``ts``.  The MAC is mandatory -- an envelope without one
+is refused (``test_an_envelope_without_a_mac_is_refused``); an older build that
+predates the field cannot talk to this one over the relay.
 """
 
 from __future__ import annotations

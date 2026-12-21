@@ -163,10 +163,45 @@ def setup_file_logging(
     return True
 
 
+class _KnownZeroconfNetworkNoise(logging.Filter):
+    """Drop zeroconf's sleep/network-switch socket errors and their tracebacks.
+
+    On macOS the bundled ``zeroconf`` library logs a WARNING (with a traceback)
+    whenever an interface disappears under it during sleep or a Wi-Fi/hotspot
+    switch: ``Error with socket ... [Errno 49|51|65]``.  They are expected
+    transitions, not application faults, and used to dominate the exported
+    log.  Filter only those exact socket messages; any other zeroconf warning
+    still reaches the log.
+    """
+
+    _ERRNOS = (
+        "Errno 49",
+        "Errno 51",
+        "Errno 65",
+        "No route to host",
+        "Can't assign requested address",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if "Error with socket" not in message:
+            return True
+        return not any(marker in message for marker in self._ERRNOS)
+
+
+_ZEROCONF_NOISE_FILTER = _KnownZeroconfNetworkNoise()
+
+
 def _quiet_noisy_loggers() -> None:
     """Keep the third-party chatter that is never about this application out."""
     for noisy in ("zeroconf", "PIL", "cryptography", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    zeroconf_logger = logging.getLogger("zeroconf")
+    if _ZEROCONF_NOISE_FILTER not in zeroconf_logger.filters:
+        zeroconf_logger.addFilter(_ZEROCONF_NOISE_FILTER)
 
 
 def split_log_lines(lines) -> tuple[list[str], list[str]]:

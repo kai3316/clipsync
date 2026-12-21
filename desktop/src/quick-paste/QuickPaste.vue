@@ -11,9 +11,10 @@ import { setLocale, t } from "../i18n";
 import { shortTime, size } from "../i18n/format";
 import { previewLabel, typeLabel } from "../lib/history-label";
 import {
-  errorCode, errorMessage, followPasteFetch, isPasteConfirmRequired, isRemoteFileRow,
+  errorCode, errorMessage, isPasteConfirmRequired, isRemoteFileRow,
   isRemoteFolderRow,
-  pasteFailureText, pastePrepareErrorText, type PasteFetchProgress, type PasteFetchRun,
+  pasteFailureText, pastePrepareErrorText, watchPasteFetch,
+  type PasteFetchProgress, type PasteFetchRun, type PasteFetchWatch,
 } from "../lib/paste-transfer";
 import {
   collapseAdjacentDuplicates, filterPasteRows, pasteDeviceChoices, type PasteDeviceChoice,
@@ -724,9 +725,16 @@ async function startFetch(item: HistoryItem, confirmed = false, asArchive = fals
   if (busy.value || job.value) return;
   busy.value = true;
   pasteError.value = "";
+  // Listen first, prepare second: a small file or an immediate refusal can
+  // publish `paste_ready` / `paste_failed` before `prepare_paste_entry` answers,
+  // and an event with no listener registered yet is not replayed by Tauri.  The
+  // watch keeps whatever arrived during the prepare and `followJob` replays it.
+  const watch = watchPasteFetch(item.id);
   try {
+    await watch.ready;
     await bridge.preparePasteEntry(item.id, confirmed, asArchive);
   } catch (error) {
+    watch.stop();
     busy.value = false;
     if (isPasteConfirmRequired(error)) {
       await askConfirm(item);
@@ -736,7 +744,7 @@ async function startFetch(item: HistoryItem, confirmed = false, asArchive = fals
     return;
   }
   busy.value = false;
-  beginJob(item);
+  beginJob(item, watch);
 }
 
 /** Ask the large-file question, with the offer's size when it can be read.
@@ -755,7 +763,7 @@ async function askConfirm(item: HistoryItem) {
   } catch { /* the general wording is enough */ }
 }
 
-function beginJob(item: HistoryItem) {
+function beginJob(item: HistoryItem, watch: PasteFetchWatch) {
   // The reactive object is the one job identity: the callbacks below compare
   // `job.value` with it to drop a poll or an event belonging to a newer attempt,
   // and a `ref` hands back the same proxy on every read.
@@ -763,22 +771,27 @@ function beginJob(item: HistoryItem) {
     entryId: item.id, item, phase: "progress", stage: "fetching", progress: null,
     error: "", retryKind: "fetch",
   };
-  followJob(job.value);
+  followJob(job.value, watch);
 }
 
 /** Watch one job's fetch.  Both the 400 ms transfer poll and the forwarded sidecar
- *  events run; the events are the only terminal signal. */
-function followJob(current: PasteJob) {
+ *  events run; the events are the terminal signal, with a failed transfer row
+ *  and a hard timeout as fallbacks.  An event that arrived during the prepare
+ *  is replayed synchronously from `follow`, so a job can finish inside this
+ *  call and must not then be kept as the running fetch. */
+function followJob(current: PasteJob, watch: PasteFetchWatch) {
   fetchRun?.stop();
-  fetchRun = followPasteFetch(current.entryId, {
+  let settled = false;
+  const run = watch.follow({
     onProgress: (progress) => {
       if (job.value === current) current.progress = progress;
     },
     onStage: (stage) => {
       if (job.value === current) current.stage = stage;
     },
-    onReady: (paths) => { void finishJob(current, paths); },
+    onReady: (paths) => { settled = true; void finishJob(current, paths); },
     onFailed: (reason) => {
+      settled = true;
       if (job.value !== current) return;
       fetchRun = undefined;
       current.phase = "failed";
@@ -786,6 +799,8 @@ function followJob(current: PasteJob) {
       current.retryKind = "fetch";
     },
   });
+  if (!settled && job.value === current) fetchRun = run;
+  else run.stop();
 }
 
 /** The files are here and the row is local: the same host call a local clip takes

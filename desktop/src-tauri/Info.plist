@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>ClipSync 需要访问本地网络以发现并连接附近设备。</string>
+  <string>ClipSync 需要访问本地网络以发现并连接附近设备。 ClipSync needs local network access to discover and connect to nearby devices.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_clipsync._tcp</string>

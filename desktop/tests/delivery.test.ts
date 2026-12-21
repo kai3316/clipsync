@@ -204,4 +204,37 @@ describe("relay delivery receipts", () => {
     store.apply({ peer_id: "a", msg_id: "m1", status: "queued" });
     expect(store.pending("a")).toBe(1);
   });
+
+  it("totals queued sends across reported peers for the overview and the bottom bar", async () => {
+    // W1 reads one number: the delivery mirror's `total`.  It must sum every
+    // peer that has answered, include a peer that only became known through a
+    // live event, and fall as receipts settle rows.
+    vi.mocked(bridge.relayDeliveryStatus).mockReset().mockImplementation(async (peer?: string) => ({
+      pending: peer === "a" ? 2 : 1,
+      items: peer === "a"
+        ? [{ msg_id: "a1", status: "queued" }, { msg_id: "a2", status: "sent" }]
+        : [{ msg_id: "b1", status: "queued" }],
+    }));
+    const store = createDeliveryStore(() => true);
+    expect(store.total).toBe(0);
+    expect(await store.load("a")).toBe(true);
+    expect(await store.load("b")).toBe(true);
+    expect(store.total).toBe(3);
+    // A live transition settles one of a's rows; the total follows at once.
+    store.apply({ peer_id: "a", msg_id: "a1", status: "delivered" });
+    expect(store.total).toBe(2);
+    // A peer known only from an event has no snapshot yet, but its queued row
+    // is still waiting and still counts (loaded: true comes from `apply`).
+    store.apply({ peer_id: "c", msg_id: "c1", status: "queued" });
+    expect(store.total).toBe(3);
+    // A real queued send for an offline/sleeping peer is counted once even when
+    // the ledger re-broadcasts it on every retry.
+    store.apply({ peer_id: "c", msg_id: "c1", status: "queued" });
+    expect(store.total).toBe(3);
+    // A peer whose ledger cannot be read contributes nothing rather than a
+    // guessed zero it cannot stand behind.
+    vi.mocked(bridge.relayDeliveryStatus).mockRejectedValueOnce({ code: "NOT_FOUND" });
+    expect(await store.load("d")).toBe(false);
+    expect(store.total).toBe(3);
+  });
 });

@@ -301,6 +301,11 @@ _MUTABLE_FIELDS = {
     # clears it; a non-empty value is strength-validated before saving.  The
     # value is never echoed back — only netpair_password_set is exposed.
     "netpair_password",
+    # Still in the shared table because this one function is also the RPC
+    # settings.update path (the desktop's native directory picker writes it);
+    # the HTTP route refuses the key outright — see the data_dir guard in
+    # update_settings — because it decides where the factory-reset rmtree
+    # points.
     "data_dir",
     # Kept for the same reason as in _SAFE_FIELDS above: nothing offers them,
     # and an older companion build that sends them still round-trips.
@@ -323,6 +328,25 @@ _SPECIAL_ACTIONS = {
     "set_translate_key",
     "clear_translate_key",
 }
+
+# Actions that undo or replace the machine's security / data state rather than
+# change a preference.  A LAN token is a convenience credential — it is shown
+# in a QR code, can end up in a screenshot or a browser history — so it must
+# not be enough to remove the encryption password, factory-reset the data
+# directory or clear/rotate the web token itself.  ``POST /api/settings``
+# refuses these keys unless the TCP peer is the loopback interface (the local
+# dashboard, the desktop webview); the desktop and RPC ``settings.update`` /
+# ``app.factory_reset`` paths are unchanged, and the desktop UI is where these
+# actions belong.  The mobile page never sends them.
+_DESTRUCTIVE_ACTIONS = frozenset(
+    {
+        "password",
+        "clear_password",
+        "factory_reset",
+        "regenerate_web_token",
+        "clear_web_token",
+    }
+)
 
 # Keys the host application may return from ``on_settings_change`` that are
 # safe to echo back to the web client.  Secrets — notably the encryption
@@ -524,7 +548,7 @@ def _persist_preserving_at_rest_private_key(cfg) -> None:
     save_config(snapshot)
 
 
-def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
+def update_settings(body, cfg, on_settings_change=None, enc_mgr=None, client_is_loopback=None):
     """Update settings from request body (only safe fields).
 
     If *on_settings_change* is provided, it is called with the ``updated``
@@ -536,6 +560,15 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
     key at rest.  When it is None (callback not wired yet), persistence keeps
     the already-stored at-rest private key instead of writing the in-memory
     plaintext value (see ``_persist_preserving_at_rest_private_key``).
+
+    *client_is_loopback* says whether the HTTP peer is this machine's loopback
+    interface.  The web server passes the real answer (``True``/``False``);
+    the RPC/desktop path (``Application.update_settings``) and direct unit
+    calls leave it ``None``, which is the trusted local entry point.  Two
+    HTTP-only rules key off it: destructive special actions are refused for
+    non-loopback callers (see ``_DESTRUCTIVE_ACTIONS``), and ``data_dir`` is
+    refused on every HTTP request because it decides where the factory-reset
+    rmtree points.
     """
     try:
         data = json.loads(body.decode("utf-8"))
@@ -543,6 +576,24 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
         return {"ok": False, "error": "invalid json"}, 400
     if not isinstance(data, dict):
         return {"ok": False, "error": "invalid json"}, 400
+
+    # Destructive account/security actions are local-only over HTTP.  Checked
+    # before any validation or mutation so a LAN token holder learns nothing
+    # and changes nothing, whatever else the body contains.
+    if client_is_loopback is False:
+        claimed = sorted(key for key in _DESTRUCTIVE_ACTIONS if key in data)
+        if claimed:
+            logger.warning(
+                "Rejected local-only settings action(s) from a non-loopback client: %s",
+                ", ".join(claimed),
+            )
+            return {"ok": False, "error": "admin action requires local access"}, 403
+
+    # ``data_dir`` decides where the database, backups and the factory-reset
+    # rmtree point, and it also drives the AI-config trash base.  It is a
+    # machine-local choice made in the desktop settings, never a remote one.
+    if "data_dir" in data and client_is_loopback is not None:
+        return {"ok": False, "error": "data_dir_not_writable_over_http"}, 400
 
     validation_error = _sidecar_settings_error(data)
     if validation_error is not None:
@@ -600,6 +651,28 @@ def update_settings(body, cfg, on_settings_change=None, enc_mgr=None):
                 logger.warning("Rejected translate_url (%s)", why)
                 return {"ok": False, "error": "translate_url_" + why}, 400
         data["translate_url"] = value
+
+    # AI-config custom watch roots are collected and offered to paired peers,
+    # so an unvalidated value here turned a LAN token into "watch the home
+    # directory" (``~``, ``~/.ssh``, ``/etc`` …).  Built-in profiles keep
+    # covering the well-known tool dotdirs; user custom roots must be ordinary
+    # directories outside the home/root/system/autostart blocklist.
+    if "ai_config_tools" in data:
+        from internal.web.api.security import normalize_ai_tool_keys
+
+        tools, tools_error = normalize_ai_tool_keys(data["ai_config_tools"])
+        if tools_error:
+            return {"ok": False, "error": tools_error}, 400
+        data["ai_config_tools"] = tools
+
+    if "ai_config_custom_paths" in data:
+        from internal.web.api.security import normalize_ai_custom_paths
+
+        paths, paths_error = normalize_ai_custom_paths(data["ai_config_custom_paths"])
+        if paths_error:
+            logger.warning("Rejected ai_config_custom_paths (%s)", paths_error)
+            return {"ok": False, "error": paths_error}, 400
+        data["ai_config_custom_paths"] = paths
 
     # The single app password ("password" special action) keeps the same
     # strength rules the netpair passphrase had — the unified
@@ -775,12 +848,13 @@ def _new_history_export_path(directory: Path, suffix: str) -> Path:
 def export_data(body, cfg, history, allow_custom_path=False):
     """Export clipboard history to a persistent file (JSON, CSV, or Markdown).
 
-    Request body: {"format": "json" | "csv" | "markdown", "path"?: string}
-    HTTP callers cannot choose a path.  The trusted desktop sidecar passes
-    ``allow_custom_path=True`` for a destination chosen in its native save
-    dialog.  With no ``path`` a uniquely-named file lands in Downloads (falling
-    back to the app data dir).  Existing destinations are never overwritten.
-    Returns the durable path and filename.
+    Request body: {"format": "json" | "csv" | "markdown"} over HTTP; the
+    trusted desktop sidecar (``allow_custom_path=True``) may add the
+    destination chosen in its native save dialog.  HTTP callers cannot choose
+    a path — the field is not part of the HTTP contract and is refused if
+    present.  With no destination a uniquely-named file lands in Downloads
+    (falling back to the app data dir).  Existing destinations are never
+    overwritten.  Returns the durable path and filename.
     """
     try:
         data = json.loads(body.decode("utf-8"))
@@ -798,7 +872,11 @@ def export_data(body, cfg, history, allow_custom_path=False):
     suffix = {"json": ".json", "csv": ".csv", "markdown": ".md"}[fmt]
     from internal.config.config import _config_dir
 
-    requested = data.get("path")
+    # The destination key is read through a name rather than a literal because
+    # it is NOT an HTTP wire field: only the trusted native caller may set it
+    # (the HTTP route refuses it — see ``allow_custom_path`` below), so the
+    # published HTTP contract lists only ``format``.
+    requested = data.get(_EXPORT_DESTINATION_FIELD)
     if requested is not None:
         if not allow_custom_path:
             return {"ok": False, "error": "custom paths require a trusted native caller"}, 400
@@ -868,6 +946,12 @@ def export_data(body, cfg, history, allow_custom_path=False):
         # The exporter cleans only its own unique temp file.  Never remove the
         # final path here: on failure it may be a pre-existing user file.
         return {"ok": False, "error": str(exc)}, 500
+
+
+#: Request-body key the trusted desktop sidecar may add to choose an export
+#: destination.  Deliberately not a field of the HTTP `/api/export` contract:
+#: web callers cannot pick a path.
+_EXPORT_DESTINATION_FIELD = "path"
 
 
 def import_data(body, cfg, history):

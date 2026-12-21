@@ -30,9 +30,10 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlGQkQ4ODg3NDQwRDlCNTAKUldSUW13MUVoNGk5bnhKMXFtazl6bzhzblJ4OW1yOUhQczR6a1l0QUVSbmxxZE1sOVdrek9vQW8K",
+      "//": "GitHub first, R2 second: the updater stops at the first endpoint that returns a readable manifest, so the authoritative release manifest must be the one it reads first. R2 is the fallback for networks that cannot reach GitHub. See docs/FINAL-MAINTENANCE.md.",
       "endpoints": [
-        "https://dl.kai3316.dpdns.org/latest.json",
-        "https://github.com/kai3316/clipsync/releases/latest/download/latest.json"
+        "https://github.com/kai3316/clipsync/releases/latest/download/latest.json",
+        "https://dl.kai3316.dpdns.org/latest.json"
       ],
       "windows": {
         "installMode": "passive"
@@ -45,16 +46,18 @@
     "macOS": {
       "signingIdentity": "-",
       "entitlements": "entitlements.plist",
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "minimumSystemVersion": "12.0"
     },
     "linux": {
       "deb": {
         "depends": [
-          "libappindicator3-1",
+          "libayatana-appindicator3-1",
           "libwebkit2gtk-4.1-0",
           "libgtk-3-0",
           "xclip"
-        ]
+        ],
+        "recommends": ["wl-clipboard"]
       }
     },
     "icon": [

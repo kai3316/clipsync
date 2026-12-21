@@ -26,6 +26,14 @@ import { t } from "../i18n";
  *  second over a local pipe rather than a busy loop. */
 export const PASTE_POLL_MS = 400;
 
+/** How long a fetch may go without a terminal event before the window gives up.
+ *
+ * The sidecar's own stall timer ends a quiet fetch at 240 s and publishes
+ * `clip_files.paste_failed`; this is the window's last line of defence for a
+ * stream that stopped delivering events altogether, and sits just past it so
+ * the sidecar's reason (which is better) normally wins. */
+export const PASTE_FETCH_TIMEOUT_MS = 250_000;
+
 /** Whether a history row is a file that lives on another device.
  *
  * The same rule the history page's own actions use: the offer id is the proof,
@@ -198,6 +206,234 @@ export interface PasteFetchRun {
   cancel: () => Promise<void>;
 }
 
+/** A watch that is listening *before* the fetch is prepared.
+ *
+ * The gap this closes: `prepare_paste_entry` asks the peer for the files, and a
+ * small file (or a refusal the peer answers at once) can produce
+ * `clip_files.paste_ready` / `clip_files.paste_failed` before the command's own
+ * reply has reached the window.  A listener registered after the await was not
+ * there for that event, and Tauri does not replay it — the panel stayed on
+ * 100 % and the quick-paste overlay on its progress state until the stall
+ * timer.  So the watch is created first, its listener is allowed to finish
+ * registering (`ready`), and terminal events that land during the prepare are
+ * kept and replayed to `follow` once the caller knows the fetch started.
+ */
+export interface PasteFetchWatch {
+  /** Resolves once the sidecar-event listener is registered (or known to be
+   *  unavailable — the poll and the timeout still run). */
+  ready: Promise<void>;
+  /** Begin following.  Delivers any terminal event buffered during prepare. */
+  follow: (handlers: PasteFetchHandlers) => PasteFetchRun;
+  /** Drop the watch, e.g. when the prepare was refused and no fetch runs. */
+  stop: () => void;
+}
+
+/** Watch one entry's fetch from before `prepare_paste_entry` until it ends.
+ *
+ * Two independent endings are watched for, because either path can be the one
+ * that survives:
+ *
+ *  * the sidecar's events (`paste_ready`, `paste_failed`, `paste_progress`) —
+ *    registered before the fetch starts and buffered until `follow`, so a fast
+ *    file's terminal event can never be earlier than its listener;
+ *  * the transfer rows — a failed/cancelled row that belonged to this paste
+ *    (remembered by id while the row still carries `paste_entry`) is a terminal
+ *    answer even if the event never arrives, and a hard timeout ends a fetch
+ *    whose stream went silent.
+ *
+ * The row's `completed` state is deliberately not treated as success: the
+ * bytes can have landed while writing the clipboard or rewriting the history
+ * row still fails, and only the `paste_ready` event is the truthful "done".
+ */
+export function watchPasteFetch(entryId: string): PasteFetchWatch {
+  let stopped = false;
+  let attached = false;
+  let listening = true;
+  let unlisten: (() => void) | undefined;
+  let handlers: PasteFetchHandlers | null = null;
+  /** Events that arrived before `follow` was called, kept in order. */
+  let buffered: SidecarEvent[] = [];
+  /** A terminal event that arrived before `follow` was called. */
+  let bufferedOutcome: { ready: string[] } | { failed: string } | null = null;
+  /** The fraction from `transfer.progress`, when the list cannot be read. */
+  let eventFraction: number | null = null;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let polling = false;
+  /** Transfer rows already seen carrying `paste_entry === entryId`, by id.  A
+   *  row loses that tag the moment the fetch ends, so the ids are remembered
+   *  here to read its terminal state on a later poll. */
+  const known = new Map<string, Transfer>();
+
+  let resolveReady!: () => void;
+  const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+
+  const release = () => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+    if (timeout) clearTimeout(timeout);
+    timeout = undefined;
+    listening = false;
+    unlisten?.();
+    unlisten = undefined;
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    release();
+    buffered = [];
+    bufferedOutcome = null;
+  };
+  const settleReady = (paths: string[]) => {
+    if (stopped) return;
+    if (!handlers) {
+      bufferedOutcome = { ready: paths };
+      release();
+      return;
+    }
+    stop();
+    handlers.onReady(paths);
+  };
+  const settleFailed = (reason: string) => {
+    if (stopped) return;
+    if (!handlers) {
+      bufferedOutcome = { failed: reason };
+      release();
+      return;
+    }
+    stop();
+    handlers.onFailed(reason);
+  };
+  /** One event, with `handlers` known to be attached. */
+  const dispatch = (event: SidecarEvent) => {
+    if (stopped) return;
+    const stage = pasteStageEvent(event);
+    if (stage && stage.entryId === entryId && stage.stage === "extracting") {
+      handlers?.onStage?.("extracting");
+      return;
+    }
+    if (pasteReadyEntry(event) === entryId) {
+      settleReady(pasteReadyPaths(event));
+      return;
+    }
+    const failed = pasteFailedEvent(event);
+    if (failed && failed.entryId === entryId) {
+      settleFailed(failed.reason);
+      return;
+    }
+    if (event?.type === "event" && event.name === "transfer.progress") {
+      const data = event.data as Record<string, unknown> | undefined;
+      if (String(data?.paste_entry || "") !== entryId) return;
+      const fraction = Number(data?.progress);
+      if (Number.isFinite(fraction)) eventFraction = Math.min(1, Math.max(0, fraction));
+    }
+  };
+  const onEvent = (event: SidecarEvent) => {
+    if (stopped) return;
+    if (handlers) { dispatch(event); return; }
+    // Listening before the fetch was prepared: only the terminal outcomes are
+    // kept apart; everything else is buffered for replay (bounded — a long
+    // prepare on a fast link can produce many progress events, and the last few
+    // are all the panel needs).
+    if (pasteReadyEntry(event) === entryId) { settleReady(pasteReadyPaths(event)); return; }
+    const failed = pasteFailedEvent(event);
+    if (failed && failed.entryId === entryId) { settleFailed(failed.reason); return; }
+    if (buffered.length < 64) buffered.push(event);
+  };
+
+  /** Read the transfer list: the progress curve, and a failed row as a terminal
+   *  fallback when the event stream lost the `paste_failed`. */
+  const poll = async () => {
+    if (stopped || polling) return;
+    polling = true;
+    let progress: PasteFetchProgress | null = null;
+    try {
+      const page = await bridge.transfers();
+      if (stopped) return;
+      const rows: Transfer[] = [...(page?.active || []), ...(page?.history || [])];
+      for (const row of rows) {
+        if (!row || !row.id) continue;
+        if (row.paste_entry === entryId || known.has(row.id)) known.set(row.id, row);
+      }
+      progress = pasteProgressFrom(page, entryId);
+      if (progress) {
+        eventFraction = null;
+        handlers?.onProgress(progress);
+      }
+      // The row's mapped status is one of completed/cancelled/failed (or a
+      // live state).  A failed or cancelled row of this fetch means the paste
+      // failed with the same reason, even if the event never reached us.
+      const dead = [...known.values()].find((row) =>
+        row.status === "failed" || row.status === "cancelled" || row.status === "rejected");
+      if (dead) settleFailed(String(dead.reason || dead.status || ""));
+    } catch {
+      /* the events are still coming; a list read is the curve, not the verdict */
+    } finally {
+      polling = false;
+    }
+    // A list this window cannot read still has the forwarded progress events;
+    // a bar that never moves because the read is refused is worse than none.
+    if (stopped || progress || eventFraction === null) return;
+    handlers?.onProgress({
+      entryId, files: 0, filename: "", progress: eventFraction * 100,
+      speed: 0, eta: "", size: 0,
+    });
+  };
+
+  const subscribe = () => {
+    try {
+      const pending = bridge.onSidecarEvent(onEvent);
+      void pending
+        .then((off) => { if (stopped || !listening) off(); else unlisten = off; })
+        .catch(() => { /* a window without the event channel keeps the poll */ })
+        .finally(() => resolveReady());
+    } catch {
+      /* same: no listener, the poll and the timeout still run */
+      resolveReady();
+    }
+  };
+  subscribe();
+
+  return {
+    ready,
+    stop,
+    follow(next: PasteFetchHandlers): PasteFetchRun {
+      // A watch is followed once.  A second call (a bug in a caller) gets a
+      // no-op run rather than a second listener on the same entry.
+      if (stopped || attached) return { stop: () => {}, cancel: async () => {} };
+      attached = true;
+      handlers = next;
+      const queued = buffered;
+      buffered = [];
+      const outcome = bufferedOutcome;
+      bufferedOutcome = null;
+      for (const event of queued) {
+        if (stopped) break;
+        dispatch(event);
+      }
+      if (!stopped && outcome) {
+        if ("ready" in outcome) settleReady(outcome.ready);
+        else settleFailed(outcome.failed);
+      }
+      if (!stopped) {
+        void poll();
+        timer = setInterval(() => { void poll(); }, PASTE_POLL_MS);
+        timeout = setTimeout(() => {
+          timeout = undefined;
+          if (!stopped) settleFailed("timeout");
+        }, PASTE_FETCH_TIMEOUT_MS);
+      }
+      return {
+        stop,
+        async cancel() {
+          stop();
+          try { await bridge.cancelPasteEntry(entryId); } catch { /* already gone */ }
+        },
+      };
+    },
+  };
+}
+
 /**
  * Watch a fetch that has already been prepared.
  *
@@ -205,83 +441,11 @@ export interface PasteFetchRun {
  * end: a permission refusal on the list (or a window that cannot read it) leaves
  * the event stream, which is forwarded to the overlay on its own channel, as the
  * only source — so a paste is never stuck waiting on a read it cannot make.
+ *
+ * Prefer `watchPasteFetch` + `ready` before `prepare_paste_entry` for a new
+ * caller; this convenience form keeps its old contract for callers that attach
+ * after the fetch was started.
  */
 export function followPasteFetch(entryId: string, handlers: PasteFetchHandlers): PasteFetchRun {
-  let stopped = false;
-  let unlisten: (() => void) | undefined;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  /** The fraction from `transfer.progress`, when the list cannot be read.  It is
-   * a jump rather than a curve — the event fires per chunk — but it is better
-   * than a bar that never moves. */
-  let eventFraction: number | null = null;
-
-  const stop = () => {
-    if (stopped) return;
-    stopped = true;
-    if (timer) clearInterval(timer);
-    timer = undefined;
-    unlisten?.();
-    unlisten = undefined;
-  };
-
-  const poll = async () => {
-    if (stopped) return;
-    try {
-      const page = await bridge.transfers();
-      if (stopped) return;
-      const progress = pasteProgressFrom(page, entryId);
-      if (progress) { eventFraction = null; handlers.onProgress(progress); return; }
-    } catch { /* the events are still coming; a list read is the curve, not the verdict */ }
-    if (stopped || eventFraction === null) return;
-    handlers.onProgress({
-      entryId, files: 0, filename: "", progress: eventFraction * 100,
-      speed: 0, eta: "", size: 0,
-    });
-  };
-
-  void poll();
-  timer = setInterval(() => { void poll(); }, PASTE_POLL_MS);
-
-  const subscribe = () => {
-    try {
-      const pending = bridge.onSidecarEvent((event) => {
-        if (stopped) return;
-        const stage = pasteStageEvent(event);
-        if (stage && stage.entryId === entryId && stage.stage === "extracting") {
-          handlers.onStage?.("extracting");
-          return;
-        }
-        if (pasteReadyEntry(event) === entryId) {
-          const paths = pasteReadyPaths(event);
-          stop();
-          handlers.onReady(paths);
-          return;
-        }
-        const failed = pasteFailedEvent(event);
-        if (failed && failed.entryId === entryId) {
-          stop();
-          handlers.onFailed(failed.reason);
-          return;
-        }
-        if (event?.type === "event" && event.name === "transfer.progress") {
-          const data = event.data as Record<string, unknown> | undefined;
-          if (String(data?.paste_entry || "") !== entryId) return;
-          const fraction = Number(data?.progress);
-          if (Number.isFinite(fraction)) eventFraction = Math.min(1, Math.max(0, fraction));
-        }
-      });
-      void pending
-        .then((off) => { if (stopped) off(); else unlisten = off; })
-        .catch(() => { /* a window without the event channel keeps the poll */ });
-    } catch { /* same: no listener, the poll still runs */ }
-  };
-  subscribe();
-
-  return {
-    stop,
-    async cancel() {
-      stop();
-      try { await bridge.cancelPasteEntry(entryId); } catch { /* already gone */ }
-    },
-  };
+  return watchPasteFetch(entryId).follow(handlers);
 }

@@ -1470,6 +1470,76 @@ tbody th {
   font-size: 12.5px;
 }
 
+/* Install notes under the download cards: macOS first-launch path, Windows
+   SmartScreen/SHA-256, Linux packages.  Muted prose, with the platform name
+   in ink so the three paragraphs are easy to scan. */
+.download-notes {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.download-notes p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.download-notes p + p {
+  margin-top: 8px;
+}
+
+.download-notes b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.download-notes code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* The end-of-maintenance notice.  At the top of the landing page on purpose:
+   a visitor should know the project is finished before reading what it does. */
+.maintenance {
+  margin-top: 22px;
+  padding: 14px 18px;
+  border: 1px solid var(--accent-line);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-lg);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.maintenance p {
+  margin: 0;
+}
+
+.maintenance p + p {
+  margin-top: 6px;
+}
+
+.maintenance strong {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.maintenance a {
+  color: var(--accent-deep);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.maintenance code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
 @media (max-width: 860px) {
   .download-panel {
     grid-template-columns: 1fr;

@@ -1,4 +1,5 @@
 import { flushPromises, mount } from "@vue/test-utils";
+import { reactive } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OverviewView from "../src/components/OverviewView.vue";
 import { bridge } from "../src/api/bridge";
@@ -45,6 +46,9 @@ function storeStub(capabilities: string[] = ["diagnostics.report"]) {
     // The chip reads the report the same way the window's dialog does, so the
     // page goes through the store for it (which is what holds it for a minute).
     diagnostics: vi.fn(async () => bridge.diagnosticsReport()),
+    // The real store exposes the delivery mirror; its `total` is what the
+    // overview reads for queued sends to an offline or sleeping device.
+    delivery: reactive({ total: 0 }),
     setSyncEnabled: vi.fn().mockResolvedValue(undefined),
     setDiscoveryEnabled: vi.fn().mockResolvedValue({ enabled: true, visible: true }),
     setDiscoveryVisible: vi.fn().mockResolvedValue({ enabled: true, visible: false }),
@@ -409,6 +413,68 @@ describe("the overview", () => {
     try {
       await flushPromises();
       expect(view.get(".overview-status").text()).toContain("已配对 2 台 · 当前离线");
+      expect(view.find(".overview-attention").exists()).toBe(false);
+    } finally { view.unmount(); }
+  });
+
+  it("names a queue for an offline or sleeping device on the status line", async () => {
+    // W1: a copy for a device that is away is queued, not lost.  The line uses
+    // offline/asleep because the window cannot tell a sleeping machine from one
+    // that is simply away.
+    const store = storeStub();
+    store.delivery.total = 3;
+    vi.mocked(bridge.overview).mockResolvedValue(overview({ connected_count: 0, paired_count: 2 }));
+    const view = mountView(store);
+    try {
+      await flushPromises();
+      expect(view.get(".overview-device-line").text()).toContain("已配对 2 台 · 离线/休眠中 · 待补发 3");
+      expect(view.text()).not.toContain("0 台设备在线");
+    } finally { view.unmount(); }
+  });
+
+  it("reports queued sends in the attention banner and leads to the devices page", async () => {
+    const store = storeStub();
+    store.delivery.total = 4;
+    vi.mocked(bridge.overview).mockResolvedValue(overview({ connected_count: 0, paired_count: 1 }));
+    const view = mountView(store);
+    try {
+      await flushPromises();
+      const banner = view.get(".overview-attention");
+      expect(banner.text()).toContain("有 4 条内容待补发：离线/休眠中，上线后自动补发");
+      await banner.findAll("button").find(node => node.text() === "去查看")!.trigger("click");
+      expect(view.emitted("devices")).toHaveLength(1);
+    } finally { view.unmount(); }
+  });
+
+  it("adds the queued count beside the online count when another device is online", async () => {
+    const store = storeStub();
+    store.delivery.total = 2;
+    vi.mocked(bridge.overview).mockResolvedValue(overview({ connected_count: 1, paired_count: 3 }));
+    const view = mountView(store);
+    try {
+      await flushPromises();
+      expect(view.get(".overview-device-line").text()).toContain("1 台设备在线 · 待补发 2");
+      expect(view.get(".overview-attention").text()).toContain("有 2 条内容待补发");
+    } finally { view.unmount(); }
+  });
+
+  it("follows the delivery mirror without waiting for the next overview read", async () => {
+    // The total is live state from the delivery store, not a snapshot field:
+    // when an ack settles the queue the line and the banner go with it.
+    const store = storeStub();
+    vi.mocked(bridge.overview).mockResolvedValue(overview({ connected_count: 0, paired_count: 1 }));
+    const view = mountView(store);
+    try {
+      await flushPromises();
+      expect(view.find(".overview-attention").exists()).toBe(false);
+      expect(view.get(".overview-device-line").text()).toContain("已配对 1 台 · 当前离线");
+      store.delivery.total = 2;
+      await flushPromises();
+      expect(view.get(".overview-device-line").text()).toContain("离线/休眠中 · 待补发 2");
+      expect(view.get(".overview-attention").text()).toContain("有 2 条内容待补发");
+      store.delivery.total = 0;
+      await flushPromises();
+      expect(view.get(".overview-device-line").text()).toContain("已配对 1 台 · 当前离线");
       expect(view.find(".overview-attention").exists()).toBe(false);
     } finally { view.unmount(); }
   });

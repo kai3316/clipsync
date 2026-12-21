@@ -1387,7 +1387,7 @@ def test_concurrent_duplicate_uploads_never_overwrite_an_existing_file(tmp_path,
     }
 
 
-@pytest.mark.parametrize("operation", ["fsync", "link"])
+@pytest.mark.parametrize("operation", ["fsync"])
 def test_failed_upload_publication_leaves_no_final_or_temp_file(tmp_path, monkeypatch, operation):
     upload_dir = tmp_path / "uploads"
 
@@ -1402,6 +1402,113 @@ def test_failed_upload_publication_leaves_no_final_or_temp_file(tmp_path, monkey
     assert status == 400
     assert result == {"ok": False, "error": "could not save file"}
     assert list(upload_dir.iterdir()) == []
+
+
+def test_upload_falls_back_when_hard_links_are_unsupported(tmp_path, monkeypatch):
+    """FAT32/exFAT/SMB receive dirs answer EPERM/EOPNOTSUPP to os.link; the
+    upload must still land (exclusive-create fallback), not fail with 400."""
+    import errno
+
+    upload_dir = tmp_path / "uploads"
+    payload = b"bytes for a filesystem without hard links"
+
+    def no_hard_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(web_server.os, "link", no_hard_links)
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+        status, result = _upload_http(cfg.web_port, "sekret", "notes.bin", payload)
+
+    assert status == 200
+    assert result == {"ok": True, "name": "notes.bin", "size": len(payload)}
+    assert (upload_dir / "notes.bin").read_bytes() == payload
+    assert [path.name for path in upload_dir.iterdir()] == ["notes.bin"]
+
+
+def test_upload_fallback_still_never_overwrites_an_existing_name(tmp_path, monkeypatch):
+    import errno
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    existing = upload_dir / "same.bin"
+    existing.write_bytes(b"existing")
+
+    def no_hard_links(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(web_server.os, "link", no_hard_links)
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+        status, result = _upload_http(cfg.web_port, "sekret", "same.bin", b"new bytes")
+
+    assert status == 200
+    assert result["name"] == "same (1).bin"
+    assert existing.read_bytes() == b"existing"
+    assert (upload_dir / "same (1).bin").read_bytes() == b"new bytes"
+
+
+def test_failed_upload_in_the_no_hardlink_fallback_leaves_no_partial_file(tmp_path, monkeypatch):
+    import errno
+
+    upload_dir = tmp_path / "uploads"
+
+    def no_hard_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    real_fsync = web_server.os.fsync
+    calls = {"n": 0}
+
+    def fail_publish_fsync(fd):
+        # The first fsync is the staging file (before publication); the second
+        # is the exclusive-create fallback writer's.  Only the latter fails.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            real_fsync(fd)
+            return
+        raise OSError("simulated disk failure")
+
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+        monkeypatch.setattr(web_server.os, "link", no_hard_links)
+        monkeypatch.setattr(web_server.os, "fsync", fail_publish_fsync)
+        status, result = _upload_http(cfg.web_port, "sekret", "broken.bin", b"payload")
+
+    assert status == 400
+    assert result == {"ok": False, "error": "could not save file"}
+    assert list(upload_dir.iterdir()) == []
+
+
+def test_overlong_upload_filename_is_truncated_and_saved(tmp_path, monkeypatch):
+    """A 1,000-character display name exceeded the filesystem's 255-byte
+    component limit and failed with a bare "could not save file"."""
+    from internal.web.server import _MAX_UPLOAD_NAME_BYTES, _sanitize_upload_filename
+
+    long_name = "a" * 1000 + ".txt"
+    safe = _sanitize_upload_filename(long_name)
+    assert len(safe.encode("utf-8")) <= _MAX_UPLOAD_NAME_BYTES
+    assert safe.endswith(".txt")
+    assert safe.startswith("a" * 10)
+
+    upload_dir = tmp_path / "uploads"
+    with _write_server(tmp_path, monkeypatch, "sekret") as cfg:
+        cfg.file_receive_dir = str(upload_dir)
+        status, result = _upload_http(cfg.web_port, "sekret", long_name, b"ok")
+
+    assert status == 200
+    assert result["ok"] is True
+    saved = upload_dir / result["name"]
+    assert saved.is_file() and saved.read_bytes() == b"ok"
+    assert len(result["name"].encode("utf-8")) <= _MAX_UPLOAD_NAME_BYTES
+
+
+def test_overlong_multibyte_upload_filename_stays_inside_the_byte_budget():
+    from internal.web.server import _MAX_UPLOAD_NAME_BYTES, _sanitize_upload_filename
+
+    safe = _sanitize_upload_filename("笔记" * 200 + ".md")
+    assert len(safe.encode("utf-8")) <= _MAX_UPLOAD_NAME_BYTES
+    assert safe.endswith(".md")
+    assert safe.strip(".") != ""
 
 
 def test_cross_site_write_is_refused_when_the_token_was_cleared(tmp_path, monkeypatch):
@@ -2064,3 +2171,122 @@ def test_receive_dir_refuses_autostart_locations_without_them_existing(
         "hidden_directory",
     )
     assert security.is_safe_receive_dir("") == (True, "")
+
+
+def test_linux_autostart_entry_follows_xdg_config_home(monkeypatch, tmp_path):
+    """The .desktop entry must go where the desktop reads it: $XDG_CONFIG_HOME
+    when set to an absolute path, else ~/.config (XDG Base Directory spec)."""
+    from internal.platform import autostart
+
+    xdg = tmp_path / "xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    assert Path(autostart._desktop_path()) == xdg / "autostart" / "clipsync.desktop"
+
+    # A relative value is ignored by the spec (it is not a valid config home).
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative/config")
+    assert Path(autostart._desktop_path()) == (
+        Path.home() / ".config" / "autostart" / "clipsync.desktop"
+    )
+
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert Path(autostart._desktop_path()) == (
+        Path.home() / ".config" / "autostart" / "clipsync.desktop"
+    )
+
+
+# ── W2-2: destructive settings actions are loopback-only over real HTTP ───
+
+
+def _non_loopback_ipv4():
+    """A local non-loopback IPv4 that can originate a request, or ''."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # No packet is sent; connect() only selects the outgoing interface.
+        sock.connect(("192.0.2.1", 80))
+        addr = sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+    return addr if addr and not addr.startswith("127.") else ""
+
+
+def test_destructive_settings_actions_refuse_a_non_loopback_peer(tmp_path, monkeypatch):
+    """The socket peer decides: a LAN token holder is answered 403, the local
+    dashboard on 127.0.0.1 still reaches the same action."""
+    lan_ip = _non_loopback_ipv4()
+    if not lan_ip:
+        pytest.skip("no non-loopback IPv4 address to originate a LAN request from")
+    from internal.web.api import settings as settings_api
+
+    persisted = []
+    monkeypatch.setattr(
+        settings_api,
+        "_persist_preserving_at_rest_private_key",
+        lambda config: persisted.append(config),
+    )
+    monkeypatch.setattr(
+        web_server.WebServer, "_open_firewall", staticmethod(lambda *a, **k: True)
+    )
+    monkeypatch.setattr(web_server.WebServer, "_get_lan_ip", staticmethod(lambda: lan_ip))
+    cfg = _WriteCfg("sekret")
+    calls = []
+    server = web_server.WebServer(
+        cfg,
+        _make_db(tmp_path),
+        None,
+        on_settings_change=lambda updated, special: calls.append((updated, special)) or {},
+    )
+    try:
+        assert server.start() is True
+        port = server._httpd.server_address[1]
+        connection = http.client.HTTPConnection(lan_ip, port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/api/settings?token=sekret",
+                body=_body({"clear_password": True, "factory_reset": True}),
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            remote_status = response.status
+            remote_body = json.loads(response.read())
+        except OSError:
+            pytest.skip("the LAN address is not reachable from this host")
+        finally:
+            connection.close()
+
+        assert remote_status == 403
+        assert remote_body == {
+            "ok": False,
+            "error": "admin action requires local access",
+            "code": "admin_action_local_only",
+        }
+        assert calls == [] and persisted == []
+
+        # The very same body from loopback is the local dashboard: allowed.
+        status, _headers, raw = _http(
+            port,
+            "POST",
+            "/api/settings?token=sekret",
+            body=_body({"clear_password": True}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200
+        assert json.loads(raw)["ok"] is True
+        assert calls and calls[0][1] == {"clear_password": True}
+        assert len(persisted) == 1
+
+        # `data_dir` is refused through HTTP from loopback as well.
+        status, _headers, raw = _http(
+            port,
+            "POST",
+            "/api/settings?token=sekret",
+            body=_body({"data_dir": str(tmp_path / "elsewhere")}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 400
+        assert json.loads(raw)["error"] == "data_dir_not_writable_over_http"
+        assert len(persisted) == 1
+    finally:
+        server.stop()

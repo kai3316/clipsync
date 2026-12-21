@@ -13,9 +13,9 @@ stay meaningful on a slow or loaded machine:
   reuses the history row's base64 text and never holds the payload as a JSON
   string; decode uses the same base64 validation without the extra copies;
 * history's ``types`` JSON matches ``json.dumps`` exactly while skipping the
-  escape scan for plain base64, and a non-file clip is sent before the
-  (potentially expensive) history write while FILE offers still name a row
-  that already exists.
+  escape scan for plain base64; every capture (file or not) is persisted to
+  history *before* the network hand-off so a crash/exit mid-send cannot lose
+  the row, and FILE offers name a row that already exists.
 """
 
 from __future__ import annotations
@@ -835,7 +835,7 @@ def test_text_dedup_key_hashes_the_stored_bytes_without_a_decode_round_trip():
     assert make_dedup_key(strip_rich_formats(rich)) == make_dedup_key(plain)
 
 
-# ── history: JSON text is unchanged, write is off the non-file send path ─────
+# ── history: JSON text is unchanged, the row is written before the send ──────
 
 
 @pytest.mark.parametrize(
@@ -860,7 +860,15 @@ def test_dump_types_json_matches_json_dumps_exactly(value):
     assert json.loads(dumped) == value
 
 
-def test_send_happens_before_the_history_write_for_non_file_clips(monkeypatch):
+def test_history_is_written_before_the_send_for_non_file_clips(monkeypatch):
+    """The real production order: history row + change notice first, then send.
+
+    1.4.5 sent first and wrote the row afterwards, which left the row and
+    ``history.changed`` invisible while a slow send was in flight and let a
+    crash/exit mid-send (daemon capture timer, deferred LAN row in memory) drop
+    both durable copies of a large clip.  The row must already be there when
+    the send callback runs, and the change notice must already have fired.
+    """
     monkeypatch.setattr(retry_module.time, "sleep", lambda seconds: None)
     events = []
     history = _RecordingHistory(events)
@@ -868,33 +876,37 @@ def test_send_happens_before_the_history_write_for_non_file_clips(monkeypatch):
     sent = []
 
     def on_send(msg):
+        # Visible to a history reader and announced before the wire hand-off.
+        assert len(history.rows) == 1, "the history row must exist before send"
+        assert history.rows[0].types[ContentType.TEXT] == b"hello"
         events.append("send")
         sent.append(msg)
 
     manager = _make_manager(reader, history=history, on_send=on_send)
+    manager.on_history_change = lambda: events.append("history-changed")
     manager._do_read_and_send()
-    assert events == ["send", "history"]
+    assert events == ["history", "history-changed", "send"]
     assert len(sent) == 1 and sent[0].content.types[ContentType.TEXT] == b"hello"
-    # The row still lands synchronously before the capture returns, and the
-    # content is the same object the wire encoder saw (apart from the entry id).
+    # The content is the same object the wire encoder saw, carrying the row id.
     assert len(history.rows) == 1
     assert history.rows[0].types[ContentType.TEXT] == b"hello"
     assert history.rows[0].entry_id == "h-1"
 
 
-def test_history_is_still_recorded_once_when_the_send_callback_raises(monkeypatch):
+def test_history_is_recorded_once_before_a_send_callback_that_raises(monkeypatch):
     monkeypatch.setattr(retry_module.time, "sleep", lambda seconds: None)
     events = []
     history = _RecordingHistory(events)
     reader = _RevisionReader([_content(TEXT=b"hello")])
 
     def on_send(msg):
+        assert history.add_calls == 1, "the row is durable before the failing send"
         events.append("send")
         raise RuntimeError("transport unavailable")
 
     manager = _make_manager(reader, history=history, on_send=on_send)
     manager._do_read_and_send()  # a raise here would kill the capture timer
-    assert events == ["send", "history"]
+    assert events == ["history", "send"]
     assert history.add_calls == 1
     assert len(history.rows) == 1
 

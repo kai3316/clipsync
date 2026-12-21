@@ -25,10 +25,14 @@ permissions:
 
 jobs:
   package:
-    # Unsigned bundles, on purpose: what this job establishes is that each
-    # platform turns the tree into an installable artifact at all.  Signing,
-    # notarization and updater verification are a separate release gate, and
-    # nothing here claims them.
+    # What this job establishes is that each platform turns the tree into an
+    # installable artifact at all.  It deliberately stops short of a
+    # distributable identity: Windows bundles carry no Authenticode signature,
+    # and macOS bundles get only an ad-hoc signature (`bundle.macOS.signingIdentity`
+    # is "-" in tauri.conf.json) with no Developer ID and no notarization, so
+    # Gatekeeper still warns on first launch (see docs/FINAL-MAINTENANCE.md).
+    # On a tag build the updater payloads are signed with the minisign key; the
+    # checks below assert the ad-hoc signature, never a real Apple identity.
     strategy:
       fail-fast: false
       matrix:
@@ -107,10 +111,23 @@ jobs:
         # because the file it reads is the same in all of them, and a failing
         # leg keeps `release` -- which needs every leg -- from writing the
         # manifest at all.
+        #
+        # Only the Linux legs run this step (`runner.os == 'Linux'`): the file
+        # it reads is identical on every platform, and the guard gates the whole
+        # matrix because `release` waits on `package`.  The tag reaches the
+        # shell as a quoted environment variable, after a format whitelist,
+        # never as an interpolated expression.
+        env:
+          TAG: ${{ github.ref_name }}
         if: startsWith(github.ref, 'refs/tags/v') && runner.os == 'Linux'
         shell: bash
         run: |
-          ACTUAL="${{ github.ref_name }}"
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Refusing release tag '$TAG': expected vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          ACTUAL="$TAG"
           EXPECTED="v$(python -c 'from internal.version import __version__; print(__version__)')"
           echo "Expected version tag: $EXPECTED"
           echo "Actual tag at HEAD:   $ACTUAL"
@@ -183,6 +200,10 @@ jobs:
           fi
       - name: Write the packaging config
         # Mirrors scripts/build-tauri.ps1, without needing pwsh on macOS/Linux.
+        env:
+          # The ref reaches the script as an environment variable rather than an
+          # interpolated expression; only its `refs/tags/v` prefix is read.
+          REF: ${{ github.ref }}
         shell: bash
         run: |
           set -euo pipefail
@@ -215,7 +236,7 @@ jobs:
           # secrets.  Set here rather than in the committed config so that a
           # developer running `tauri build` locally is not required to hold the
           # signing key at all.
-          if "${{ github.ref }}".startswith("refs/tags/v"):
+          if os.environ.get("REF", "").startswith("refs/tags/v"):
               bundle["createUpdaterArtifacts"] = True
 
           # externalBin is resolved against src-tauri, not against this file,
@@ -404,11 +425,14 @@ jobs:
     # quietly be assembled from a partial or stale set and nothing on the page
     # would say so.
     #
-    # The test gate that used to be named here (`needs: [package, desktop]`)
-    # went with the `desktop` job; it is back as `needs: package`
-    # because a tag is the one ref that never runs test.yml.  What this
-    # workflow owes a tag is a signed bundle, an accurate manifest, and a
-    # commit whose suites actually passed.
+    # There is no test gate here, and none is claimed: `test.yml` only runs on
+    # branches, a tag push does not trigger it, and this workflow runs no
+    # Python, Vitest, Playwright, typecheck or Rust tests.  The full suites are
+    # run locally before a tag is pushed and recorded in the release report
+    # (`work/RELEASE-1.4.6.md`); what this job does is assemble the artifacts
+    # the package matrix built and write the update manifest.  Adding a `needs`
+    # test job here was deliberately left out of the final release: a new CI
+    # gate on the last tag is a risk this release does not need.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest
@@ -421,9 +445,10 @@ jobs:
       - name: Attach the desktop installers to the release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$TAG"
 
           # The release is normally already there by now.  This wait is a
           # safety net for the case where `prepare` lost a race with a re-push
@@ -464,9 +489,10 @@ jobs:
         # would make every client's check fail silently.
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${{ github.ref_name }}"
+          tag="$TAG"
           version="${tag#v}"
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
 
@@ -590,6 +616,7 @@ jobs:
         # if build.yml's job got there first.
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release edit "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
             --draft=false --latest

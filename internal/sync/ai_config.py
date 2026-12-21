@@ -56,6 +56,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -394,7 +395,7 @@ def open_with_default_app(path: str) -> bool:
     """Open *path* (a file or directory) with the OS default application.
 
     win32 uses ``os.startfile``, macOS uses ``open``, everything else uses
-    ``xdg-open``.  Returns True on success so the REST layer can map failures
+    ``xdg-open``.  Returns True on success so the RPC layer can map failures
     to a 400.
     """
     try:
@@ -1631,10 +1632,12 @@ class AIConfigManager:
             timeout,
         )
 
-    # ---------------------------------------------------------------- REST
+    # ------------------------------------------------------- RPC readouts
+    # (The old unbound ``/api/aiconfig/*`` REST surface was removed in the
+    # 1.4.6 final release; these readouts are served through RPC ``ai.*``.)
 
     def get_peer_inventories(self) -> dict:
-        """Snapshot of cached peer inventories for GET /api/aiconfig/inventory."""
+        """Snapshot of cached peer inventories for RPC ``ai.inventory``."""
         with self._lock:
             out = {}
             for pid, inv in self._peer_inventories.items():
@@ -1664,7 +1667,11 @@ class AIConfigManager:
                 "collected_at": self._local_collected_at,
                 "entry_count": len(self._local_entries),
                 "tools": list(getattr(self._cfg, "ai_config_tools", [])),
-                "custom_paths": list(getattr(self._cfg, "ai_config_custom_paths", [])),
+                # Report the roots that actually apply: a legacy config may
+                # still hold an unsafe path, and effective_roots ignores it.
+                "custom_paths": ai_profiles.validate_custom_paths(
+                    list(getattr(self._cfg, "ai_config_custom_paths", []))
+                ),
             }
 
     def set_profiles(self, tool_keys, custom_paths) -> dict:
@@ -1735,7 +1742,7 @@ class AIConfigManager:
             return False
 
     def local_listing(self) -> dict:
-        """Fresh local inventory for GET /api/aiconfig/local.
+        """Fresh local inventory for RPC ``ai.local.listing``.
 
         Reuses the same collector as the paired-peer exchange, grouped by tool
         profile for the UI.  Directories are included as folder entries so
@@ -1792,7 +1799,9 @@ class AIConfigManager:
                 for t in ai_profiles.TOOLS
                 if t["key"] in set(getattr(self._cfg, "ai_config_tools", []))
             ],
-            "custom_paths": list(getattr(self._cfg, "ai_config_custom_paths", [])),
+            "custom_paths": ai_profiles.validate_custom_paths(
+                list(getattr(self._cfg, "ai_config_custom_paths", []))
+            ),
             "roots": roots,
             "entries": listing,
         }
@@ -1808,10 +1817,18 @@ class AIConfigManager:
         target, reason = self._land_target(tool, rel, root_id=root or None)
         if target is None:
             return {"ok": False, "error": reason or "no_local_root"}
-        if target.is_symlink() or not target.is_file():
+        try:
+            info = os.lstat(target)
+        except OSError:
+            return {"ok": False, "error": "not_found"}
+        # Only a plain regular file is readable through this RPC: a symlink or
+        # any other special file is refused even when it sits inside a watched
+        # root (the resolved path was confined by resolve_safe already; this is
+        # the type check).
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             return {"ok": False, "error": "not_found"}
         try:
-            size = target.stat().st_size
+            size = info.st_size
             with open(target, "rb") as f:
                 data = f.read(LOCAL_READ_MAX_BYTES)
         except OSError:
@@ -1858,11 +1875,30 @@ class AIConfigManager:
         with self._lock:
             backup_overwrote = False
             try:
-                if target.exists():
-                    if target.is_symlink():
+                try:
+                    existing = os.lstat(target)
+                except FileNotFoundError:
+                    existing = None
+                except OSError:
+                    return {"ok": False, "error": "io_error"}
+                if existing is not None:
+                    # Never back up / overwrite through a symlink or special
+                    # file: the backup path is a second location a planted link
+                    # could redirect the copy to outside the watched root.
+                    if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
                         return {"ok": False, "error": "unsafe_path"}
                     bak = target.with_name(target.name + ".bak")
-                    backup_overwrote = bak.exists()
+                    try:
+                        bak_info = os.lstat(bak)
+                    except FileNotFoundError:
+                        bak_info = None
+                    except OSError:
+                        return {"ok": False, "error": "backup_failed"}
+                    if bak_info is not None and (
+                        stat.S_ISLNK(bak_info.st_mode) or not stat.S_ISREG(bak_info.st_mode)
+                    ):
+                        return {"ok": False, "error": "unsafe_path"}
+                    backup_overwrote = bak_info is not None
                     shutil.copy2(target, bak)
             except OSError:
                 return {"ok": False, "error": "backup_failed"}
@@ -1925,7 +1961,31 @@ class AIConfigManager:
         target, reason = self._land_target(tool, rel, root_id=root or None)
         if target is None:
             return {"ok": False, "error": reason or "no_local_root"}
-        if target.is_symlink() or not (target.is_file() or target.is_dir()):
+        try:
+            info = os.lstat(target)
+        except OSError:
+            return {"ok": False, "error": "not_found"}
+        if stat.S_ISLNK(info.st_mode):
+            return {"ok": False, "error": "not_found"}
+        if stat.S_ISDIR(info.st_mode):
+            # A folder is handed to the OS file manager, which runs nothing;
+            # the local listing advertises folders as openable, so keep that.
+            pass
+        elif stat.S_ISREG(info.st_mode):
+            # A file is handed to its default application, which *runs* scripts,
+            # launchers and macro documents.  Reuse the web open policy
+            # (extension, executable bit, executable file header) so the local
+            # RPC cannot open what the web route refuses.
+            try:
+                from internal.web.api.security import web_open_refusal
+
+                refusal = web_open_refusal(str(target))
+            except Exception:
+                logger.debug("web open policy unavailable", exc_info=True)
+                refusal = "open_refused"
+            if refusal:
+                return {"ok": False, "error": refusal}
+        else:
             return {"ok": False, "error": "not_found"}
         if open_with_default_app(str(target)):
             return {"ok": True}

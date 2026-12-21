@@ -93,6 +93,19 @@ def capture_with_retry(reader, max_rounds: int = 7):
 
     Readers without a revision probe keep the full 1.4.5 read+compare
     behaviour (and the 40 ms wait for text), with identical results.
+
+    Known behaviour kept in the final 1.4.6 release (audit S7): when an
+    application writes plain TEXT first and its rich format (e.g. Office's
+    HTML/RTF) a moment later, the fast return above can send the TEXT as its
+    own frame and the rich format on the next capture, so the peer/ledger may
+    show one extra plain row.  Waiting for a 40 ms confirmation whenever TEXT
+    is present would make those copies a single frame, but it would also add
+    ~40 ms to *every* plain-text copy -- the common case the 0ms path was
+    built to make fast (capture used to land 50-70 ms behind the copy) -- and
+    applications that do not emit a second clipboard event for the rich write
+    can still lose it from this capture.  The history rows merge and the final
+    content is correct in both cases; the trade-off is deliberately left on
+    the fast side and recorded here rather than silently changed.
     """
     max_rounds = min(max_rounds, len(RETRY_DELAYS_MS))
     content = None

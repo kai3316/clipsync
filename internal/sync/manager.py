@@ -114,11 +114,31 @@ class SyncManager:
         # "drop the duplicate", which is what every host did before this existed.
         self._on_needs_resend: Callable | None = None
         self._lock = threading.Lock()
-        # Serializes _do_read_and_send executions.  A rich-content capture
-        # can take ~1.4s, during which _pending_timer is already cleared, so
-        # a second clipboard event would otherwise start a parallel read that
-        # broadcasts stale content out of order (and can drop the newest copy).
+        # Serializes the read -> dedup -> history write half of each capture.
+        # A rich-content capture can take ~1.4s, during which _pending_timer is
+        # already cleared, so a second clipboard event would otherwise start a
+        # parallel read that records/broadcasts stale content out of order (and
+        # can drop the newest copy).  The network hand-off runs outside this
+        # lock, serialized by ``_send_lock`` below (see ``_do_read_and_send``).
         self._read_lock = threading.Lock()
+        # Serializes only the network hand-off, *outside* ``_read_lock``.  The
+        # read, dedup and history write finish under ``_read_lock`` and the
+        # capture is then handed to the send callback while holding this lock
+        # instead.  A slow send (a multi-MB frame on a slow link) used to hold
+        # ``_read_lock`` for its whole duration, so the next copy could not even
+        # be recorded until the previous send returned.  Sends still go out one
+        # at a time and in capture order; they just no longer block capture and
+        # history.  See ``_do_read_and_send`` / ``_send_captured``.
+        self._send_lock = threading.Lock()
+        # Ticket issued under ``_read_lock`` and served under ``_send_turn``.
+        # Releasing ``_read_lock`` before the network hand-off opens a tiny
+        # scheduling window in which a second capture could grab ``_send_lock``
+        # first; the tickets keep the send order identical to the history/capture
+        # order even in that window (the second thread waits its turn without
+        # holding ``_read_lock``).
+        self._send_turn = threading.Condition()
+        self._send_issued = 0
+        self._send_next = 0
         # The last hash this manager handled in either direction, written by the
         # local capture path and by a remote write and read by both as "we just
         # saw this".  There used to be a second field beside it holding the same
@@ -318,10 +338,20 @@ class SyncManager:
         }
         if not disabled.intersection(content.types):
             return content
-        return replace(
+        filtered = replace(
             content,
             types={fmt: data for fmt, data in content.types.items() if fmt not in disabled},
         )
+        # The history row was written from the whole capture before this ran,
+        # so its base64 encodings are already in hand.  ``replace`` builds a
+        # fresh content object with an empty cache; carry over the entries for
+        # the payload objects that survived (same identity) so a clip with one
+        # switched-off format still lets the wire encoder reuse the rest.
+        for fmt, data in filtered.types.items():
+            cached = content.cached_b64(fmt, data)
+            if cached is not None:
+                filtered.remember_b64(fmt, data, cached)
+        return filtered
 
     def set_on_write_error(self, callback: Callable[[], None] | None):
         """Set a callback invoked when writing remote clipboard content to
@@ -828,19 +858,77 @@ class SyncManager:
     def _do_read_and_send(self):
         """Read clipboard after debounce, then broadcast if content is new.
 
-        Serialized by ``_read_lock``: a capture can take ~1.4s for rich
-        content while ``_pending_timer`` is already None, so without the lock
-        a second clipboard event could start a parallel capture that
-        broadcasts stale content out of order (or drops the newest copy).
+        ``_read_lock`` serializes the read -> dedup -> history write: a capture
+        can take ~1.4s for rich content while ``_pending_timer`` is already
+        None, so without the lock a second clipboard event could start a
+        parallel capture that records/broadcasts stale content out of order (or
+        drops the newest copy).  The history row is written before the send
+        callback runs, so a crash, an exit mid-send or a send that raises can
+        no longer lose the capture, and the row (plus ``history.changed``) is
+        visible while the send is still in flight.
+
+        The network hand-off runs *outside* ``_read_lock`` behind ``_send_lock``:
+        the next copy is read and recorded in history immediately instead of
+        waiting for a slow/blocking send, while sends still leave one at a time
+        in capture order.  ``_local_capture_active`` stays raised for the whole
+        capture + send, so a remote clip arriving mid-send is still treated as a
+        crossed write and lands in history only.
         """
-        with self._read_lock:
+        with self._lock:
+            self._local_capture_active += 1
+        try:
+            with self._read_lock:
+                msg = self._do_read_and_send_locked()
+                ticket = None
+                if msg is not None:
+                    # Claim the send slot while still holding _read_lock so the
+                    # order of tickets is exactly the order of history rows.
+                    with self._send_turn:
+                        ticket = self._send_issued
+                        self._send_issued += 1
+            if msg is not None:
+                self._send_captured(msg, ticket)
+        finally:
             with self._lock:
-                self._local_capture_active += 1
-            try:
-                self._do_read_and_send_locked()
-            finally:
+                self._local_capture_active -= 1
+
+    def _send_captured(self, msg, ticket: int | None = None) -> None:
+        """Hand one already-recorded capture to the send callback.
+
+        Serialized by ``_send_lock`` and the capture-ordered ticket so frames
+        leave in the same order their history rows were written, even though
+        the next capture no longer waits behind this send.  History is already
+        durable (and announced) when this runs; a callback that raises, blocks
+        or dies with the process cannot take the local row with it.
+        """
+        if ticket is None:
+            with self._send_turn:
+                ticket = self._send_issued
+                self._send_issued += 1
+        try:
+            with self._send_turn:
+                while ticket != self._send_next:
+                    self._send_turn.wait()
+            with self._send_lock:
                 with self._lock:
-                    self._local_capture_active -= 1
+                    if not self._enabled:
+                        logger.debug(
+                            "Sync paused before send — keeping the recorded row, dropping broadcast"
+                        )
+                        return
+                if self._on_send:
+                    try:
+                        self._on_send(msg)
+                    except Exception:
+                        # A failing send callback must not kill the daemon Timer
+                        # thread (which would drop future captures).  The capture is
+                        # already in history by the time this callback runs.
+                        logger.exception("on_send callback failed")
+        finally:
+            with self._send_turn:
+                if ticket == self._send_next:
+                    self._send_next += 1
+                    self._send_turn.notify_all()
 
     def _dedup_seen(self, content_hash: str) -> bool:
         """TTL-bounded ring lookup: True if *content_hash* was processed
@@ -1078,72 +1166,63 @@ class SyncManager:
 
             self._dedup_ring_remember(content_hash)
 
-        # Record in clipboard history — once per action.  A FILE entry crosses
-        # as an offer naming the row's id, so a file clip's row has to exist
-        # before the send callback encodes it.  Every other clip's row is
-        # written *after* the send callback has had its turn: on a large image
-        # the encrypted SQLite write costs more than the capture and the wire
-        # encode together (measured ~165 ms for 8 MB), and nothing sent for a
-        # text/image clip needs the id.  The ``finally`` below records the row
-        # exactly once on every path — including a send that raises, a clip the
-        # sync switches left empty, or a pause that lands mid-capture — so
-        # "a captured clip is always in history" is unchanged; only its
-        # position relative to the network hand-off moves.
-        history_after_send = self._history is not None and ContentType.FILE not in content.types
-        if not history_after_send:
-            self._record_local_history(content, source_app)
-        try:
-            # Per-type sync switches: the row keeps the whole capture, and only
-            # what the user allows leaves the machine.  Read live, and a no-op
-            # when every switch is on (the default).
-            outgoing = self._content_for_sync(content)
-            if outgoing.is_empty():
-                logger.debug(
-                    "Clipboard capture holds only content types switched off for sync "
-                    "— recorded in history, not broadcast"
-                )
-                return
-            if len(outgoing.types) != len(content.types):
-                logger.debug(
-                    "Sync type switches dropped %d of %d format(s) from the outgoing clip",
-                    len(content.types) - len(outgoing.types),
-                    len(content.types),
-                )
+        # Record in clipboard history first — once per action, *before* anything
+        # is handed to the network.  This is the crash/exit durability boundary:
+        # the 1.4.5 layout sent first and wrote the row in a ``finally``, so a
+        # hard kill or an exiting process whose daemon capture timer was still
+        # mid-send lost the history row, while the deferred LAN delivery row
+        # (memory only for its 1s grace window) was lost with it — both durable
+        # copies of a large clipboard went together.  Writing first also makes
+        # the row and ``history.changed`` visible while a slow send is still in
+        # flight, and lets the wire encoder reuse the base64 text history just
+        # produced (``ClipboardContent.remember_b64`` -> ``cached_b64``) instead
+        # of encoding a multi-MB image twice.  A FILE entry still crosses as an
+        # offer naming this row's id, so that id exists before the send too.
+        # A history failure is logged and swallowed inside the recorder; the
+        # broadcast is not blocked by it.
+        self._record_local_history(content, source_app)
 
-            msg = SyncMessage(
-                content=outgoing,
-                msg_id=uuid.uuid4().hex,
-                source_device=self._device_id,
+        # Per-type sync switches: the row keeps the whole capture, and only
+        # what the user allows leaves the machine.  Read live, and a no-op
+        # when every switch is on (the default).
+        outgoing = self._content_for_sync(content)
+        if outgoing.is_empty():
+            logger.debug(
+                "Clipboard capture holds only content types switched off for sync "
+                "— recorded in history, not broadcast"
+            )
+            return None
+        if len(outgoing.types) != len(content.types):
+            logger.debug(
+                "Sync type switches dropped %d of %d format(s) from the outgoing clip",
+                len(content.types) - len(outgoing.types),
+                len(content.types),
             )
 
-            logger.info("Local clipboard changed: %d format(s)", len(content.types))
+        msg = SyncMessage(
+            content=outgoing,
+            msg_id=uuid.uuid4().hex,
+            source_device=self._device_id,
+        )
 
-            # Don't broadcast content that carries no encodable formats — a
-            # capture whose every format the wire cannot name encodes to an
-            # empty frame.  FILE and URL are no longer in that set: a file goes
-            # out as an offer naming the row, and a URL as itself, so what is
-            # left here is a clip carrying nothing the encoder has a name for.
-            from internal.protocol.codec import has_syncable_types
+        logger.info("Local clipboard changed: %d format(s)", len(content.types))
 
-            if not has_syncable_types(outgoing):
-                logger.debug("Clipboard content has no syncable formats — not broadcasting")
-                return
+        # Don't broadcast content that carries no encodable formats — a
+        # capture whose every format the wire cannot name encodes to an
+        # empty frame.  FILE and URL are no longer in that set: a file goes
+        # out as an offer naming the row, and a URL as itself, so what is
+        # left here is a clip carrying nothing the encoder has a name for.
+        from internal.protocol.codec import has_syncable_types
 
-            # Final pause check: the dedup block released the lock a moment ago;
-            # honour a pause that landed since then before going to the network.
-            with self._lock:
-                if not self._enabled:
-                    logger.debug("Sync paused during send prep — dropping local capture")
-                    return
+        if not has_syncable_types(outgoing):
+            logger.debug("Clipboard content has no syncable formats — not broadcasting")
+            return None
 
-            if self._on_send:
-                try:
-                    self._on_send(msg)
-                except Exception:
-                    # A failing send callback must not kill the daemon Timer
-                    # thread (which would drop future captures) nor lose the
-                    # capture recorded in history by the finally below.
-                    logger.exception("on_send callback failed")
-        finally:
-            if history_after_send:
-                self._record_local_history(content, source_app)
+        # Final pause check: the dedup block released the lock a moment ago;
+        # honour a pause that landed since then before going to the network.
+        # (``_send_captured`` checks again right before the callback.)
+        with self._lock:
+            if not self._enabled:
+                logger.debug("Sync paused during send prep — dropping local broadcast")
+                return None
+        return msg

@@ -3,7 +3,8 @@ import { bridge } from "../src/api/bridge";
 import type { SidecarEvent, TransfersPage } from "../src/api/types";
 import {
   errorCode, errorMessage, followPasteFetch, isPasteConfirmRequired, isRemoteFileRow,
-  pasteFailureText, pastePrepareErrorText, pasteProgressFrom, pasteReadyEntry, pasteReadyPaths,
+  PASTE_FETCH_TIMEOUT_MS, PASTE_POLL_MS, pasteFailureText, pastePrepareErrorText,
+  pasteProgressFrom, pasteReadyEntry, pasteReadyPaths, watchPasteFetch,
 } from "../src/lib/paste-transfer";
 import { setLocale } from "../src/i18n";
 
@@ -229,5 +230,143 @@ describe("following a paste fetch", () => {
     vi.advanceTimersByTime(1000);
     await settle();
     expect(vi.mocked(bridge.transfers).mock.calls.length).toBe(reads);
+  });
+
+  it("does not treat a completed row as ready while the paste can still fail", async () => {
+    // The bytes landing is not the paste finishing: the clipboard write or the
+    // history rewrite can still fail, and only `paste_ready` is the truthful
+    // done.  A completed row therefore must not call onReady.
+    const onReady = vi.fn();
+    const onFailed = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady, onFailed });
+    try {
+      await settle();
+      vi.mocked(bridge.transfers).mockResolvedValue(page([], [transfer({ status: "completed", progress: 100 })]));
+      vi.advanceTimersByTime(PASTE_POLL_MS * 3);
+      await settle();
+      expect(onReady).not.toHaveBeenCalled();
+      expect(onFailed).not.toHaveBeenCalled();
+    } finally { run.stop(); }
+  });
+
+  it("ends on a failed transfer row when the terminal event never arrives", async () => {
+    // Small files can move the row into history before the next poll; the
+    // backend drops `paste_entry` from it at that point, so the id is remembered
+    // from the poll that saw it while it was still active.
+    const onFailed = vi.fn();
+    const onReady = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady, onFailed });
+    try {
+      await settle();
+      vi.mocked(bridge.transfers).mockResolvedValue(page([], [
+        transfer({ id: "t1", status: "failed", reason: "peer_offline", paste_entry: "" }),
+      ]));
+      vi.advanceTimersByTime(PASTE_POLL_MS);
+      await settle();
+      expect(onFailed).toHaveBeenCalledWith("peer_offline");
+      expect(onReady).not.toHaveBeenCalled();
+    } finally { run.stop(); }
+  });
+
+  it("gives up with the sidecar's timeout reason when nothing terminal ever arrives", async () => {
+    const onFailed = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady: vi.fn(), onFailed });
+    try {
+      await settle();
+      vi.advanceTimersByTime(PASTE_FETCH_TIMEOUT_MS - 1000);
+      await settle();
+      expect(onFailed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(onFailed).toHaveBeenCalledExactlyOnceWith("timeout");
+    } finally { run.stop(); }
+  });
+});
+
+describe("watching a paste fetch before it is prepared", () => {
+  let handler: ((event: SidecarEvent) => void) | undefined;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    handler = undefined;
+    vi.mocked(bridge.transfers).mockReset().mockResolvedValue(page([transfer()]));
+    vi.mocked(bridge.onSidecarEvent).mockReset().mockImplementation(async (next) => {
+      handler = next;
+      return () => { handler = undefined; };
+    });
+    vi.mocked(bridge.cancelPasteEntry).mockReset().mockResolvedValue({ cancelled: 1 });
+  });
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function settle() {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  it("buffers a terminal event that arrives during prepare and replays it on follow", async () => {
+    // The regression: a fast file's `paste_ready` lands after the request left
+    // but before prepare_paste_entry's own answer.  A listener attached after
+    // the await never saw it.  The watch is listening before the request and
+    // keeps the outcome for follow.
+    const onReady = vi.fn();
+    const watch = watchPasteFetch("entry-1");
+    try {
+      await watch.ready;
+      expect(handler).toBeTypeOf("function");
+      handler?.(event("clip_files.paste_ready", { entry_id: "entry-1", paths: ["C:/a.bin"] }));
+      // Nothing has followed yet, so nothing may be reported.
+      expect(onReady).not.toHaveBeenCalled();
+      const run = watch.follow({ onProgress: vi.fn(), onReady, onFailed: vi.fn() });
+      expect(onReady).toHaveBeenCalledExactlyOnceWith(["C:/a.bin"]);
+      // The outcome is already the event's: no list read, no timer.
+      expect(bridge.transfers).not.toHaveBeenCalled();
+      run.stop();
+    } finally { watch.stop(); }
+  });
+
+  it("replays a failure that arrived during prepare, with its reason", async () => {
+    const onFailed = vi.fn();
+    const watch = watchPasteFetch("entry-1");
+    try {
+      await watch.ready;
+      handler?.(event("clip_files.paste_failed", { entry_id: "entry-1", reason: "not_available" }));
+      const run = watch.follow({ onProgress: vi.fn(), onReady: vi.fn(), onFailed });
+      expect(onFailed).toHaveBeenCalledExactlyOnceWith("not_available");
+      run.stop();
+    } finally { watch.stop(); }
+  });
+
+  it("forgets a buffered outcome when the prepare was refused and the watch stopped", async () => {
+    const onReady = vi.fn();
+    const onFailed = vi.fn();
+    const watch = watchPasteFetch("entry-1");
+    await watch.ready;
+    handler?.(event("clip_files.paste_ready", { entry_id: "entry-1", paths: ["C:/a.bin"] }));
+    // prepare_paste_entry rejected (too large, not available, …): the caller
+    // drops the watch and must not report a fetch that never started.
+    watch.stop();
+    const run = watch.follow({ onProgress: vi.fn(), onReady, onFailed });
+    await settle();
+    expect(onReady).not.toHaveBeenCalled();
+    expect(onFailed).not.toHaveBeenCalled();
+    run.stop();
+  });
+
+  it("ignores events for another entry while buffering", async () => {
+    const onReady = vi.fn();
+    const onFailed = vi.fn();
+    const watch = watchPasteFetch("entry-1");
+    try {
+      await watch.ready;
+      handler?.(event("clip_files.paste_ready", { entry_id: "entry-2", paths: ["C:/b.bin"] }));
+      handler?.(event("clip_files.paste_failed", { entry_id: "entry-2", reason: "timeout" }));
+      const run = watch.follow({ onProgress: vi.fn(), onReady, onFailed });
+      await settle();
+      expect(onReady).not.toHaveBeenCalled();
+      expect(onFailed).not.toHaveBeenCalled();
+      run.stop();
+    } finally { watch.stop(); }
   });
 });

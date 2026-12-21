@@ -22,8 +22,11 @@ Replay protection: every envelope carries a wall-clock timestamp; envelopes
 outside +/- RELAY_TS_WINDOW seconds are dropped, and exact duplicate blobs are
 dropped via a bounded cache of recent ciphertext hashes kept for that same
 window.  The timestamp is also bound into the envelope with a keyed MAC, so an
-envelope whose ``ts`` was edited in flight fails authentication; a v1 envelope
-from an older build carries no MAC and is still accepted.
+envelope whose ``ts`` was edited in flight fails authentication.  The MAC is
+mandatory: an envelope without one is refused (it used to be read as "a v1
+build that predates the field", which let an attacker strip the one field
+protecting the timestamp).  The envelope version is unchanged, so a build that
+predates the MAC cannot talk to this one over the relay — that is deliberate.
 
 Size cap: a frame too large for its envelope to fit under the payload cap is
 refused (the relay path is for clipboard text/images/small payloads; files
@@ -41,14 +44,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import hmac
 import json
 import logging
+import math
 import socket
 import ssl
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -261,6 +265,17 @@ def build_paho_client(endpoint: str | None = None):
         client.max_inflight_messages_set(MAX_INFLIGHT_MESSAGES)
     except Exception:
         logger.debug("relay client queue bounds not applied", exc_info=True)
+    # Defence in depth for the message callback: paho's network thread calls
+    # on_message directly, and an exception escaping a callback normally ends
+    # that thread for good -- while `_serve_until_lost` only watches
+    # `_connected_on_broker`, so the app would show ONLINE with nothing being
+    # received any more.  `_on_message` contains its own failures; this makes
+    # paho contain anything that still gets past them.  paho 2.x exposes it as
+    # an instance attribute; a client without it is still usable.
+    try:
+        client.suppress_exceptions = True
+    except Exception:
+        logger.debug("relay client suppress_exceptions not applied", exc_info=True)
     return client
 
 
@@ -435,8 +450,9 @@ def _timestamp_mac(key: bytes, ts: float) -> str:
     no such help: ``data`` is an AES-GCM ciphertext whose tag covers its
     contents, while ``ts`` was authenticated by nothing at all — anyone able
     to rewrite the envelope could slide the timestamp into a fresh window and
-    have a recorded frame accepted as new.  Older builds ignore the extra
-    field, and envelopes from older builds carry no ``mac`` and keep working.
+    have a recorded frame accepted as new.  A build that predates the field
+    cannot verify it; this build requires it, so such an envelope is refused
+    rather than accepted unauthenticated (see ``open_envelope_ex``).
     """
     return hmac.new(key, b"relay-ts" + repr(float(ts)).encode("ascii"), hashlib.sha256).hexdigest()
 
@@ -498,7 +514,24 @@ def open_envelope_ex(blob: bytes, key: bytes, now: float) -> tuple[bytes | None,
     if not isinstance(env, dict) or env.get("v") != ENVELOPE_VERSION:
         return None, "format"
     ts = env.get("ts")
-    if not isinstance(ts, (int, float)) or abs(now - float(ts)) > RELAY_TS_WINDOW:
+    # ``ts`` is broker-controlled plaintext and reaches ``float()`` before the
+    # MAC can be checked.  A JSON integer of a few hundred digits is valid
+    # input to ``json.loads`` and raises OverflowError on conversion, which used
+    # to escape this function (and, through ``_on_message``, kill paho's
+    # network thread while the transport still reported ONLINE).  It is also
+    # the one plaintext field an attacker can rewrite, so the window check runs
+    # first anyway: a value that is not a finite number -- a bool, NaN,
+    # Infinity, a string or an int too large for a float -- is out of window,
+    # never "auth", so it cannot be mistaken for a wrong channel password.
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        logger.debug("Relay envelope rejected (malformed timestamp)")
+        return None, "window"
+    try:
+        ts_f = float(ts)
+    except (OverflowError, ValueError, TypeError):
+        logger.debug("Relay envelope rejected (unrepresentable timestamp)")
+        return None, "window"
+    if not math.isfinite(ts_f) or abs(now - ts_f) > RELAY_TS_WINDOW:
         logger.debug("Relay envelope rejected (timestamp out of window)")
         return None, "window"
     # The ``mac`` is mandatory, not optional-authenticated.
@@ -515,7 +548,7 @@ def open_envelope_ex(blob: bytes, key: bytes, now: float) -> tuple[bytes | None,
     if (
         not isinstance(mac, str)
         or not mac.isascii()
-        or not hmac.compare_digest(mac, _timestamp_mac(key, float(ts)))
+        or not hmac.compare_digest(mac, _timestamp_mac(key, ts_f))
     ):
         logger.debug("Relay envelope rejected (missing or bad timestamp MAC)")
         return None, "auth"
@@ -904,7 +937,17 @@ class RelayTransport:
         self._stop = threading.Event()
         self._wakeup = threading.Event()
         self._subscribed: set[str] = set()
-        self._seen: OrderedDict[str, float] = OrderedDict()
+        # Replay cache: ciphertext hash -> expiry, plus a min-heap of
+        # (expiry, sequence, hash) so the entry closest to expiry -- not the one
+        # inserted first -- is the one swept or evicted.  Ordering by insertion
+        # broke both directions once a sender's clock could be ahead: a frame
+        # stamped 30 minutes into the future sat at the front for up to an hour
+        # and stopped every expired entry behind it from being swept, and a
+        # capacity eviction took the oldest *insertion* even when a newer one
+        # had already expired or had a shorter life left.  See `_remember_blob`.
+        self._seen: dict[str, float] = {}
+        self._seen_heap: list[tuple[float, int, str]] = []
+        self._seen_seq = 0
         self._connected_on_broker: int | None = None
         self._state = STATE_OFF
         # index -> subscribed pub/sub connection to every broker the primary is
@@ -1238,6 +1281,14 @@ class RelayTransport:
             and (self._username or self._password)
         ):
             client.username_pw_set(self._username, self._password)
+        if client is not None:
+            # Backstop for paho's network thread, including clients built by an
+            # injected factory: see the same assignment in `build_paho_client`.
+            # A fake/minimal client without the attribute is left alone.
+            try:
+                client.suppress_exceptions = True
+            except Exception:
+                logger.debug("relay client suppress_exceptions not applied", exc_info=True)
         return client
 
     def _retire_client(self, client) -> None:
@@ -1493,17 +1544,39 @@ class RelayTransport:
             logger.debug("relay channel key for %s is unusable", topic, exc_info=True)
             return []
 
+    def _sweep_seen_locked(self, now: float) -> None:
+        """Drop replay-cache entries whose own window has closed; caller holds _lock."""
+        while self._seen_heap and self._seen_heap[0][0] <= now:
+            expiry, _seq, digest = heapq.heappop(self._seen_heap)
+            if self._seen.get(digest) == expiry:
+                del self._seen[digest]
+
+    def _evict_earliest_expiry_locked(self) -> None:
+        """Evict the cached hash with the least replay protection left; lock held."""
+        while self._seen_heap:
+            expiry, _seq, digest = heapq.heappop(self._seen_heap)
+            if self._seen.get(digest) == expiry:
+                del self._seen[digest]
+                return
+
     def _remember_blob(self, blob: bytes) -> bool:
         """Remember one envelope blob; True when it was already seen recently.
 
-        The cache is insertion-ordered, so the front is the closest to expiry:
-        draining from the front drops everything that has aged out and stops at
-        the first entry still inside the window.  An entry lives one window from
-        ``max(received_at, ts)``, not merely from receipt: a sender whose clock
-        runs ahead is accepted for up to a window into the future, and a replay
-        inside that extra span would otherwise outlive the hash that refuses it.
-        The cap is only the memory backstop after the expiry sweep.  Cache mutation is
-        internally locked so concurrent callbacks cannot admit one ciphertext twice.
+        An entry lives one window from ``max(received_at, ts)``, not merely from
+        receipt: a sender whose clock runs ahead is accepted for up to a window
+        into the future, and a replay inside that extra span would otherwise
+        outlive the hash that refuses it.  Expiry is therefore *not* insertion
+        order: a frame stamped 30 minutes ahead is inserted now but must outlive
+        entries received after it, so the cache is swept and capacity-evicted in
+        expiry order (a min-heap beside the hash table).  The old insertion-
+        ordered queue kept that future entry at the front for up to an hour --
+        stopping every expired entry behind it from being swept -- and evicted
+        by insertion time, which could throw away a newer entry with less
+        protection left while keeping an older, longer-lived one.  The cap is
+        only the memory backstop after the expiry sweep; the heap holds exactly
+        one item per cached hash (every removal pops the item it deletes), so
+        it is bounded by the same cap.  Cache mutation is internally locked so
+        concurrent callbacks cannot admit one ciphertext twice.
         """
         now = time.time()
         # Keyed on the ciphertext, not on the whole blob.  The blob carries
@@ -1517,47 +1590,91 @@ class RelayTransport:
         try:
             ts = json.loads(blob).get("ts")
             if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-                keep_until = max(now, float(ts)) + RELAY_TS_WINDOW
+                ts_f = float(ts)
+                if math.isfinite(ts_f):
+                    keep_until = max(now, ts_f) + RELAY_TS_WINDOW
         except Exception:
             pass  # not an envelope shape; the receive-time window is all of it
         with self._lock:
             expiry = self._seen.get(blob_hash)
             if expiry is not None and expiry > now:
                 return True  # exact duplicate (broker redelivery / our own echo)
-            if expiry is not None:
-                # Aged out.  A replay of it cannot pass the timestamp check the
-                # TTL was sized around, so forgetting it re-opens nothing.
-                del self._seen[blob_hash]
-            while self._seen:
-                oldest = next(iter(self._seen.values()))
-                if oldest > now:
-                    break
-                self._seen.popitem(last=False)
+            # Aged out (or never stored).  A replay of it cannot pass the
+            # timestamp check the TTL was sized around, so forgetting it
+            # re-opens nothing.
+            self._sweep_seen_locked(now)
             self._seen[blob_hash] = keep_until
+            self._seen_seq += 1
+            heapq.heappush(self._seen_heap, (keep_until, self._seen_seq, blob_hash))
             while len(self._seen) > _SEEN_CAP:
-                self._seen.popitem(last=False)
+                self._evict_earliest_expiry_locked()
             return False
 
     def _on_message(self, client, userdata, msg):
-        keys = self._decrypt_keys(msg.topic)
+        """Handle one broker PUBLISH; a malformed frame must never kill the loop.
+
+        In production this runs on paho's network thread, and an exception
+        escaping it stops that thread for good while the transport's state --
+        which ``_serve_until_lost`` watches -- still says ONLINE: internet sync
+        goes silent until the app is restarted.  Everything that touches
+        broker-controlled bytes is therefore contained here: a hostile or
+        malformed frame is dropped and the next one is still read.  paho's
+        ``suppress_exceptions`` is a second line of defence for this callback
+        (see ``build_paho_client``), not the only one.
+        """
+        try:
+            self._process_message(msg)
+        except Exception:
+            logger.warning("Dropping relay message that failed to process", exc_info=True)
+
+    def _process_message(self, msg) -> None:
+        try:
+            keys = self._decrypt_keys(msg.topic)
+        except Exception:
+            logger.debug("relay frame dropped: could not resolve channel keys", exc_info=True)
+            return
         if not keys:
             return
-        blob = bytes(msg.payload)
+        try:
+            blob = bytes(msg.payload)
+        except Exception:
+            logger.debug("relay frame dropped: payload is not bytes-like", exc_info=True)
+            return
         frame = None
-        reasons = []
+        reasons: list[str] = []
         key_index = 0
         for index, key in enumerate(keys):
-            frame, why = open_envelope_ex(blob, key, time.time())
+            # One key's failure is that key's failure: a frame is attacker-
+            # controlled input, and a bad value (a huge integer ``ts`` used to
+            # raise OverflowError out of ``open_envelope_ex``) used to escape
+            # the whole callback.  An exception is never evidence of a wrong
+            # channel password, so it is recorded as "format" -- which keeps
+            # the frame from being misreported as an auth failure below.
+            try:
+                frame, why = open_envelope_ex(blob, key, time.time())
+            except Exception as exc:
+                logger.debug(
+                    "relay frame could not be unpacked with key #%d (%s: %s)",
+                    index,
+                    type(exc).__name__,
+                    exc,
+                )
+                reasons.append("format")
+                continue
             if frame is not None:
                 key_index = index
                 break
             reasons.append(why)
         if frame is None:
-            # "auth" only when every key said so: one of them disagreeing means
-            # this was never our envelope, and reporting a password mismatch
-            # over someone else's frame would send the user after the wrong
-            # thing.
-            why = "auth" if reasons and all(r == "auth" for r in reasons) else reasons[0]
+            # "auth" only when every key said so — and only when some key
+            # actually said it: one key disagreeing, or one key raising, means
+            # this was never authenticated as our envelope, and reporting a
+            # password mismatch over someone else's (or a malformed) frame
+            # would send the user after the wrong thing.
+            if reasons and all(r == "auth" for r in reasons):
+                why = "auth"
+            else:
+                why = next((r for r in reasons if r != "auth"), "format")
             logger.debug("relay frame dropped (%s)", why)
             if why == "auth" and self._on_undecryptable is not None:
                 # Right envelope on a channel we subscribe to, wrong key — the
@@ -1571,7 +1688,14 @@ class RelayTransport:
         # ciphertext can occupy the replay slot and suppress the genuine frame.
         # _remember_blob's locked check-and-insert still routes exact duplicates
         # only once when concurrent callbacks authenticate the same blob.
-        if self._remember_blob(blob):
+        try:
+            duplicate = self._remember_blob(blob)
+        except Exception:
+            # The frame already authenticated; a broken cache entry must cost
+            # replay suppression for this frame, not delivery or the thread.
+            logger.warning("relay replay cache failed; delivering frame", exc_info=True)
+            duplicate = False
+        if duplicate:
             return
         try:
             self._on_frame(frame, msg.topic, key_index)

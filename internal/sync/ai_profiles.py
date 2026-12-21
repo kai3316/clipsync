@@ -160,8 +160,44 @@ def validate_tool_keys(keys) -> list[str]:
     return seen[:MAX_TOOL_KEYS]
 
 
+def custom_path_refusal(path: str) -> str:
+    """Why *path* must not become a custom watch root, or ``""`` when it may.
+
+    A custom root is walked, hashed and advertised to paired peers (and opened
+    through the local file manager).  ``~``, a drive root, a system directory,
+    another user's home, an autostart directory or a hidden directory under the
+    user's home would turn that into "watch the whole profile": ``~/.ssh`` and
+    browser tokens become collectable, and a token holder who could save
+    ``ai_config_custom_paths = ["~"]`` would get exactly that.  The rule is the
+    same one the web upload directory uses
+    (``internal.web.api.security.is_safe_receive_dir``) so both entry points
+    agree.  Built-in profiles (``~/.cursor`` etc.) are fixed in the binary and
+    never pass through here, so they keep working; only *user-typed* roots are
+    held to this policy, at save time and again when the watch list is built
+    from a config that predates the check.
+
+    Returns a short reason code (or ``""``), mirroring ``is_safe_receive_dir``.
+    """
+    if not isinstance(path, str) or not path.strip():
+        return "empty_path"
+    try:
+        from internal.web.api.security import is_safe_receive_dir
+
+        safe, reason = is_safe_receive_dir(path.strip())
+    except Exception:
+        # Fail closed: a custom root cannot be proven safe without the policy.
+        return "policy_unavailable"
+    return "" if safe else (reason or "unsafe_path")
+
+
 def validate_custom_paths(paths) -> list[str]:
-    """Dedupe + bound a list of user custom watch paths."""
+    """Dedupe, bound and safety-filter a list of user custom watch paths.
+
+    Unsafe roots (``~``, roots/system/autostart/other-user homes, hidden
+    directories under home) are dropped here, so they never reach
+    :func:`effective_roots` whether they arrive from a save, a legacy
+    ``ai_config_paths`` migration or a config file written before this check.
+    """
     if not isinstance(paths, list):
         return []
     cleaned: list[str] = []
@@ -169,7 +205,7 @@ def validate_custom_paths(paths) -> list[str]:
         if not isinstance(raw, str):
             continue
         s = raw.strip()
-        if s and s not in cleaned:
+        if s and s not in cleaned and not custom_path_refusal(s):
             cleaned.append(s)
     return cleaned[:MAX_CUSTOM_PATHS]
 

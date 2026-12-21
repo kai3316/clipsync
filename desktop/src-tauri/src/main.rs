@@ -2719,6 +2719,123 @@ fn private_installer_copy(bytes: &[u8]) -> Result<std::path::PathBuf, BridgeErro
     Ok(path)
 }
 
+/// Escape one argument for the command-line tail the NSIS installer receives.
+///
+/// Adapted from `tauri-plugin-updater`'s NSIS updater path, so a staged install
+/// relaunches the application with the same arguments the plugin's own install
+/// would pass.  Compared to `std`'s Windows quoting this additionally quotes
+/// arguments containing `/`, because NSIS would otherwise read them as one of
+/// its own switches; backslashes before an embedded quote are doubled the usual
+/// way.
+#[cfg(target_os = "windows")]
+fn escape_nsis_arg(arg: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut out: Vec<u16> = Vec::new();
+    let quote = arg
+        .as_encoded_bytes()
+        .iter()
+        .any(|byte| *byte == b' ' || *byte == b'\t' || *byte == b'/')
+        || arg.is_empty();
+    if quote {
+        out.push('"' as u16);
+    }
+    let mut backslashes: usize = 0;
+    for unit in arg.encode_wide() {
+        if unit == '\\' as u16 {
+            backslashes += 1;
+        } else {
+            if unit == '"' as u16 {
+                // n+1 backslashes here plus the loop's own push make 2n+1.
+                out.extend((0..=backslashes).map(|_| '\\' as u16));
+            }
+            backslashes = 0;
+        }
+        out.push(unit);
+    }
+    if quote {
+        // n backslashes here plus the loop's own pushes make 2n before the quote.
+        out.extend((0..backslashes).map(|_| '\\' as u16));
+        out.push('"' as u16);
+    }
+    std::ffi::OsString::from_wide(&out)
+}
+
+/// The `/ARGS ...` tail for the staged NSIS installer, or `None` for a launch
+/// with no arguments of its own.
+///
+/// NSIS reads `/ARGS` as "everything after it on the command line" and passes
+/// that string to the relaunched app.  The joined, pre-escaped arguments are
+/// exactly what the updater plugin hands its installer; keeping the same shape
+/// is what makes `--from-autostart` survive an update.
+#[cfg(target_os = "windows")]
+fn nsis_forwarded_args(current: &[std::ffi::OsString]) -> Option<std::ffi::OsString> {
+    if current.is_empty() {
+        return None;
+    }
+    let mut tail = std::ffi::OsString::from("/ARGS");
+    for arg in current {
+        tail.push(" ");
+        tail.push(escape_nsis_arg(arg));
+    }
+    Some(tail)
+}
+
+/// Remove private installer copies that earlier successful updates left behind.
+///
+/// [`run_verified_installer`] runs the installer from a private copy of the
+/// checked bytes and spawns it after this process exits, so the success path
+/// cannot remove the copy: the installer may still be reading it.  A failed
+/// run already removes its own directory.  What is left over is swept here, on
+/// a later launch, and only once it is old enough that no installer can still
+/// be running from it.
+#[cfg(target_os = "windows")]
+fn cleanup_stale_installer_copies() {
+    prune_installer_copies(
+        &std::env::temp_dir(),
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(24 * 60 * 60),
+    );
+}
+
+/// Sweep `clipsync-verified-*` directories in `root` older than `max_age`.
+///
+/// Split from [`cleanup_stale_installer_copies`] so the age rule can be tested
+/// without creating a directory really old enough to be swept.  Only entries
+/// directly under `root` are considered, matching what [`private_installer_copy`]
+/// creates; symlinks and anything not named like a private copy are left alone.
+#[cfg(target_os = "windows")]
+fn prune_installer_copies(
+    root: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("clipsync-verified-") {
+            continue;
+        }
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= max_age)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// The updater plugin's signing key, as configured in `tauri.conf.json`.
 ///
 /// `tauri_plugin_updater::Config` is public, but the plugin keeps its parsed
@@ -3032,7 +3149,11 @@ async fn run_verified_installer(
     result
 }
 
-/// [`update_install_ready`]'s body, reachable from the event reader as well.
+/// [`update_install_ready`]'s body: the one place a staged archive is installed.
+///
+/// Only the reader's click reaches this (`update_install_ready`), for an
+/// archive they downloaded themselves or one a paired device sent; the bridge
+/// forwards `ready` states and never installs them (see `bridge.rs`).
 ///
 /// A staged archive is installed from the bytes already on this disk only after
 /// it is tied to the release signing key.  With the manifest in reach that tie
@@ -3041,11 +3162,7 @@ async fn run_verified_installer(
 /// blob whose signed version is newer than this build may use it.  Everything else
 /// -- no signature, a failing one, an older version, an old sender -- is only
 /// revealed, never run.
-///
-/// `pub(crate)` for the same reason [`updater`] is: the bridge runs this on its
-/// own when a peer's update arrives, and that frame comes down the sidecar's
-/// stdout rather than through a command.
-pub(crate) async fn install_staged_update(
+async fn install_staged_update(
     app: &tauri::AppHandle,
     bridge: &Arc<Bridge>,
 ) -> Result<Value, BridgeError> {
@@ -3253,9 +3370,21 @@ async fn run_staged_installer(
         // and the card's message is about the installer.
         bridge.stop().await;
         emit_update_state(app, json!({"phase": "installing", "version": version}));
-        let child = std::process::Command::new(path)
-            .args(["/P", "/UPDATE", "/R"])
-            .spawn();
+        let mut installer = std::process::Command::new(path);
+        installer.args(["/P", "/UPDATE", "/R"]);
+        // Hand this launch's arguments to the build the installer starts, the
+        // way the updater plugin does for the installs it runs itself.  The
+        // installer treats `/ARGS` as "the rest of the command line" and starts
+        // the new app with it; without this an autostart launch
+        // (`--from-autostart`) came back as an ordinary one and opened the main
+        // window after the update.  `raw_arg` because the tail has to be one
+        // pre-escaped string for NSIS, not args Rust would quote its own way.
+        let current_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if let Some(tail) = nsis_forwarded_args(&current_args) {
+            use std::os::windows::process::CommandExt;
+            installer.raw_arg(tail);
+        }
+        let child = installer.spawn();
         let child = match child {
             Ok(child) => child,
             Err(err) => {
@@ -4819,6 +4948,12 @@ fn main() {
                 .build(),
         )
         .setup(|app| {
+            // A successful update runs its installer from a private copy in
+            // `%TEMP%` that it cannot delete before exiting (the installer is
+            // still reading it).  Sweep copies old enough that no installer can
+            // still be running from them.
+            #[cfg(target_os = "windows")]
+            cleanup_stale_installer_copies();
             let host = Host {
                 bridge: Arc::new(Mutex::new(Slot::Idle)),
                 app: app.handle().clone(),
@@ -6474,5 +6609,107 @@ mod tests {
             "ClipSync_1.0.0_x64-setup.exe"
         )
         .is_err());
+    }
+
+    /// The staged NSIS install keeps the arguments this launch had, so an
+    /// autostart update comes back as an autostart launch instead of opening
+    /// the main window.  `/ARGS` is the installer's own switch for that; the
+    /// escaping cases are the updater plugin's, which is the behaviour this
+    /// mirrors.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn staged_installer_forwards_this_launch_arguments_to_the_new_build() {
+        use std::ffi::OsString;
+
+        let none: Vec<OsString> = Vec::new();
+        assert_eq!(nsis_forwarded_args(&none), None);
+        assert_eq!(
+            nsis_forwarded_args(&[OsString::from("--from-autostart")]),
+            Some(OsString::from("/ARGS --from-autostart"))
+        );
+        assert_eq!(
+            nsis_forwarded_args(&[OsString::from("--label"), OsString::from("two words")]),
+            Some(OsString::from("/ARGS --label \"two words\""))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nsis_argument_escaping_matches_the_updater_plugin() {
+        use std::ffi::OsStr;
+
+        let cases = [
+            ("something", "something"),
+            ("--flag", "--flag"),
+            ("--empty=", "--empty="),
+            ("--arg=value", "--arg=value"),
+            ("some space", "\"some space\""),
+            ("--arg value", "\"--arg value\""),
+            ("--arg=unwrapped space", "\"--arg=unwrapped space\""),
+            ("--arg=\"wrapped\"", "--arg=\\\"wrapped\\\""),
+            ("--arg=\"wrapped space\"", "\"--arg=\\\"wrapped space\\\"\""),
+            (
+                "--arg=midword\"wrapped space\"",
+                "\"--arg=midword\\\"wrapped space\\\"\"",
+            ),
+            ("", "\"\""),
+            // NSIS would read a slash as the start of its own option.
+            ("--path=/tmp/a", "\"--path=/tmp/a\""),
+        ];
+        for (original, escaped) in cases {
+            assert_eq!(escape_nsis_arg(OsStr::new(original)), OsStr::new(escaped));
+        }
+    }
+
+    /// A copy a successful update left in `%TEMP%` is swept on a later launch,
+    /// but only once it is old enough; fresh copies, directories that are not
+    /// private installer copies, and files are left alone.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn stale_private_installer_copies_are_swept_but_fresh_ones_are_kept() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "clipsync-sweep-test-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let old = root.join("clipsync-verified-old");
+        let other = root.join("not-an-installer-copy");
+        let file = root.join("clipsync-verified-file");
+        for dir in [&old, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("ClipSync_verified_x64-setup.exe"), b"x").unwrap();
+        }
+        std::fs::write(&file, b"x").unwrap();
+
+        // A day and a second from now: the copy just made is old enough to go,
+        // while a directory with another name and a plain file stay.
+        prune_installer_copies(
+            &root,
+            SystemTime::now() + Duration::from_secs(24 * 60 * 60 + 1),
+            Duration::from_secs(24 * 60 * 60),
+        );
+        assert!(!old.exists(), "an old private installer copy is removed");
+        assert!(other.exists(), "unrelated directories are not touched");
+        assert!(file.exists(), "files are not touched");
+
+        // A copy made now is kept by a sweep at the same moment.
+        let fresh = root.join("clipsync-verified-fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("ClipSync_verified_x64-setup.exe"), b"x").unwrap();
+        prune_installer_copies(
+            &root,
+            SystemTime::now(),
+            Duration::from_secs(24 * 60 * 60),
+        );
+        assert!(fresh.exists(), "a fresh private installer copy is kept");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

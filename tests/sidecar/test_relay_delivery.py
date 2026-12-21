@@ -1817,3 +1817,139 @@ def test_a_peer_that_arrives_on_the_lan_is_offered_enrollment_then(relay_rig):
     runtime._refresh()
 
     assert [(pid, msg.msg_type) for pid, msg in transport.sent] == [("remote", "relay_enroll")]
+
+
+# ── S4: every LAN-only file route carries the lan_connected tag ──────────────
+
+
+def test_lan_only_file_routes_carry_the_lan_connected_tag(relay_rig, monkeypatch, tmp_path):
+    """A LAN-only peer's file transfers must skip the fixed 1s relay settle.
+
+    ``_file_send_route`` already tagged its LAN closure, but ``_file_route_for``
+    (the on-demand clipboard-file download answer), the forwarded web upload,
+    the cached-update serve and the log share still built a bare
+    ``send_to_peer`` lambda.  FileTransfer reads ``lan_connected`` off the
+    closure; without the tag every one of those paths paid the relay settle
+    even though it never touched the relay.
+    """
+    from internal.system import updater
+
+    runtime, transport = relay_rig.runtime, relay_rig.transport
+    transport.connected.add("remote")
+    # LAN-only peer: this device holds no internet pairing/secret for it.
+    monkeypatch.setattr(runtime, "_peer_is_internet_reachable", lambda pid: False)
+    captured = []
+
+    def spy_send_file(subject, send_fn, **kwargs):
+        captured.append((subject, send_fn, kwargs))
+        return "t-1"
+
+    monkeypatch.setattr(runtime.file_transfer, "send_file", spy_send_file)
+
+    # 1) _file_route_for (LAN-only): tagged True, flipped on a refused frame.
+    send, size = runtime._file_route_for("remote")
+    assert (size, send.lan_connected) == (0, True)
+    assert send(b"frame") is True and send.lan_connected is True
+    transport.connected.discard("remote")
+    assert send(b"frame") is False and send.lan_connected is False
+    transport.connected.add("remote")
+
+    # 2) _serve_clip_file: the real route chooser hands the tagged closure on.
+    report = tmp_path / "report.txt"
+    report.write_text("hello", encoding="utf-8")
+    runtime._clip_file_source = lambda entry: ([str(report)], "")
+    runtime._serve_clip_file("remote", {"entry": "e1", "request_id": "r1"})
+    _subject, send_fn, kwargs = captured[-1]
+    assert kwargs.get("kind") == "clip_file"
+    assert kwargs.get("chunk_size") == 0
+    assert send_fn.lan_connected is True
+
+    # 3) forward_file (a phone upload forwarded to a LAN peer).
+    assert runtime.forward_file(str(report), "remote") is True
+    assert captured[-1][1].lan_connected is True
+
+    # 4) log share.
+    share = tmp_path / "shared.log"
+    share.write_text("redacted log", encoding="utf-8")
+    monkeypatch.setattr(lan_module, "write_share_copy", lambda cfg: share)
+    monkeypatch.setattr(lan_module, "hold_share", lambda path: None)
+    monkeypatch.setattr(lan_module, "release_share", lambda path: None)
+    runtime._serve_peer_log("remote")
+    assert captured[-1][2].get("kind") == "log"
+    assert captured[-1][1].lan_connected is True
+
+    # 5) cached update serve.
+    asset = tmp_path / "ClipSync-1.4.6-x64-setup.exe"
+    asset.write_bytes(b"installer-bytes")
+    monkeypatch.setattr(updater, "get_cached_asset", lambda: str(asset))
+    monkeypatch.setattr(updater, "get_cached_signature", lambda name: "")
+    monkeypatch.setattr(updater, "version_in_asset_name", lambda name: "1.4.6")
+    monkeypatch.setattr(lan_module, "__version__", "1.4.6")
+    runtime._serve_cached_update("remote", "1.4.5")
+    assert captured[-1][2].get("kind") == "update"
+    assert captured[-1][1].lan_connected is True
+
+    # Relay-only keeps the conservative route: the chat closure's tag is False
+    # for a peer that is not on the direct link, and the relay fallback flips it.
+    transport.connected.discard("remote")
+    monkeypatch.setattr(runtime, "_peer_is_internet_reachable", lambda pid: True)
+    relay_send, relay_size = runtime._file_route_for("remote")
+    assert relay_size > 0
+    assert relay_send.lan_connected is False
+
+
+# ── T3/L6: the code-key gate judges the channel owner; source binds first ───
+
+
+@pytest.mark.parametrize("claimed", ["AAAA", "victim"])
+def test_code_key_gate_judges_the_channel_owner_not_the_claimed_source(
+    relay_rig, monkeypatch, claimed
+):
+    """A code-key frame on B's channel must not borrow AAAA's or C's grace.
+
+    The gate used to be asked about the frame's self-declared source: a
+    provisional-looking four-character tag (``is_provisional_key`` accepts by
+    shape) or a peer that happened to be inside its first-pairing grace passed,
+    and the frame was then attributed to the channel owner B after the bind.
+    """
+    runtime = relay_rig.runtime
+    service = runtime.internet_pairing
+    claims = []
+    monkeypatch.setattr(service, "topic_identity", lambda topic: "remote")
+    # The claimed id would pass; the channel owner would not.
+    monkeypatch.setattr(
+        service,
+        "accepts_code_key",
+        lambda peer, kind="": claims.append((peer, kind)) or peer == claimed,
+    )
+    notes = []
+    monkeypatch.setattr(service, "note_relay_source", lambda *args: notes.append(args))
+
+    frame = encode_frame(
+        {"msg_type": "device_ping", "ping_id": "p"}, source_device=claimed
+    )
+    runtime._receive_relay(frame, topic="topic", key_index=1)
+
+    assert claims == [("remote", "device_ping")], "gate must ask about the channel owner"
+    assert notes == [], "a rejected code-key frame must not record liveness for anyone"
+
+
+def test_note_relay_source_runs_after_binding_to_the_channel_owner(relay_rig, monkeypatch):
+    """A frame claiming another paired peer's id is noted as the channel owner.
+
+    ``note_relay_source`` updates last-seen / session state for the source it is
+    given.  Called before the bind it took the frame's claim at face value, so
+    one paired peer could fake another device's online/acknowledged state.
+    """
+    runtime = relay_rig.runtime
+    service = runtime.internet_pairing
+    monkeypatch.setattr(service, "topic_identity", lambda topic: "remote")
+    notes = []
+    monkeypatch.setattr(service, "note_relay_source", lambda *args: notes.append(args))
+    monkeypatch.setattr(runtime, "_handle_device_probe", lambda *a, **k: None)
+
+    frame = encode_frame({"msg_type": "device_ping", "ping_id": "p"}, source_device="victim")
+    runtime._receive_relay(frame, topic="topic", key_index=0)
+
+    assert notes, "a routed frame records its source"
+    assert notes[0][0] == "remote", "the bound channel owner, never the claimed source"

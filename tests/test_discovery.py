@@ -360,7 +360,7 @@ def test_a_peer_that_upgrades_says_so_in_the_log(caplog, monkeypatch):
     subject, seen = discovered()
     hashed = Discovery._hash_device_id("peer-2").encode()
 
-    with caplog.at_level(logging.INFO, logger="internal.transport.discovery"):
+    with caplog.at_level(logging.DEBUG, logger="internal.transport.discovery"):
         subject._handle_service_added(
             *sighting(
                 {
@@ -421,7 +421,7 @@ def test_a_peer_that_publishes_no_version_reads_as_unknown(caplog, monkeypatch):
     subject, _seen = discovered()
     hashed = Discovery._hash_device_id("peer-2").encode()
 
-    with caplog.at_level(logging.INFO, logger="internal.transport.discovery"):
+    with caplog.at_level(logging.DEBUG, logger="internal.transport.discovery"):
         subject._handle_service_added(*sighting({b"device_id_hash": hashed}))
     assert "version=unknown" in caplog.text
 

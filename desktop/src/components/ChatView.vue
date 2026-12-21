@@ -121,7 +121,14 @@ const phoneDraft = computed({
 });
 const busy = ref(false);
 const initialLoading = ref(true);
-const error = ref("");
+/** A read of the page's own data failed.  Cleared by a later successful poll:
+ *  the page is live again and the failure is no longer true. */
+const loadError = ref("");
+/** An action the reader took failed.  Kept apart from `loadError` because the
+ *  1.5 s poll used to clear it a moment after it appeared — a failed send read
+ *  as a blink rather than a reason.  Only the next action that succeeds (or
+ *  starts) replaces it; a poll never does. */
+const actionError = ref("");
 const attachmentError = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -226,6 +233,7 @@ async function sendPhoneConversation() {
   const text = raw.trim();
   if (!text || phoneSending.value) return;
   phoneSending.value = true;
+  actionError.value = "";
   try {
     await bridge.phoneChatSend(text);
     if (selectedId.value === PHONE_CHAT_ID && phoneDraft.value === raw) phoneDraft.value = "";
@@ -235,7 +243,7 @@ async function sendPhoneConversation() {
     await loadPhoneChat();
     await scrollToEnd();
   } catch (reason: any) {
-    error.value = reason?.message || t("无法发送消息");
+    actionError.value = reason?.message || t("无法发送消息");
   } finally { phoneSending.value = false; }
 }
 
@@ -332,7 +340,12 @@ function filePercent(entry: ChatEntry) {
   const fraction = Math.max(0, Math.min(1, Number(entry.fraction) || 0));
   return `${Math.round(fraction * 100)}%`;
 }
+/** How many refreshes have started.  A poll and a click can overlap, and the
+ *  older, slower answer must not write its stale snapshot over the newer one —
+ *  or drop a `selectedId` the newer answer still lists. */
+let refreshRun = 0;
 async function refresh(): Promise<boolean> {
+  const mine = ++refreshRun;
   let ok = true;
   try {
     const companionCall = typeof bridge.companionStatus === "function"
@@ -341,6 +354,9 @@ async function refresh(): Promise<boolean> {
     const [deviceResult, result, remote, companion] = await Promise.all([
       bridge.chatDevices(), bridge.chatSessions(), bridge.companionRemoteStatus(), companionCall,
     ]);
+    // A newer refresh (the poll's next tick, or the reader's click) has already
+    // taken over: this answer describes an older moment and must write nothing.
+    if (mine !== refreshRun) return false;
     devices.value = deviceResult.devices || [];
     sessions.value = result.sessions || [];
     muted.value = result.muted || [];
@@ -360,20 +376,29 @@ async function refresh(): Promise<boolean> {
     companionRunning.value = !!companion?.running;
     if (!phoneChatAvailable.value && selectedId.value === PHONE_CHAT_ID) selectedId.value = "";
     await loadPhoneChat(true);
+    if (mine !== refreshRun) return false;
     // A conversation opened by this read has just been read; the line below
     // would ask for the same page a second time, on the one poll the page is
     // least likely to have anything cached for — the cold start.
     const opened = !selectedId.value && sessions.value.length > 0 && !suppressAutoOpen;
     if (opened && !(await select(sessions.value[0]))) ok = false;
+    if (mine !== refreshRun) return false;
     if (selectedId.value === PHONE_CHAT_ID) {
-      if (ok) error.value = "";
+      if (ok) loadError.value = "";
       return ok;
     }
     if (selectedId.value && !opened && !(await load(selectedId.value))) ok = false;
-    if (ok) error.value = "";
+    if (mine !== refreshRun) return false;
+    // Only the load failure is the poll's to clear.  An action's error stays
+    // until another action replaces it: the tick that follows a failed send is
+    // not evidence that the send worked.
+    if (ok) loadError.value = "";
     return ok;
-  } catch (reason: any) { error.value = reason?.message || t("无法读取聊天会话"); return false; }
-  finally { initialLoading.value = false; }
+  } catch (reason: any) {
+    if (mine === refreshRun) loadError.value = reason?.message || t("无法读取聊天会话");
+    return false;
+  }
+  finally { if (mine === refreshRun) initialLoading.value = false; }
 }
 /** The refresh button, which says what it found.
  *
@@ -389,6 +414,7 @@ async function refreshNow() {
 }
 async function toggleMute(session: ChatSession) {
   const next = !muted.value.includes(session.peer_id);
+  actionError.value = "";
   try {
     const result = await bridge.setChatMuted(session.peer_id, next);
     muted.value = result.muted || muted.value;
@@ -396,7 +422,7 @@ async function toggleMute(session: ChatSession) {
     // where the legacy panel reported it in words, and a click on a menu entry
     // that only flips a distant icon reads as having done nothing.
     announce(next ? t("已静音此设备的消息通知") : t("已恢复此设备的消息通知"));
-  } catch (reason: any) { error.value = reason?.message || t("设置静音失败"); }
+  } catch (reason: any) { actionError.value = reason?.message || t("设置静音失败"); }
 }
 /** The right-click menu on a conversation, in the legacy menu's own order.
  *
@@ -494,12 +520,13 @@ async function confirmDeleteMessage() {
   deleteMessageDialog.value?.close();
   if (!entry || !id) return;
   busy.value = true;
+  actionError.value = "";
   try {
     const result = await bridge.deleteChatMessage(id, entry.entry_id);
     if (!result.ok) throw new Error(t("这条消息没有删除"));
     await load(id);
   } catch (reason: any) {
-    error.value = reason?.message || t("删除消息失败");
+    actionError.value = reason?.message || t("删除消息失败");
   } finally { busy.value = false; }
 }
 
@@ -555,7 +582,13 @@ async function load(id: string): Promise<boolean> {
     hasEarlier.value = all.length > limit;
     return true;
   }
-  catch (reason: any) { error.value = reason?.message || t("无法读取聊天消息"); return false; }
+  catch (reason: any) {
+    // A transcript read that failed is the page's own data, not an action's:
+    // the next successful poll may clear it.  Only the newest read may write
+    // it, so a slow older page cannot report a failure the newer one disproved.
+    if (mine === loadRun) loadError.value = reason?.message || t("无法读取聊天消息");
+    return false;
+  }
 }
 /** Whether a stretch is being fetched right now.
  *
@@ -766,6 +799,7 @@ async function markRead(session: ChatSession) {
 }
 async function invite(session: ChatSession) {
   busy.value = true;
+  actionError.value = "";
   try {
     const result = await bridge.inviteChat(session.peer_id, session.peer_name);
     // A session id means the link was already up and the conversation is open;
@@ -779,12 +813,13 @@ async function invite(session: ChatSession) {
     else announce(t("正在连接对方，连接上以后会话会出现在列表里。"));
     await refresh();
   }
-  catch (reason: any) { error.value = reason?.message || t("发送邀请失败"); }
+  catch (reason: any) { actionError.value = reason?.message || t("发送邀请失败"); }
   finally { busy.value = false; }
 }
 /** Answer an invitation this user was asked to decide on. */
 async function answer(session: ChatSession, accepted: boolean) {
   busy.value = true;
+  actionError.value = "";
   try {
     const result = await (accepted ? bridge.acceptChatInvite(session.session_id) : bridge.declineChatInvite(session.session_id));
     if (!result.ok) throw new Error(t("操作未完成"));
@@ -792,7 +827,7 @@ async function answer(session: ChatSession, accepted: boolean) {
     // buttons is answered too — whichever surface the reader reached for.
     emit("answered", session.session_id);
     await refresh();
-  } catch (reason: any) { error.value = reason?.message || t("处理邀请失败"); }
+  } catch (reason: any) { actionError.value = reason?.message || t("处理邀请失败"); }
   finally { busy.value = false; }
 }
 async function send() {
@@ -801,6 +836,7 @@ async function send() {
   const value = raw.trim();
   if (!session || session.status !== "active" || !value || busy.value) return;
   busy.value = true;
+  actionError.value = "";
   try {
     if (!(await bridge.sendChatText(session.session_id, value)).ok) throw new Error(t("消息未送达"));
     // A reader who had scrolled back through the conversation before typing
@@ -813,24 +849,26 @@ async function send() {
     // and the route the message took, so asking for the transcript here as
     // well was the same page fetched twice on every message sent.
     await refresh();
-  } catch (reason: any) { error.value = reason?.message || t("发送消息失败"); }
+  } catch (reason: any) { actionError.value = reason?.message || t("发送消息失败"); }
   finally { busy.value = false; }
 }
 async function resend(entry: ChatEntry) {
   if (!selected.value || busy.value) return;
   busy.value = true;
+  actionError.value = "";
   try { await bridge.resendChatText(selected.value.session_id, entry.entry_id); await load(selected.value.session_id); }
-  catch (reason: any) { error.value = reason?.message || t("重发消息失败"); }
+  catch (reason: any) { actionError.value = reason?.message || t("重发消息失败"); }
   finally { busy.value = false; }
 }
 async function fileAction(entry: ChatEntry, action: "accept" | "decline" | "cancel") {
   if (!selected.value || busy.value) return;
   busy.value = true;
+  actionError.value = "";
   try {
     const result = await bridge.chatFileAction(action, selected.value.session_id, entry.transfer_id);
     if (!result.ok) throw new Error(t("附件操作未完成"));
     await load(selected.value.session_id);
-  } catch (reason: any) { error.value = reason?.message || t("附件操作失败"); }
+  } catch (reason: any) { actionError.value = reason?.message || t("附件操作失败"); }
   finally { busy.value = false; }
 }
 async function openFile(entry: ChatEntry) {
@@ -883,6 +921,7 @@ async function close(session: ChatSession) {
     return;
   }
   busy.value = true;
+  actionError.value = "";
   try {
     // The conversation is over, so what was being written to it is too: a
     // draft kept for a closed session would still be there if the peer is
@@ -904,7 +943,7 @@ async function close(session: ChatSession) {
     if (selectedId.value === session.session_id) selectedId.value = "";
     suppressAutoOpen = true;
   }
-  catch (reason: any) { error.value = reason?.message || t("关闭会话失败"); }
+  catch (reason: any) { actionError.value = reason?.message || t("关闭会话失败"); }
   finally { busy.value = false; }
 }
 function dismissPhoneConversation() {
@@ -957,8 +996,9 @@ async function sendFile() {
   const path = await bridge.chooseFile();
   if (!session || !path) return;
   busy.value = true;
+  actionError.value = "";
   try { following = true; await bridge.sendChatFile(session.session_id, path); await load(session.session_id); }
-  catch (reason: any) { error.value = attachmentFailure(reason); }
+  catch (reason: any) { actionError.value = attachmentFailure(reason); }
   finally { busy.value = false; }
 }
 
@@ -1176,7 +1216,8 @@ onUnmounted(() => {
 
 <template>
   <section class="chat-view">
-    <p v-if="error" class="error-band" role="alert">{{ error }}</p>
+    <p v-if="loadError" class="error-band" role="alert">{{ loadError }}</p>
+    <p v-if="actionError" class="error-band" role="alert">{{ actionError }}</p>
     <p v-if="attachmentError" class="error-band" role="alert">{{ attachmentError }}</p>
 
     <!-- The conversations are what this page is for, so they come first; the

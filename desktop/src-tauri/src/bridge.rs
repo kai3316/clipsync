@@ -282,29 +282,6 @@ fn chat_notification(value: &Value) -> bool {
     value["type"] == "event" && value["name"] == "chat.notify"
 }
 
-/// Whether a sidecar frame is an update that may be installed without a click.
-///
-/// `phase == "ready"` says the archive is on disk and staged. What else has to
-/// hold is a *release-issued signature*: either the sidecar checked the bytes
-/// against the published release digest (`verified == "release"`), or the peer
-/// transfer carried the release's minisign signature and the host verifies it
-/// against the embedded public key before running anything
-/// (`verified == "peer_verified"` with a non-empty `signature`). A peer blob
-/// with no signature, a digest-only `peer_verified` from an old sender, and a
-/// state from an older sidecar (no `verified` field) are all held back. The
-/// card's `update_install_ready` command reaches the same checked body for a
-/// manual attempt.
-fn staged_update(value: &Value) -> bool {
-    if value["type"] != "event" || value["name"] != "update.state" {
-        return false;
-    }
-    let state = &value["data"]["state"];
-    let signed = state["verified"] == "release"
-        || (state["verified"] == "peer_verified"
-            && state["signature"].as_str().is_some_and(|value| !value.is_empty()));
-    state["phase"] == "ready" && signed
-}
-
 pub struct Bridge {
     input: AsyncMutex<ChildStdin>,
     child: AsyncMutex<Child>,
@@ -717,28 +694,18 @@ impl Bridge {
                     });
                     return Ok(());
                 }
-                if staged_update(&value) {
-                    // The last step, and the one that used to be missing: the
-                    // archive is checked and staged by the sidecar, and then
-                    // installed without a click.  The reader here may have asked
-                    // for nothing at all — the automatic check runs on its own,
-                    // and a peer's blob arrives because somebody else clicked —
-                    // so waiting for a click would leave the machine on the old
-                    // build with the new one already on disk.
-                    //
-                    // Spawned rather than awaited, for the reason the restart
-                    // above gives: this runs on the stdout reader, and an
-                    // install that stops the sidecar must not be started from
-                    // inside the task that reads it.  A refusal is not fatal —
-                    // the card still draws the ready archive with its own
-                    // button, which is how the reader finishes by hand, and it
-                    // is the only way on a platform with no silent installer.
-                    let bridge = self.clone();
-                    let handle = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = crate::install_staged_update(&handle, &bridge).await;
-                    });
-                }
+                // A ready archive is announced, never installed from this
+                // reader.  `phase == "ready"` only says the sidecar checked and
+                // staged the bytes; whether this machine restarts into a new
+                // build is the reader's decision, and the window makes it by
+                // calling `update_install_ready` (see `main.rs`).  That holds
+                // for every source — the automatic check, a download the reader
+                // started, and a blob a paired device sent: another device on
+                // the LAN must not be able to restart this one, and a copy in
+                // progress must not be interrupted by an update nobody agreed
+                // to.  The forwarded frame carries the whole ready state
+                // (`phase`, `version`, `path`, `source`, `verified`, ...), which
+                // is what the card draws its install button from.
                 let _ = app.emit_to("main", "sidecar:event", value.clone());
                 // The quick-paste overlay is a second window of this app and
                 // gets its own copy of the few events its transfer progress
@@ -1360,42 +1327,44 @@ mod tests {
         assert_eq!(&bytes, b"first\nsecond\n");
     }
 
-    /// Only a ready archive with a release-issued signature auto-installs.
+    /// A ready update is installed only when the reader clicks, never from the
+    /// event reader.
     ///
-    /// That is either the published digest the sidecar checked (`release`), or
-    /// a peer transfer that carried the release's minisign signature, which the
-    /// host verifies before running anything (`peer_verified` + `signature`).
-    /// A digest-only `peer_verified` is what this gate was fixed for: a LAN
-    /// peer's own sha256 is not the publisher's signature, and spawning the
-    /// installer for it handed arbitrary code execution to any device that
-    /// could connect.  An older sidecar sends no `verified` field, which is not
-    /// an upgrade to trust either.
+    /// The bridge used to spawn `install_staged_update` for a ready archive
+    /// whose `verified` was `release` or `peer_verified` with a signature, and
+    /// that included a blob a paired device sent.  Consent now decides: the
+    /// reader task forwards `update.state` and nothing else, and the window's
+    /// `update_install_ready` command is the only caller of the checked install
+    /// body.  The signature/version/rejection checks themselves are unchanged
+    /// and still run inside `install_staged_update` on every manual attempt.
+    ///
+    /// There is no longer a decision helper to assert on, so this pins the
+    /// property where it lives: this file must not name the install entry point
+    /// (or resurrect the old `staged_update` gate), and `main.rs` must keep
+    /// exactly one call site — the command the card's button reaches.
     #[test]
-    fn only_a_signed_staged_update_is_installed_unprompted() {
-        let event = |state: Value| {
-            json!({"type": "event", "name": "update.state", "data": {"state": state}})
-        };
+    fn the_event_reader_never_installs_a_ready_update() {
+        let bridge_source = include_str!("bridge.rs");
+        // Everything before the test module is the code that actually runs.
+        let production = bridge_source
+            .split("mod tests")
+            .next()
+            .expect("bridge.rs has a test module");
+        assert!(
+            !production.contains("install_staged_update"),
+            "bridge.rs must not install a ready update from the event reader"
+        );
+        assert!(
+            !production.contains("staged_update("),
+            "the removed auto-install gate must not come back"
+        );
 
-        assert!(staged_update(&event(
-            json!({"phase": "ready", "verified": "release"})
-        )));
-        assert!(staged_update(&event(
-            json!({"phase": "ready", "verified": "peer_verified", "signature": "sig"})
-        )));
-        assert!(!staged_update(&event(
-            json!({"phase": "ready", "verified": "peer_verified", "signature": ""})
-        )));
-        assert!(!staged_update(&event(
-            json!({"phase": "ready", "verified": "peer_verified"})
-        )));
-        assert!(!staged_update(&event(json!({"phase": "ready"}))));
-        assert!(!staged_update(&event(
-            json!({"phase": "downloading", "verified": "release"})
-        )));
-        assert!(!staged_update(&json!({
-            "type": "response",
-            "name": "update.state",
-            "data": {"state": {"phase": "ready", "verified": "release"}}
-        })));
+        let main_source = include_str!("main.rs");
+        assert!(main_source.contains("async fn update_install_ready("));
+        assert_eq!(
+            main_source.matches("install_staged_update(&").count(),
+            1,
+            "only update_install_ready may call install_staged_update"
+        );
     }
 }

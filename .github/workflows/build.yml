@@ -52,11 +52,22 @@ jobs:
         # client's update check fails silently from then on -- nothing on the
         # release page shows it.  This job runs first, so a mismatch now stops
         # the release before it is even created rather than after four builds.
+        env:
+          # Never interpolate `github.ref_name` straight into the shell: a tag
+          # is attacker-controlled text to bash.  It reaches this script as a
+          # quoted environment variable and has to match the release shape
+          # before it is used anywhere else.
+          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Refusing release tag '$TAG': expected vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
           # github.ref_name is the tag that triggered this run (guaranteed on a
           # tag push); equivalent to `git describe --tags --exact-match HEAD`.
-          ACTUAL="${{ github.ref_name }}"
+          ACTUAL="$TAG"
           EXPECTED="v$(python -c 'from internal.version import __version__; print(__version__)')"
           echo "Expected version tag: $EXPECTED"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -67,8 +78,9 @@ jobs:
       - name: Create the release if it is missing
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
+          set -euo pipefail
           # --repo is not optional here: without a checkout there is no .git in
           # the workspace, and gh resolves the repository from the working
           # directory -- it fails with "fatal: not a git repository" otherwise.
@@ -117,8 +129,9 @@ jobs:
         # must not be able to hide a release the previous application installs.
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.ref_name }}"
+          set -euo pipefail
           REPO="$GITHUB_REPOSITORY"
           has_manifest() {
             gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' \

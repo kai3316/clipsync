@@ -1075,6 +1075,56 @@ describe("on-demand paste of a remote file", () => {
     } finally { wrapper.unmount(); }
   });
 
+  it("finishes a fast fetch whose ready event lands while prepare is still in flight", async () => {
+    // Same race as the main window's bar: the overlay registers its listener
+    // before the request leaves, so a small file's terminal event is buffered
+    // and replayed once prepare answers instead of leaving the panel on its
+    // progress phase until the stall timer.
+    let releasePrepare!: (value: { requested: boolean }) => void;
+    vi.mocked(bridge.preparePasteEntry).mockReset().mockImplementation(
+      () => new Promise((resolve) => { releasePrepare = resolve; }));
+    const wrapper = await mountOverlay([remoteFile()]);
+    try {
+      await press("Enter");
+      expect(sidecarHandler).toBeTypeOf("function");
+      sidecarHandler?.({
+        type: "event", name: "clip_files.paste_ready", session_id: "s",
+        data: { entry_id: "file-1", paths: ["C:/files/report.pdf"] },
+      });
+      await flushPromises();
+      releasePrepare({ requested: true });
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.quickPasteChoose).toHaveBeenCalledWith("file-1", false);
+      expect(wrapper.find(".quick-paste-transfer").exists()).toBe(false);
+    } finally { wrapper.unmount(); }
+  });
+
+  it("shows a failed transfer row's reason when the terminal event is lost", async () => {
+    vi.mocked(bridge.transfers).mockResolvedValue(transfersPage([{
+      id: "t1", filename: "report.pdf", size: 2048, direction: "down",
+      status: "running", progress: 40, speed: 1024, eta: "", paste_entry: "file-1",
+    }]));
+    const wrapper = await mountOverlay([remoteFile()]);
+    try {
+      await press("Enter");
+      expect(wrapper.find(".quick-paste-transfer").exists()).toBe(true);
+      // The row moved to history and lost its paste_entry; paste_failed never came.
+      vi.mocked(bridge.transfers).mockResolvedValue({
+        active: [],
+        history: [{
+          id: "t1", filename: "report.pdf", size: 2048, direction: "down",
+          status: "failed", reason: "error_disk", progress: 40, speed: 0, eta: "", paste_entry: "",
+        }],
+        speed_test: {},
+      } as any);
+      await vi.advanceTimersByTimeAsync(400);
+      await flushPromises();
+      expect(wrapper.get('[role="alert"]').text()).toBe("取回失败：error_disk");
+      expect(bridge.quickPasteChoose).not.toHaveBeenCalled();
+    } finally { wrapper.unmount(); }
+  });
+
   it("keeps a failed fetch on screen with a reason and a way to retry", async () => {
     const wrapper = await mountOverlay([remoteFile()]);
     try {

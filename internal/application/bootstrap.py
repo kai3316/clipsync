@@ -1810,11 +1810,21 @@ class SidecarApplication:
     def update_ai_profiles(self, tools, custom_paths):
         from internal.config.config import config_lock
         from internal.sync import ai_profiles
+        from internal.web.api.security import normalize_ai_custom_paths
 
         if self.identity is None:
             raise ApplicationError("APP_LOCKED", "Unlock ClipSync to change AI profiles")
         normalized_tools = ai_profiles.validate_tool_keys(tools)
-        normalized_paths = ai_profiles.validate_custom_paths(custom_paths)
+        # The RPC `ai.profiles.update` is the desktop's save path for custom
+        # watch roots, and it is the only remaining writer now that the
+        # unbound `/api/aiconfig/*` REST surface is gone.  Save-time validation
+        # belongs here (not only in the HTTP settings route): a custom root of
+        # `~`, `~/.ssh` or `/etc` would be collected, hashed and served to
+        # paired peers.  Built-in profile dotdirs are unaffected — they never
+        # travel through `custom_paths`.
+        normalized_paths, path_error = normalize_ai_custom_paths(custom_paths)
+        if path_error:
+            raise ApplicationError("VALIDATION_ERROR", f"Invalid custom path: {path_error}")
         manager = getattr(self.runtime, "ai_config", None) if self.runtime else None
         with config_lock:
             previous_tools = self.config.ai_config_tools
@@ -1869,6 +1879,34 @@ class SidecarApplication:
             raise ApplicationError("AICONFIG_UNAVAILABLE", "AI config is unavailable")
         if action == "listing":
             return manager.local_listing()
+        if action == "open":
+            # Defence in depth on the one `ai.local` action that hands a path to
+            # the OS default handler: a watched config root must never turn
+            # into "launch this program".  The same web-open policy the HTTP
+            # file route uses (no executables, scripts, macro documents or
+            # executable headers) is applied to the resolved regular file;
+            # directories stay openable (they are the folder rows of the
+            # panel) and symlinks are refused outright.
+            target = None
+            resolve = getattr(manager, "_land_target", None)
+            if callable(resolve):
+                try:
+                    target, _reason = resolve(
+                        params["tool"], params["rel_path"], root_id=params.get("root") or None
+                    )
+                except Exception:
+                    target = None
+            if target is not None:
+                from internal.web.api.security import web_open_refusal
+
+                try:
+                    openable_dir = target.is_dir() and not target.is_symlink()
+                except OSError:
+                    openable_dir = False
+                if not openable_dir:
+                    refusal = web_open_refusal(str(target))
+                    if refusal:
+                        return {"ok": False, "error": refusal}
         method = {
             "read": "local_read",
             "save": "local_save",

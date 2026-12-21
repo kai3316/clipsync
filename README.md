@@ -26,6 +26,10 @@
 
 ---
 
+> **最终版 1.4.6 · 已停止维护（2026-12-21）**
+>
+> 1.4.6 是 ClipSync 的最后一个版本，2026-12-21 起项目停止维护：**不再提供新功能、兼容性更新或安全更新**。漏洞报告在 2026-12-21 之后不再承诺响应或修复；欢迎在 [Issues](https://github.com/kai3316/clipsync/issues) 留下复现步骤供其他使用者参考。现有 1.4.6 安装包、更新清单与源码按现状保留，GitHub Releases 与 Cloudflare R2 镜像均为 best-effort、不承诺长期可用或 SLA；若 `kai3316.dpdns.org` / `dl.kai3316.dpdns.org` 域名或 R2 失效，请以 [GitHub Releases](https://github.com/kai3316/clipsync/releases) 为准。已安装的版本可继续离线、局域网和互联网同步使用。赞助入口仅保留为感谢与历史支持，不再对应持续维护或后续更新。详见[最终维护说明](docs/FINAL-MAINTENANCE.md)。
+
 ## 这是什么
 
 ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另一边直接粘贴。文字、图片、链接和文件都可以。
@@ -62,18 +66,34 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 下载
 
-到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载对应系统的安装包：
+到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.6（最终版）对应系统的安装包：
 
 | 系统 | 安装包 |
 |---|---|
-| Windows 10 / 11（64 位） | `ClipSync_<版本>_x64-setup.exe` |
-| macOS 12+（Apple 芯片） | `ClipSync_<版本>_aarch64.dmg` |
-| macOS 12+（Intel 芯片） | `ClipSync_<版本>_x64.dmg` |
-| Linux（x86_64） | `ClipSync_<版本>_amd64.deb` 或 `.AppImage` |
-| Linux（ARM64） | `ClipSync_<版本>_arm64.deb` 或 `.AppImage` |
+| Windows 10 / 11（64 位） | `ClipSync_1.4.6_x64-setup.exe` |
+| macOS 12+（Apple 芯片） | `ClipSync_1.4.6_aarch64.dmg` |
+| macOS 12+（Intel 芯片） | `ClipSync_1.4.6_x64.dmg` |
+| Linux（x86_64） | `ClipSync_1.4.6_amd64.deb` 或 `.AppImage` |
+| Linux（ARM64，尽力构建） | `ClipSync_1.4.6_arm64.deb` 或 `ClipSync_1.4.6_aarch64.AppImage` |
 
-下载安装后打开就能用。macOS 第一次打开如果提示无法验证，在 Finder 里右键点击 ClipSync，选择「打开」即可。
-也可以从 Cloudflare 镜像下载：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+下载安装后打开就能用。**macOS 最低支持 macOS 12（Monterey）**，Apple 芯片与 Intel 对应上表两个安装包。应用只做了 ad-hoc 签名、未使用 Developer ID，也未经 Apple 公证，所以首次启动会被 Gatekeeper 拦下：
+
+- **macOS 15（Sequoia）及更新**：双击后若提示无法验证，打开「系统设置 → 隐私与安全性 → 安全性」，点「仍要打开」并输入密码确认；macOS 15 已移除 Finder 右键「打开」的绕过方式。
+- **macOS 12–14**：在 Finder 里右键点击 ClipSync，选择「打开」，再确认一次。
+- 如果仍提示「已损坏」或无法打开，在终端执行 `xattr -dr com.apple.quarantine /Applications/ClipSync.app`，然后重新打开。
+- 首次启动会请求「本地网络」权限（用于发现并连接附近设备），请选择允许。
+
+**Windows** 安装包没有 Authenticode 代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。下载后建议核对 SHA-256，与 Release 说明中公布的值比对（不一致就不要运行）：
+
+```powershell
+Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256
+# 或
+certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
+```
+
+**Linux**：`.deb` 依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.1-0`、`libgtk-3-0`、`xclip`，并推荐（Recommends）安装 `wl-clipboard`（apt 默认会安装）；使用 AppImage 时请自行确保已安装 `xclip`（X11）或 `wl-clipboard`（Wayland）。
+
+也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.6 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## 第一次使用
 
@@ -140,7 +160,11 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 更新
 
-桌面版会在「设置 → 软件更新」里检查新版本，提示后由你决定是否安装。同一局域网里另一台电脑已经升级时，也可以直接从它那里更新。
+桌面版会在「设置 → 软件更新」里检查更新（查询 GitHub Releases）。下载/安装更新时，内置 updater 先读取 GitHub Releases 的 `latest.json`，读不到时再回退到 Cloudflare R2 镜像（`dl.kai3316.dpdns.org`）；同一局域网里另一台电脑已经升级时，也可以从它那里取更新（对端来源同样要经过发布签名校验）。
+
+**任何来源的更新都不会在后台自动安装，安装只会在你点击之后发生**：点「下载并安装」表示你同意由这次点击触发下载、校验并直接安装重启；如果更新已经进入「已就绪」状态（例如来自同一局域网对端设备的更新，或先点「下载更新」完成下载），应用只会提示「新版本已就绪」，必须由你在本机再点「立即安装」才会安装并重启——来自对端的更新永远不会自动安装。在 macOS / Linux 上，如果就绪的是 `.dmg`、`.deb` 或 AppImage，应用会打开所在文件夹，由你手动完成替换。
+
+1.4.6 是最后一个版本，之后不会再有新版本，更新检查不会找到更新。更新清单与 R2 镜像的保留安排见[最终维护说明](docs/FINAL-MAINTENANCE.md)。
 
 ## 常见问题
 
@@ -196,12 +220,17 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 <details>
 <summary>macOS 提示应用无法验证，怎么办？</summary>
-<p>在 Finder 里右键点击 ClipSync，选择「打开」，再确认一次。如果仍提示已损坏，可在终端执行：<code>xattr -dr com.apple.quarantine /Applications/ClipSync.app</code>，然后重新打开。</p>
+<p>ClipSync 只做了 ad-hoc 签名、未经 Apple 公证，首次启动会被 Gatekeeper 拦下。<b>macOS 15（Sequoia）及更新</b>：打开「系统设置 → 隐私与安全性 → 安全性」，在「已阻止使用 ClipSync」旁点「仍要打开」，输入密码后再点「仍要打开」；macOS 15 已移除 Finder 右键「打开」的绕过方式。<b>macOS 12–14</b>：在 Finder 里右键点击 ClipSync，选择「打开」，再确认一次。如果仍提示已损坏，可在终端执行：<code>xattr -dr com.apple.quarantine /Applications/ClipSync.app</code>，然后重新打开。系统要求 macOS 12（Monterey）及以上。</p>
 </details>
 
 <details>
 <summary>Linux 上剪贴板不工作？</summary>
-<p>X11 需要 <code>xclip</code>，Wayland 需要 <code>wl-clipboard</code>。使用 <code>.deb</code> 安装时通常会自动处理；使用 <code>.AppImage</code> 时可以手动安装其中一个。</p>
+<p>X11 会话需要 <code>xclip</code>，Wayland 会话需要 <code>wl-clipboard</code>。使用 <code>.deb</code> 安装时：Depends 会自动装好 <code>xclip</code>，Recommends 会装 <code>wl-clipboard</code>；如果 apt 被配置为不安装 Recommends，或在 Wayland 下仍无法读写剪贴板，请执行 <code>sudo apt install wl-clipboard</code>。使用 <code>.AppImage</code> 时两者都不会自动安装，请按会话类型自行安装。</p>
+</details>
+
+<details>
+<summary>Windows 提示「已保护你的电脑」，或者怎么核对安装包？</summary>
+<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
 </details>
 
 <details>
@@ -211,15 +240,16 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 反馈与支持
 
-- [Releases](https://github.com/kai3316/clipsync/releases)：版本更新和安装包
-- [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈
-- [官网](https://kai3316.dpdns.org/)：功能介绍和界面截图
-- [下载](https://kai3316.dpdns.org/#download)：Windows / macOS / Linux 安装包
-- [赞助](https://kai3316.dpdns.org/sponsor/)：支持项目继续维护
+- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.6 最终版安装包和更新清单（权威下载源）
+- [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈；安全漏洞报告截止 2026-12-21，此后不再承诺响应或修复，欢迎留下复现步骤供其他使用者参考
+- [最终维护说明](docs/FINAL-MAINTENANCE.md)：停止维护状态、更新通道、R2/域名与下载保留安排、漏洞报告截止
+- [官网](https://kai3316.dpdns.org/)：功能介绍和界面截图（域名若失效请以 GitHub 为准）
+- [下载](https://kai3316.dpdns.org/#download)：Windows / macOS / Linux 安装包（Cloudflare R2 镜像）
+- [赞助](https://kai3316.dpdns.org/sponsor/)：项目已停止维护；赞助入口仅保留为感谢与历史支持，不再对应持续维护承诺
 
 ## 开发者
 
-想从源码运行或参与开发，可以查看仓库里的 `scripts/build-tauri.ps1`、`Start-ClipSync.bat` 和 `.github/workflows/`。普通使用不需要这些。
+想从源码运行，可以查看仓库里的 `scripts/build-tauri.ps1`、`Start-ClipSync.bat`、`scripts/tauri.mjs` 和 `.github/workflows/`（跨平台发布步骤以 `.github/workflows/desktop.yml` 为准）。普通使用不需要这些。项目已停止维护，源码按现状保留，不再接受功能更新或兼容性适配。
 
 ## 许可
 

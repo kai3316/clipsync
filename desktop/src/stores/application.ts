@@ -126,7 +126,13 @@ export function createApplicationStore() {
     // answers with how many requests the peer accepted; the files arrive
     // afterwards, one event each, so this is the only way a page can say how a
     // pull is going rather than that it was sent.
-    aiFileEvent: null as { revision: number; data: Record<string, any> } | null,
+    //
+    // A queue rather than the last event only: several files can answer in the
+    // same tick, and a watcher that keeps only the newest would count one and
+    // drop the rest — the batch then waited at N-1/N forever.  `revision` is
+    // monotonic so a reader can consume every entry it has not seen yet even
+    // after the oldest are trimmed (see `AI_FILE_EVENT_CAP`).
+    aiFileEvents: [] as Array<{ revision: number; data: Record<string, any> }>,
     // A pairing code finally answering.  The handshake is two frames across two
     // machines, so the half that arrives here is the *other* machine's, minutes
     // or seconds after the code was submitted and long after the call that
@@ -232,6 +238,15 @@ export function createApplicationStore() {
   let requestSequence = 0;
   let statusSequence = 0;
   let noticeSequence = 0;
+  /** How many pulled-file events the window remembers.  Enough for any batch
+   *  the sidecar accepts (MAX_ENTRIES), small enough to stay a few KB. */
+  const AI_FILE_EVENT_CAP = 256;
+  /** When each peer's queued toast was last shown, so a run of messages queued
+   *  for the same offline device is one sentence rather than one per message.
+   *  The ledger re-broadcasts `queued` on every retry, and a copy that is
+   *  followed by another copy would otherwise stack identical toasts. */
+  const queuedNoticeAt: Record<string, number> = {};
+  const QUEUED_NOTICE_INTERVAL_MS = 10_000;
   const noticeTimers = new Map<number, ReturnType<typeof setTimeout>>();
   /** When each timed notice's countdown last started, so hovering can stop it.
    *
@@ -577,6 +592,27 @@ export function createApplicationStore() {
     const device = String(deviceId || "");
     if (device) removalNotices.delete(device);
   }
+  /** Whether a notice is an unanswered question rather than a report.
+   *
+   * `ACTION_NOTICES` are the questions whose buttons live on another surface;
+   * a notice carrying its own actions is a question by construction.  Neither
+   * may be evicted by a flood of news toasts: the reader can always dismiss a
+   * report, but a pairing request or a chat invitation that silently vanished
+   * is a question they were never asked. */
+  function isActionNotice(notice: Notice): boolean {
+    return !!notice.actions?.length || ACTION_NOTICES.has(notice.title);
+  }
+  /** Keep the stack at five by evicting the oldest report; never an action
+   *  notice, and never the notice that was just added.  When every card is a
+   *  question the stack is allowed to exceed five rather than drop one. */
+  function trimNotices(protectId?: number) {
+    while (state.notices.length > 5) {
+      const victim = state.notices.find((notice) =>
+        notice.id !== protectId && !isActionNotice(notice));
+      if (!victim) break;
+      dismissNotice(victim.id);
+    }
+  }
   function pushNotice(name: string, data: Record<string, unknown>, actions: NoticeAction[] = []) {
     const id = ++noticeSequence;
     state.notices.push({
@@ -599,7 +635,7 @@ export function createApplicationStore() {
         inviteNotices.set(session, id);
       }
     }
-    if (state.notices.length > 5) dismissNotice(state.notices[0].id);
+    trimNotices(id);
     // The requests are questions, not reports: they stay until answered or
     // closed, because a question that times out in six seconds has one possible
     // answer — the one the reader never gave.  Everything else is a report about
@@ -702,7 +738,7 @@ export function createApplicationStore() {
     }
     const id = ++noticeSequence;
     state.notices.push({ id, title: key, message });
-    if (state.notices.length > 5) dismissNotice(state.notices[0].id);
+    trimNotices(id);
     armNotice(id, ms);
     return id;
   }
@@ -1106,7 +1142,14 @@ export function createApplicationStore() {
           // from the inventory above: the inventory says what the peer has, and
           // this says what has actually arrived.
           if (event.name === "aiconfig.file" && data.type === "aiconfig_file") {
-            state.aiFileEvent = { revision: (state.aiFileEvent?.revision || 0) + 1, data };
+            // Every landing gets its own entry: a batch can land several files
+            // in one tick, and the page has to count all of them (not just the
+            // newest, which is all the old single-slot mirror could hold).
+            const revision = (state.aiFileEvents[state.aiFileEvents.length - 1]?.revision || 0) + 1;
+            state.aiFileEvents.push({ revision, data });
+            if (state.aiFileEvents.length > AI_FILE_EVENT_CAP) {
+              state.aiFileEvents.splice(0, state.aiFileEvents.length - AI_FILE_EVENT_CAP);
+            }
           }
           // The relay link itself: coming up, dropping, or failing.  Folded in
           // place, since the payload *is* the state — there is nothing to
@@ -1121,7 +1164,18 @@ export function createApplicationStore() {
           // the whole history list on every transition — a screenshot of a
           // large transfer's acks, for nothing.
           if (event.name === "relay.delivery.changed") {
-            delivery.apply(data, event.seq);
+            const applied = delivery.apply(data, event.seq);
+            // W1: the copy that started this was not lost — it is waiting for a
+            // peer that is away.  Said once per peer per short interval: the
+            // ledger repeats `queued` on every retry, and several messages
+            // queued back to back would otherwise stack identical cards.
+            if (applied && applied.status === "queued") {
+              const now = Date.now();
+              if (now - (queuedNoticeAt[applied.peerId] || 0) >= QUEUED_NOTICE_INTERVAL_MS) {
+                queuedNoticeAt[applied.peerId] = now;
+                toast("ui.delivery", t("对方离线/休眠中，已排队，上线后自动补发"));
+              }
+            }
             return;
           }
           // The LAN switches, folded in place: the event *is* the state, so
@@ -1469,9 +1523,14 @@ export function createApplicationStore() {
             },
           ],
         });
-        if (state.notices.length > 5) dismissNotice(state.notices[0].id);
-        // Long enough to copy a file name out of, unlike a passing event.
-        noticeTimers.set(id, setTimeout(() => dismissNotice(id), 60000));
+        // Same trimming rule as every other notice: a report that arrives while
+        // questions are waiting may not push one of them off the stack.
+        trimNotices(id);
+        // Long enough to copy a file name out of, unlike a passing event — and
+        // armed through the shared countdown so hovering or focusing the card
+        // pauses it like any other notice (it used to be a bare setTimeout in
+        // `noticeTimers`, which `pauseNotice` could not see).
+        armNotice(id, 60_000);
       }
       await refresh();
       return true;

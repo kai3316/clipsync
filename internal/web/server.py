@@ -188,7 +188,75 @@ def _sanitize_upload_filename(name: str) -> str:
     base = name.split(".")[0].upper()
     if base in _WINDOWS_RESERVED_NAMES:
         name = f"_{name}"
+    # Keep the final name inside the filesystem's per-component limit.  A
+    # phone can send a 4,000-character display name; ext4/APFS/NTFS cap one
+    # component at 255 bytes, so the publish step failed with a bare
+    # "could not save file" for a file that was otherwise perfectly fine.
+    # Truncation keeps the extension (so the Files list still knows what kind
+    # of file it is) and leaves room for the " (999)" duplicate suffix.
+    if len(name.encode("utf-8")) > _MAX_UPLOAD_NAME_BYTES:
+        stem, ext = os.path.splitext(name)
+        if len(ext.encode("utf-8")) > 24:
+            stem, ext = name, ""
+        budget = _MAX_UPLOAD_NAME_BYTES - len(ext.encode("utf-8"))
+        kept = ""
+        for char in stem:
+            if len((kept + char).encode("utf-8")) > budget:
+                break
+            kept += char
+        kept = kept.rstrip(" .-")
+        if not kept:
+            kept = "uploaded_file"
+        name = kept + ext
     return name
+
+
+#: Bytes allowed for one uploaded file name (component).  Well under the 255
+#: bytes ext4/APFS/NTFS allow for one path component, leaving room for the
+#: duplicate-name suffix the upload loop appends *and* for a deep receive
+#: directory inside Windows' classic 260-character MAX_PATH (a user-chosen
+#: folder can be long enough that even a 255-byte component would not fit).
+_MAX_UPLOAD_NAME_BYTES = 120
+
+
+def _publish_upload_file(temp_path: str, dest: str, data: bytes) -> None:
+    """Publish finished upload bytes at *dest* without clobbering an existing name.
+
+    A hard link is the preferred publication: it exposes the complete inode
+    atomically and fails with FileExistsError rather than replacing a name.
+    FAT32/exFAT/SMB shares and some cloud-sync folders do not support hard
+    links at all (``os.link`` answers EPERM/EOPNOTSUPP/…), which used to make
+    every phone upload to those receive directories fail.  There the name is
+    reserved with ``O_CREAT | O_EXCL`` — still the kernel deciding who owns the
+    name, so concurrent uploads get FileExistsError and the caller's counter
+    tries the next candidate — and the already-fsynced bytes are written into
+    that reservation.  Any failure removes only the reservation this call just
+    created.
+    """
+    try:
+        os.link(temp_path, dest)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        logger.debug("os.link unavailable for %s (%s); using exclusive-create fallback", dest, exc)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(dest, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            fd = -1  # the file object owns the descriptor now
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(dest)
+        raise
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _canonical_request_path(path: str) -> str:
@@ -1796,6 +1864,18 @@ class WebServer:
                 host = (inner_self.client_address or ("", 0))[0]
                 return host in ("127.0.0.1", "::1")
 
+            def _is_loopback_client(inner_self) -> bool:  # noqa: N805
+                """Whether the TCP peer of this request is the loopback interface.
+
+                Used by the settings route to decide whether destructive
+                account/data actions are allowed.  Derived from the accepted
+                socket's peer address, never from a header: a LAN client or a
+                remote tunnel hop cannot claim to be local by naming
+                ``X-Forwarded-For`` or a loopback ``Host``.
+                """
+                host = (inner_self.client_address or ("", 0))[0]
+                return _is_loopback_host(str(host or ""))
+
             @staticmethod
             def _available_locales() -> set:
                 """Return the set of available locale codes, discovered from
@@ -2811,17 +2891,17 @@ class WebServer:
                             handle.flush()
                             os.fsync(handle.fileno())
 
-                        # A hard link publishes the complete inode atomically
-                        # and fails with EEXIST rather than replacing a name.
-                        # os.replace() would overwrite on POSIX; os.rename()
-                        # would overwrite there too.  The kernel therefore still
-                        # arbitrates duplicate names across concurrent uploads.
+                        # Publish without clobbering: a hard link where the
+                        # filesystem supports it, an O_EXCL reservation plus
+                        # copy where it does not (FAT/exFAT/SMB).  The kernel
+                        # still arbitrates duplicate names across concurrent
+                        # uploads in both paths.
                         counter = 0
                         while True:
                             candidate = safe_name if counter == 0 else f"{base} ({counter}){ext}"
                             dest = os.path.join(upload_target, candidate)
                             try:
-                                os.link(temp_path, dest)
+                                _publish_upload_file(temp_path, dest, fdata)
                                 break
                             except FileExistsError:
                                 counter += 1
@@ -2952,6 +3032,7 @@ class WebServer:
                         # None and /api/chat/mute answered 503 on every call.
                         get_chat_muted=get_chat_muted,
                         set_chat_muted=set_chat_muted,
+                        client_is_loopback=inner_self._is_loopback_client(),
                     )
                     inner_self.send_response(status)
                     inner_self.send_header("Content-Type", content_type)

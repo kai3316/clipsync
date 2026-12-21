@@ -511,6 +511,10 @@ class LanRuntime:
     # get an application-level probe and are replaced when it stays unanswered.
     LAN_HEARTBEAT_INTERVAL = 30.0
     LAN_HEARTBEAT_TIMEOUT = 10.0
+    # A peer that keeps flapping is replaced on every heartbeat round.  The
+    # replacement is transport behaviour to keep; the WARNING line for it is
+    # only news the first time, so repeats inside this window go to DEBUG.
+    LAN_HEARTBEAT_REPLACE_LOG_INTERVAL = 300.0
     # How many consecutive dial failures at a *remembered* address (saved by the
     # transport or persisted in config, not a fresh sighting) before it is
     # dropped as stale.  One failure must not do it: a sleeping peer with mDNS
@@ -680,6 +684,7 @@ class LanRuntime:
         self._last_relay_probe = time.monotonic()
         self._last_lan_heartbeat = time.monotonic()
         self._lan_heartbeats = {}
+        self._heartbeat_replaced_logged: dict[str, float] = {}
         self._deferred = {}
         self._ending_dial_at = {}
         self._snapshot = {"items": []}
@@ -1365,15 +1370,31 @@ class LanRuntime:
             send.lan_connected = True
             return send, chunk_size
         if connected:
-
-            def send(data, pid=pid):
-                delivered = self.transport.send_to_peer(pid, data)
-                send.lan_connected = bool(delivered)
-                return delivered
-
-            send.lan_connected = True
-            return send, 0
+            return self._lan_file_send(pid), 0
         raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+
+    def _lan_file_send(self, pid):
+        """A LAN-only send closure for file frames to *pid*.
+
+        Carries the same ``lan_connected`` tag as ``_file_send_route``'s LAN
+        branch: True while the direct link is actually taking frames, flipped
+        to False the moment a frame is refused so the transfer keeps its settle
+        wait.  A bare ``send_to_peer`` lambda carried no tag, so FileTransfer's
+        LAN fast path never engaged for the paths that still built one by hand
+        (forwarded phone uploads, cached update / log share, and
+        ``_file_route_for``'s LAN-only answer to a clipboard-file download):
+        each of those paid the fixed 1s relay settle even though it never
+        touched the relay.  One closure is what keeps those paths from drifting
+        apart again.
+        """
+
+        def send(data, pid=pid):
+            delivered = self.transport.send_to_peer(pid, data)
+            send.lan_connected = bool(delivered)
+            return delivered
+
+        send.lan_connected = True
+        return send
 
     def _send_files(self, picked, device_id):
         """Start the send *picked* describes.  The caller holds the runtime.
@@ -1643,9 +1664,7 @@ class LanRuntime:
             logger.debug("get_connected_peers failed during web forward", exc_info=True)
             return False
         try:
-            transfer_id = self.file_transfer.send_file(
-                path, lambda data: self.transport.send_to_peer(device_id, data)
-            )
+            transfer_id = self.file_transfer.send_file(path, self._lan_file_send(device_id))
         except Exception:
             logger.exception("Failed to forward an uploaded file to a peer")
             return False
@@ -2387,7 +2406,11 @@ class LanRuntime:
         if self._peer_is_internet_reachable(pid):
             size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
             return self._chat_send_fn(pid), size
-        return (lambda data: self.transport.send_to_peer(pid, data)), 0
+        # LAN-only answer: tag the closure so FileTransfer skips its fixed 1s
+        # settle when every frame actually crossed the direct link.  A relay
+        # fallback (or a link that refuses a frame) keeps the settle; see
+        # ``_lan_file_send``.
+        return self._lan_file_send(pid), 0
 
     def _serve_clip_file(self, pid: str, payload: dict) -> None:
         """Answer a peer's request for the files behind an entry we published.
@@ -2996,7 +3019,7 @@ class LanRuntime:
         try:
             transfer_id = self.file_transfer.send_file(
                 cached,
-                lambda data: self.transport.send_to_peer(pid, data),
+                self._lan_file_send(pid),
                 kind="update",
                 sha256=digest,
                 signature=signature,
@@ -3714,7 +3737,7 @@ class LanRuntime:
                 logger.debug("Could not hold the log copy", exc_info=True)
             self.file_transfer.send_file(
                 str(copy),
-                lambda data: self.transport.send_to_peer(pid, data),
+                self._lan_file_send(pid),
                 kind="log",
             )
         except Exception:
@@ -5131,7 +5154,24 @@ class LanRuntime:
                     self._lan_heartbeats.pop(pid, None)
                     timed_out.add(pid)
         for pid in timed_out:
-            logger.warning("LAN peer %s stopped answering; replacing its connection", pid[:12])
+            with self._probes_lock:
+                last_logged = self._heartbeat_replaced_logged.get(pid)
+                log_now = (
+                    last_logged is None
+                    or now - last_logged >= self.LAN_HEARTBEAT_REPLACE_LOG_INTERVAL
+                )
+                if log_now:
+                    self._heartbeat_replaced_logged[pid] = now
+            if log_now:
+                logger.warning(
+                    "LAN peer %s stopped answering; replacing its connection", pid[:12]
+                )
+            else:
+                # Same replacement, already reported in this window: keep the
+                # behaviour and the record, without a WARNING per flap.
+                logger.debug(
+                    "LAN peer %s stopped answering again; replacing its connection", pid[:12]
+                )
             try:
                 self.transport.invalidate_peer(pid)
             except Exception:
@@ -5726,7 +5766,16 @@ class LanRuntime:
         # anyone who has enumerated the code — the exact attack the agreement
         # exists to defeat — can produce frames under it.  Accepting them would
         # leave the channel as forgeable as it was before.
-        if key_index and getattr(msg, "msg_type", "") != "netpair_hello":
+        source = getattr(msg, "source_device", "") or ""
+        if source == self.config.device_id:
+            return
+        kind = getattr(msg, "msg_type", "")
+        # The identity the channel itself is bound to: a topic is derived from a
+        # shared secret, so it — never a frame's self-declared source — says who
+        # may speak on that channel.  Resolved before the code-key gate below so
+        # that gate judges the channel's owner, not the frame's claim.
+        ident = self.internet_pairing.topic_identity(topic)
+        if key_index and kind != "netpair_hello":
             # A frame that rode the code-derived key on a channel whose key
             # agreement has happened.  That is the right rule in general (the
             # 35-bit code is enumerable), but the two ends do not learn the
@@ -5736,22 +5785,21 @@ class LanRuntime:
             # in both directions forever.  The service owns the narrow
             # exception: a peer still mid-handshake may use the code key, and
             # once it has spoken on the session key the exception closes.
+            #
+            # Gate on the channel's owner, never the claimed source.  Accepting
+            # on the claim let a code-key frame on B's channel borrow any other
+            # peer's first-pairing grace (or a made-up 4-char tag, since
+            # ``is_provisional_key`` accepts by shape) and then be attributed
+            # to B after the bind below.  A source-less binary chunk is judged
+            # by the same owner identity the bind would give it.
             accepts = getattr(self.internet_pairing, "accepts_code_key", None)
-            claimed = getattr(msg, "source_device", "") or ""
-            if accepts is None or not accepts(claimed, getattr(msg, "msg_type", "")):
+            gate_peer = ident if ident is not None else source
+            if accepts is None or not accepts(gate_peer, kind):
                 logger.warning(
                     "Dropping relay frame: it rode the pairing-code key on a channel "
                     "that has moved to key agreement"
                 )
                 return
-        source = getattr(msg, "source_device", "") or ""
-        if source == self.config.device_id:
-            return
-        kind = getattr(msg, "msg_type", "")
-        # The identity the channel itself is bound to: a topic is derived from a
-        # shared secret, so it — never a frame's self-declared source — says who
-        # may speak on that channel.
-        ident = self.internet_pairing.topic_identity(topic)
         if not source:
             # Chat file BYTES ride the compact binary frame, whose 46-byte
             # header is transfer_id + indices and has nowhere to put a device
@@ -5812,19 +5860,6 @@ class LanRuntime:
             )
             self._publish("devices.changed", self.devices())
             return
-        # A frame is proof of two things before it is routed: that its sender is
-        # alive, and — when it is a peer whose confirmation hello was lost — who
-        # that sender really is.  The second re-keys the entry the code was
-        # stored under, which is what the lost hello would have done.  The topic
-        # and key index are carried in because the "is this still a handshake"
-        # state is per channel, not per peer.
-        note_source = self.internet_pairing.note_relay_source
-        try:
-            note_source(source, topic, key_index)
-        except TypeError:
-            # The service accepted two arguments before this release; keep a
-            # mixed-version update working until both ends are on it.
-            note_source(source)
         # Bind the frame's self-declared source to the channel it arrived on.
         # A topic is derived from a shared secret, so holding that secret
         # entitles a peer to speak *as* the identity bound to that channel and
@@ -5853,6 +5888,26 @@ class LanRuntime:
                     ident[:12],
                 )
                 source = ident
+        # A frame is proof of two things before it is routed: that its sender is
+        # alive, and — when it is a peer whose confirmation hello was lost — who
+        # that sender really is.  The second re-keys the entry the code was
+        # stored under, which is what the lost hello would have done.  The topic
+        # and key index are carried in because the "is this still a handshake"
+        # state is per channel, not per peer.
+        #
+        # Noted only after the bind above: the service records liveness and
+        # session state under the source it is given, so passing the frame's
+        # self-declared id let one paired peer claim another peer's id on its
+        # own channel and fake that device's online/acknowledged state.  Now it
+        # is always the channel's real owner (``source`` after the bind, or the
+        # resolved ``ident`` for a source-less chunk).
+        note_source = self.internet_pairing.note_relay_source
+        try:
+            note_source(source, topic, key_index)
+        except TypeError:
+            # The service accepted two arguments before this release; keep a
+            # mixed-version update working until both ends are on it.
+            note_source(source)
         if kind == "netpair_unpair":
             # A pairing notice is trusted only because it arrived on a channel
             # the pairing itself owns; a frame with no channel identity (the
@@ -6937,7 +6992,9 @@ class LanRuntime:
     def _presence_notice_due(entry, now, pid, kind):
         """Whether one presence notice may go out now, logging a suppression."""
         if entry["last_notice"] and now - entry["last_notice"] < PRESENCE_NOTICE_MIN_INTERVAL:
-            logger.info(
+            # A flapping peer hits this every cycle; it is diagnostic detail,
+            # not something to write to the user's INFO log each time.
+            logger.debug(
                 "Presence notice for %s (%s) suppressed: %.0fs since the last one",
                 pid[:12],
                 kind,

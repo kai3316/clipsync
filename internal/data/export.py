@@ -224,6 +224,30 @@ def import_history_json(filepath: str, history: _HistoryType) -> int:
 # CSV export / import
 # ---------------------------------------------------------------------------
 
+#: Characters that make a spreadsheet treat a cell as a formula.  Excel,
+#: LibreOffice Calc and Google Sheets all interpret a cell beginning with one
+#: of these as a formula / dynamic-data exchange — ``=cmd|'/c calc'!A0``,
+#: ``@SUM(...)``, a leading ``+``/``-`` arithmetic expression, and the tab/CR
+#: variants that some importers strip before parsing.  Every one of these
+#: columns can carry text copied by a peer (preview) or supplied by a remote
+#: application (window title / app name), so exporting them raw made a
+#: clipboard-history CSV a formula-injection vector.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe_cell(value):
+    """Neutralize spreadsheet formula injection in one CSV cell.
+
+    String cells that begin with a formula trigger get a leading apostrophe,
+    the standard text marker spreadsheets honour.  Non-strings (numbers,
+    booleans) are left untouched so numeric columns keep their type.  The
+    result is deterministic and reversible by the reader, and an ordinary
+    cell that does not start with one of the triggers is unchanged.
+    """
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
 
 def export_history_csv(history: _HistoryType, filepath: str) -> int:
     """Export history entries to a CSV file.
@@ -255,21 +279,25 @@ def export_history_csv(history: _HistoryType, filepath: str) -> int:
         writer.writeheader()
         for entry in entries:
             ts = entry.get("timestamp", 0) or 0
-            writer.writerow(
-                {
-                    "timestamp": ts,
-                    "time_iso": _iso_timestamp(ts),
-                    "content_type": entry.get("content_type", ""),
-                    "text_preview": entry.get("text_preview", ""),
-                    "source_device": entry.get("source_device", ""),
-                    "transport": entry.get("transport", ""),
-                    "source_app": entry.get("source_app", ""),
-                    "source_title": entry.get("source_title", ""),
-                    "pinned": entry.get("pinned", False),
-                    "paste_count": entry.get("paste_count", 0),
-                    "byte_size": _types_byte_size(entry.get("types", {})),
-                }
-            )
+            row = {
+                "timestamp": ts,
+                "time_iso": _iso_timestamp(ts),
+                "content_type": entry.get("content_type", ""),
+                "text_preview": entry.get("text_preview", ""),
+                "source_device": entry.get("source_device", ""),
+                "transport": entry.get("transport", ""),
+                "source_app": entry.get("source_app", ""),
+                "source_title": entry.get("source_title", ""),
+                "pinned": entry.get("pinned", False),
+                "paste_count": entry.get("paste_count", 0),
+                "byte_size": _types_byte_size(entry.get("types", {})),
+            }
+            # Every string cell is neutralized, not only text_preview: the
+            # source app / window title / device name are equally attacker-
+            # controlled (a peer's app title, a crafted device name), and a
+            # future string column inherits the rule by going through the
+            # same pass.
+            writer.writerow({key: _csv_safe_cell(value) for key, value in row.items()})
     logger.info("Exported %d history entries to %s", len(entries), filepath)
     return len(entries)
 

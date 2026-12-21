@@ -334,6 +334,43 @@ describe("desktop application store", () => {
     store.dispose();
   });
 
+  it("pauses the repair notice while the reader is reading it", async () => {
+    // The repair notice used to be armed with a bare setTimeout that the shared
+    // pause/resume countdown could not see: hovering it did not hold it.
+    vi.useFakeTimers();
+    const store = createApplicationStore();
+    vi.mocked(bridge.recoverDataDir).mockResolvedValueOnce({
+      items: [{ artifact: "config", reason: "unreadable", files: ["config.json.corrupt-20260912_101500"] }],
+    });
+    expect(await store.recoverData()).toBe(true);
+    const id = store.state.notices[0].id;
+    store.pauseNotice(id);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(store.state.notices.some((notice) => notice.id === id)).toBe(true);
+    store.resumeNotice(id);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(store.state.notices.some((notice) => notice.id === id)).toBe(false);
+    store.dispose();
+    vi.useRealTimers();
+  });
+
+  it("adds the repair notice beside pending questions instead of evicting one", async () => {
+    const store = createApplicationStore();
+    await store.start();
+    const emit = vi.mocked(bridge.subscribe).mock.calls[0][0];
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      emit({ type: "event", name: "pairing.request", session_id: "session",
+        data: { device_id: id, name: `Pixel ${id}`, code: "12345678" } });
+    }
+    vi.mocked(bridge.recoverDataDir).mockResolvedValueOnce({
+      items: [{ artifact: "config", reason: "unreadable", files: ["config.json.corrupt-20260912_101500"] }],
+    });
+    expect(await store.recoverData()).toBe(true);
+    expect(store.state.notices.filter((notice) => notice.title === "pairing.request")).toHaveLength(5);
+    expect(store.state.notices.filter((notice) => notice.title === "ui.data_recovery")).toHaveLength(1);
+    store.dispose();
+  });
+
   it("expires each notice independently and clears timers on disposal", async () => {
     vi.useFakeTimers();
     const store = createApplicationStore();
@@ -1122,5 +1159,108 @@ describe("desktop application store", () => {
     expect(vi.mocked(bridge.devices).mock.calls).toHaveLength(devicesBefore);
     expect(store.state.pending).toBe(false);
     store.dispose();
+  });
+
+  it("keeps every pulled AI-config file event, including a same-tick burst", async () => {
+    // The page used to watch a single-slot mirror, so two files landing in one
+    // tick counted as one and the batch waited at N-1/N forever.
+    const store = createApplicationStore();
+    await store.start();
+    const emit = vi.mocked(bridge.subscribe).mock.calls[0][0];
+    const landing = (rel_path: string, batch_id: string) => ({
+      type: "event" as const, name: "aiconfig.file", session_id: "session",
+      data: { type: "aiconfig_file", peer_id: "peer", rel_path, status: "copied", batch_id },
+    });
+    emit(landing("a.md", "batch-1"));
+    emit(landing("b.md", "batch-1"));
+    emit(landing("c.md", "batch-1"));
+    expect(store.state.aiFileEvents.map((entry) => entry.data.rel_path)).toEqual(["a.md", "b.md", "c.md"]);
+    expect(store.state.aiFileEvents.map((entry) => entry.data.batch_id)).toEqual(["batch-1", "batch-1", "batch-1"]);
+    // Revisions are strictly increasing, which is how the page consumes each
+    // event exactly once even after the oldest entries are trimmed.
+    const revisions = store.state.aiFileEvents.map((entry) => entry.revision);
+    expect(revisions).toEqual([...revisions].sort((left, right) => left - right));
+    expect(new Set(revisions).size).toBe(revisions.length);
+    // An unrelated AI event is not a file landing and must not enter the queue.
+    emit({ type: "event", name: "aiconfig.file", session_id: "session",
+      data: { type: "aiconfig_inventory", peer_id: "peer" } });
+    expect(store.state.aiFileEvents).toHaveLength(3);
+    store.dispose();
+  });
+
+  it("never lets reports push an unanswered action notice off the stack", async () => {
+    vi.useFakeTimers();
+    const store = createApplicationStore();
+    await store.start();
+    const emit = vi.mocked(bridge.subscribe).mock.calls[0][0];
+    // Five pairing requests: all of them are questions that wait for an answer.
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      emit({ type: "event", name: "pairing.request", session_id: "session",
+        data: { device_id: id, name: `Pixel ${id}`, code: "12345678" } });
+    }
+    expect(store.state.notices).toHaveLength(5);
+    // News and toasts arrive; the oldest report goes, never a question.
+    for (let index = 0; index < 4; index += 1) store.toast("ui.history", `note ${index}`);
+    emit({ type: "event", name: "url.received", session_id: "session",
+      data: { device_id: "a", url: "https://example.com/page" } });
+    expect(store.state.notices.filter((notice) => notice.title === "pairing.request")).toHaveLength(5);
+    expect(store.state.notices.map((notice) => notice.title)).toEqual([
+      "pairing.request", "pairing.request", "pairing.request", "pairing.request", "pairing.request",
+      "url.received",
+    ]);
+    // A notice carrying its own buttons (a chat invitation) is protected too.
+    store.state.notices = [];
+    emit({ type: "event", name: "chat.invite", session_id: "session",
+      data: { session_id: "chat-1", peer_id: "peer-1", peer_name: "Pixel" } });
+    for (let index = 0; index < 8; index += 1) store.toast("ui.chat", `note ${index}`);
+    expect(store.state.notices.filter((notice) => notice.title === "chat.invite")).toHaveLength(1);
+    expect(store.state.notices.find((notice) => notice.title === "chat.invite")?.actions).toHaveLength(2);
+    store.dispose();
+    vi.useRealTimers();
+  });
+
+  it("still holds ordinary reports to five cards", async () => {
+    vi.useFakeTimers();
+    const store = createApplicationStore();
+    await store.start();
+    for (let index = 0; index < 8; index += 1) store.toast("ui.history", `note ${index}`);
+    expect(store.state.notices.map((notice) => notice.message)).toEqual([
+      "note 3", "note 4", "note 5", "note 6", "note 7",
+    ]);
+    store.dispose();
+    vi.useRealTimers();
+  });
+
+  it("says once per peer that a send is queued for an offline or sleeping device", async () => {
+    vi.useFakeTimers();
+    const store = createApplicationStore();
+    await store.start();
+    const emit = vi.mocked(bridge.subscribe).mock.calls[0][0];
+    const send = (msg_id: string, status: string) => emit({
+      type: "event", name: "relay.delivery.changed", session_id: "session",
+      data: { peer_id: "peer", msg_id, status },
+    });
+    send("m1", "queued");
+    expect(store.state.notices.map((notice) => notice.message)).toContain(
+      t("对方离线/休眠中，已排队，上线后自动补发"));
+    expect(store.delivery.pending("peer")).toBe(1);
+    // A second queued row and a repeated broadcast for the same peer are the
+    // same news within the interval: queued, not lost, and one card not three.
+    send("m2", "queued");
+    send("m2", "queued");
+    expect(store.delivery.pending("peer")).toBe(2);
+    expect(store.state.notices.filter((notice) => notice.message === t("对方离线/休眠中，已排队，上线后自动补发")))
+      .toHaveLength(1);
+    // The toast expired long ago; a later queued send says it again.
+    await vi.advanceTimersByTimeAsync(10_000);
+    send("m3", "queued");
+    expect(store.state.notices.filter((notice) => notice.message === t("对方离线/休眠中，已排队，上线后自动补发")))
+      .toHaveLength(1);
+    // A delivered receipt does not repeat the queued sentence.
+    send("m3", "delivered");
+    expect(store.state.notices.filter((notice) => notice.message === t("对方离线/休眠中，已排队，上线后自动补发")))
+      .toHaveLength(1);
+    store.dispose();
+    vi.useRealTimers();
   });
 });

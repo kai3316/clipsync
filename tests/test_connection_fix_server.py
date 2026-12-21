@@ -289,6 +289,114 @@ def test_unpaired_limit_does_not_consume_slots_for_paired_or_anonymous_peers(mon
             peer.stop()
 
 
+# ------------------------------------------- T1: anonymous TLS admission bound
+
+
+def test_anonymous_admission_is_bounded_separately_and_refused_at_the_limit(monkeypatch):
+    """Silent TLS connections get their own ceiling and are closed on refusal."""
+    monkeypatch.setattr(C, "MAX_ANON_CONNECTIONS", 3)
+    manager = _bounded_manager(paired={"paired"})
+    anonymous = [_Peer(f"anon-{index}", anonymous=True) for index in range(8)]
+    try:
+        admitted = [manager._start_peer(peer, unpaired=False) for peer in anonymous]
+        assert admitted == [True, True, True, False, False, False, False, False]
+        # A refused connection is stopped at once and never registered.
+        for peer, ok in zip(anonymous, admitted, strict=True):
+            if not ok:
+                assert peer.stopped
+                assert peer not in manager._connections
+        assert len(manager._connections) == 3
+        # The anonymous budget does not eat into the paired/unpaired ones.
+        assert manager._start_peer(_Peer("paired"), unpaired=False) is True
+        assert manager._start_peer(_Peer("unpaired"), unpaired=True) is True
+        assert len(manager._connections) == 5
+    finally:
+        manager._running = False
+        for peer in manager._connections:
+            peer.stop()
+
+
+def test_anonymous_limit_counts_both_connections_and_peers_atomically(monkeypatch):
+    """Both tables count, and concurrent accepts cannot over-admit."""
+    monkeypatch.setattr(C, "MAX_ANON_CONNECTIONS", 4)
+    manager = _bounded_manager()
+    # One anonymous connection already installed in _peers, one only in
+    # _connections (started, recv thread alive, not yet installed).
+    installed = _Peer("installed", anonymous=True)
+    started = _Peer("started", anonymous=True)
+    started.start()
+    manager._peers["__anon__10.0.0.1:1"] = installed
+    manager._connections.add(started)
+    peers = [_Peer(f"dev-{index}", anonymous=True) for index in range(10)]
+    barrier = threading.Barrier(len(peers))
+    admitted = [False] * len(peers)
+
+    def start(index):
+        barrier.wait(timeout=5)
+        admitted[index] = manager._start_peer(peers[index], unpaired=False)
+
+    threads = [threading.Thread(target=start, args=(index,)) for index in range(len(peers))]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in threads)
+        # 4 - (1 in _peers + 1 live in _connections) == 2 free slots.
+        assert sum(admitted) == 2
+        assert len(manager._connections) == 3  # started + the two admitted
+        anonymous_live = {
+            item
+            for item in (manager._connections | set(manager._peers.values()))
+            if item.is_anonymous
+        }
+        assert len(anonymous_live) == 4
+        assert installed.stopped is False and started.stopped is False
+        assert all(
+            peer.stopped
+            for peer, ok in zip(peers, admitted, strict=True)
+            if not ok
+        )
+    finally:
+        manager._running = False
+        for peer in list(manager._connections) + [installed]:
+            peer.stop()
+
+
+def test_a_finished_anonymous_connection_does_not_hold_its_slot(monkeypatch):
+    """The count is of live connections; a threaded-out one frees its slot."""
+    monkeypatch.setattr(C, "MAX_ANON_CONNECTIONS", 1)
+    manager = _bounded_manager()
+    finished = _Peer("finished", anonymous=True)  # no recv thread: already gone
+    manager._connections.add(finished)
+    live = _Peer("live", anonymous=True)
+    try:
+        assert manager._start_peer(live, unpaired=False) is True
+        assert live in manager._connections
+    finally:
+        manager._running = False
+        for peer in list(manager._connections) + [finished]:
+            peer.stop()
+
+
+def test_anonymous_connections_still_do_not_consume_the_unpaired_budget(monkeypatch):
+    """Nearby chat's authenticated-but-unpaired budget is unaffected."""
+    monkeypatch.setattr(C, "MAX_UNPAIRED_CONNECTIONS", 2)
+    monkeypatch.setattr(C, "MAX_ANON_CONNECTIONS", 2)
+    manager = _bounded_manager()
+    try:
+        assert manager._start_peer(_Peer("anon-1", anonymous=True), unpaired=False) is True
+        assert manager._start_peer(_Peer("anon-2", anonymous=True), unpaired=False) is True
+        assert manager._start_peer(_Peer("anon-3", anonymous=True), unpaired=False) is False
+        assert manager._start_peer(_Peer("unpaired-1"), unpaired=True) is True
+        assert manager._start_peer(_Peer("unpaired-2"), unpaired=True) is True
+        assert manager._start_peer(_Peer("unpaired-3"), unpaired=True) is False
+    finally:
+        manager._running = False
+        for peer in manager._connections:
+            peer.stop()
+
+
 def test_unpaired_idle_deadline_preserves_active_pairing_chat_and_paired_peers(monkeypatch):
     now = 10_000.0
     monkeypatch.setattr(C.time, "monotonic", lambda: now)

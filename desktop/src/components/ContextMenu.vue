@@ -20,6 +20,17 @@ import { contextMenuFocus, contextMenuState, closeContextMenu, moveContextFocus,
 const menu = contextMenuState();
 const focused = contextMenuFocus();
 const root = ref<HTMLElement | null>(null);
+/** The entry the keyboard cursor is on, by id, for assistive tech.
+ *
+ * The focus stays on the menu root (which is what lets the window-level key
+ * handler see every arrow press); `aria-activedescendant` is how a screen
+ * reader is told which entry that cursor is on.  The entries are removed from
+ * the tab order (`tabindex="-1"`) so Tab does not walk a menu item by item —
+ * the arrows move the cursor, Enter runs it. */
+const activeItemId = computed(() => {
+  const item = menu.items[focused.value];
+  return item ? `context-menu-item-${item.id}` : undefined;
+});
 
 /** The measured height, so the bottom clamp uses the real footprint rather
  * than an estimate that leaves the last entry off-screen.  The legacy menu
@@ -121,6 +132,7 @@ onUnmounted(() => {
     class="context-menu"
     role="menu"
     tabindex="-1"
+    :aria-activedescendant="activeItemId"
     :style="style"
     @contextmenu.prevent
     @pointerdown.stop
@@ -128,10 +140,12 @@ onUnmounted(() => {
     <template v-for="(item, index) in menu.items" :key="item.id">
       <hr v-if="item.divider && index" class="context-menu-rule" />
       <button
+        :id="`context-menu-item-${item.id}`"
         class="context-menu-item"
         :class="{ 'is-danger': item.danger, 'is-focused': focused === index }"
         role="menuitem"
         type="button"
+        :tabindex="focused === index ? 0 : -1"
         :aria-disabled="item.disabled || undefined"
         :title="item.title || undefined"
         @mouseenter="hover(index)"

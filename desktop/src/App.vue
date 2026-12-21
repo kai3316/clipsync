@@ -18,8 +18,9 @@ import { openContextMenu, type ContextMenuItem } from "./lib/context-menu";
 import { copyText } from "./lib/clipboard";
 import { applyAppearanceTheme } from "./lib/theme";
 import {
-  errorCode, errorMessage, followPasteFetch, isPasteConfirmRequired, isRemoteFileRow,
-  pasteFailureText, pastePrepareErrorText, type PasteFetchProgress, type PasteFetchRun,
+  errorCode, errorMessage, isPasteConfirmRequired, isRemoteFileRow,
+  pasteFailureText, pastePrepareErrorText, watchPasteFetch,
+  type PasteFetchProgress, type PasteFetchRun, type PasteFetchWatch,
 } from "./lib/paste-transfer";
 import { SEARCH_DEBOUNCE_MS } from "./lib/search-box";
 import { collapseAdjacentDuplicates } from "./lib/quick-paste-filters";
@@ -1255,6 +1256,9 @@ interface MainPasteFetch {
 }
 const pasteFetch = ref<MainPasteFetch | null>(null);
 let pasteFetchRun: PasteFetchRun | undefined;
+/** A prepare that has not answered yet.  The watch for it is already listening
+ *  (see `startPasteFetch`), so a second paste must not start a second fetch. */
+let pasteFetchStarting = false;
 /** How long a headless paste shortcut waits before giving up.  The sidecar has
  *  its own stall timer for a fetch nobody is watching; this is the window's
  *  promise to answer the key press eventually even if that never arrives. */
@@ -1284,19 +1288,30 @@ async function pasteToCurrentApp(item: HistoryItem) {
  * `confirmed: true`.  The other refusals happen before anything moves, so they
  * are said in a toast and no bar appears. */
 async function startPasteFetch(item: HistoryItem, confirmed = false) {
-  if (pasteFetch.value) {
+  if (pasteFetch.value || pasteFetchStarting) {
     store.toast("ui.transfers", t("已经在取回一个文件，请等它完成或先取消"));
     return;
   }
+  // Subscribe before asking the sidecar to start: a small file (or a fast
+  // refusal) can publish its terminal event before `prepare_paste_entry`'s own
+  // answer reaches this window, and Tauri does not replay an event to a
+  // listener registered afterwards.  The watch buffers what arrives while the
+  // prepare is in the air and replays it to `follow` below.
+  const watch = watchPasteFetch(item.id);
+  pasteFetchStarting = true;
   try {
+    await watch.ready;
     await bridge.preparePasteEntry(item.id, confirmed);
   } catch (error) {
+    watch.stop();
     if (isPasteConfirmRequired(error)) { void askLargePasteConfirm(item); return; }
     const message = pastePrepareErrorText(errorCode(error), errorMessage(error));
     store.toast("ui.transfers", message);
     return;
+  } finally {
+    pasteFetchStarting = false;
   }
-  beginPasteFetch(item);
+  beginPasteFetch(item, watch);
 }
 
 /** The large-file question, with the size the sidecar withheld.
@@ -1320,26 +1335,33 @@ async function askLargePasteConfirm(item: HistoryItem) {
   } catch { /* the question keeps its general wording */ }
 }
 
-function beginPasteFetch(item: HistoryItem) {
+function beginPasteFetch(item: HistoryItem, watch: PasteFetchWatch) {
   // The reactive object is the one fetch identity: the callbacks compare
   // `pasteFetch.value` with it so an answer belonging to a newer fetch is
   // dropped, and mutating the proxy is what repaints the bar.
   pasteFetch.value = { entryId: item.id, item, stage: "fetching", progress: null };
   const current = pasteFetch.value;
-  pasteFetchRun = followPasteFetch(item.id, {
+  // An outcome that arrived during the prepare is replayed synchronously from
+  // `follow`; `settled` keeps the already-stopped run out of `pasteFetchRun` and
+  // out of the bar's later cancellation.
+  let settled = false;
+  const run = watch.follow({
     onProgress: (progress) => {
       if (pasteFetch.value === current) current.progress = progress;
     },
     onStage: (stage) => {
       if (pasteFetch.value === current) current.stage = stage;
     },
-    onReady: (paths) => { void finishPasteFetch(current, paths); },
+    onReady: (paths) => { settled = true; void finishPasteFetch(current, paths); },
     onFailed: (reason) => {
+      settled = true;
       if (pasteFetch.value !== current) return;
       stopPasteFetch();
       store.toast("ui.transfers", pasteFailureText(reason));
     },
   });
+  if (!settled && pasteFetch.value === current) pasteFetchRun = run;
+  else run.stop();
 }
 
 /** The files are here and the row is local.  The window steps out of the way
@@ -1411,9 +1433,15 @@ async function confirmLargePaste() {
  * only the outcome is said.  The quick-paste overlay is the path with a visible
  * progress panel; that split is deliberate rather than a missing piece. */
 async function pasteRemoteFileFromHotkey(item: HistoryItem) {
+  // Same subscribe-before-prepare ordering as the bar's fetch: the reader is
+  // not looking at the window, so a missed terminal event is a key press with
+  // no answer until the timeout.
+  const watch = watchPasteFetch(item.id);
   try {
+    await watch.ready;
     await bridge.preparePasteEntry(item.id);
   } catch (error) {
+    watch.stop();
     if (isPasteConfirmRequired(error)) {
       store.toast("ui.hotkey", t("文件较大，请在粘贴面板中确认后取回"));
       return;
@@ -1433,6 +1461,7 @@ async function pasteRemoteFileFromHotkey(item: HistoryItem) {
       resolve();
     };
     let run: PasteFetchRun | undefined;
+    let settledRun = false;
     const timeout = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -1441,9 +1470,10 @@ async function pasteRemoteFileFromHotkey(item: HistoryItem) {
       store.toast("ui.hotkey", t("取回文件超时，请到粘贴面板重试"));
       resolve();
     }, PASTE_HOTKEY_TIMEOUT_MS);
-    run = followPasteFetch(item.id, {
+    const started = watch.follow({
       onProgress: () => { /* nothing to draw: the key was pressed in another app */ },
       onReady: (paths) => {
+        settledRun = true;
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
@@ -1463,8 +1493,10 @@ async function pasteRemoteFileFromHotkey(item: HistoryItem) {
           resolve();
         })();
       },
-      onFailed: (reason) => finish(pasteFailureText(reason)),
+      onFailed: (reason) => { settledRun = true; finish(pasteFailureText(reason)); },
     });
+    if (settledRun) started.stop();
+    else run = started;
   });
 }
 
@@ -2376,6 +2408,10 @@ const qrShareMessage = ref("");
 let offMenuAction: (() => void) | undefined;
 let offFileDrop: (() => void) | undefined;
 let offHotkey: (() => void) | undefined;
+/** Whether the shell has been torn down.  The three listeners below register
+ *  asynchronously; an unlisten that resolves after unmount must be called
+ *  rather than stored, or the window it belonged to stays subscribed. */
+let shellUnmounted = false;
 /** Whether files are being dragged over the window at this instant.
  *
  * The window is the drop target, so the whole window has to say so: a file
@@ -2516,10 +2552,10 @@ async function installUnverifiedUpdate() {
   }
 }
 // Said on the window's own status line rather than left to the card, because
-// the card is not where the reader is looking: the update that installs without
-// any click here is the one a peer sent, and a window that disappears into an
-// installer with nothing said reads as a crash. The card draws the same
-// sentence for the installs the reader did ask for.
+// the card is not where the reader is looking: an install started from the
+// update card replaces the window a moment later, and a window that disappears
+// into an installer with nothing said reads as a crash. The card draws the same
+// sentence beside the button that started it.
 watch(() => updateState.value.phase, (phase, previous) => {
   if (phase === "installing" && previous !== "installing") {
     announce(t("正在安装更新，完成后应用会自动重启。"));
@@ -4073,14 +4109,32 @@ async function startUpdateDownload() {
     announce(t("更新下载失败") + (result?.error ? `：${result.error}` : ""));
   }
 }
+/** Say what an install command's answer means.
+ *
+ * Both install entry points share this because the answer's shape is the same
+ * and only the words differ by `reason`.  A successful install replaces this
+ * process, so any reply at all means it did not happen here; the host has
+ * already published the failing phase when there was an error.  Crucially,
+ * only `up_to_date` means "nothing newer to install": a `manual` answer is a
+ * staged archive this build handed back to the reader (a `.dmg`, a `.deb`, a
+ * missing signature key), and saying 已是最新版本 over that turned a real
+ * pending update into a claim there was none.
+ */
+function settleInstallReply(result: { installed?: boolean; reason?: string | null } | null | undefined) {
+  if (!result) { announce(t("更新安装失败")); return; }
+  if (result.installed) return;
+  const reason = String(result.reason || "");
+  updateReadyManual.value = reason === "manual";
+  if (reason === "manual") {
+    announce(t("已为你打开更新文件所在位置，请手动完成安装"));
+    return;
+  }
+  if (reason === "up_to_date") { announce(t("已是最新版本")); return; }
+  announce(t("更新安装失败"));
+}
 async function installUpdate() {
   updateAttempt.value = "install";
-  // A successful install replaces this process, so a reply is already a
-  // refusal. The host publishes the failing phase before it returns, and the
-  // card renders that, so the only case left to speak to is "nothing to do".
-  const result = await store.installUpdate();
-  if (!result) announce(t("更新安装失败"));
-  else if (!result.installed) announce(t("已是最新版本"));
+  settleInstallReply(await store.installUpdate());
 }
 async function installReadyUpdate() {
   updateAttempt.value = "install";
@@ -4091,12 +4145,7 @@ async function installReadyUpdate() {
   // ones worth naming. A `.dmg` or a `.deb` is a file a person opens, and this
   // build can only hand it over: the sentence stays on the card, under the path
   // it is about, rather than on a status line that expires in five seconds.
-  const result = await store.installReadyUpdate();
-  if (!result) announce(t("更新安装失败"));
-  else if (!result.installed) {
-    updateReadyManual.value = result.reason === "manual";
-    if (!updateReadyManual.value) announce(t("已是最新版本"));
-  }
+  settleInstallReply(await store.installReadyUpdate());
 }
 async function openUpdateFolder() {
   const result = await store.openUpdateFolder();
@@ -4110,8 +4159,12 @@ async function openUpdateFolder() {
  *  reader finish the update by hand with a file they downloaded themselves,
  *  without this window ever running an unverified payload.
  */
-function openUpdateReleases() {
-  void bridge.openAboutLink("releases");
+async function openUpdateReleases() {
+  try {
+    await bridge.openAboutLink("releases");
+  } catch (error) {
+    announce(errorMessage(error) || t("无法打开更新页面"));
+  }
 }
 async function toggleAutoUpdateCheck(next: boolean) {
   if (autoUpdateCheckBusy.value) return;
@@ -4551,7 +4604,7 @@ onMounted(() => {
       case "check-update": void checkForUpdate(); break;
     }
   })
-    .then((off) => { offMenuAction = off; })
+    .then((off) => { if (shellUnmounted) off(); else offMenuAction = off; })
     .catch((error) => { store.setError(error); });
   // A file dropped on the window is the transfers page's own 发送文件 intent
   // with the picker already answered, so the paths are handed to that page and
@@ -4584,17 +4637,18 @@ onMounted(() => {
     if (tab.value === "chat") return;
     openPage("transfers");
   })
-    .then((off) => { offFileDrop = off; })
+    .then((off) => { if (shellUnmounted) off(); else offFileDrop = off; })
     .catch(() => { /* A window that cannot be a drop target is not an error. */ });
   // A global hotkey the host recognised.  `show_window` is not among them: the
   // host raises the window itself, so anything that arrives here is something
   // this page has to do.
   void bridge.onHotkey((action) => { void runHotkey(action); })
-    .then((off) => { offHotkey = off; })
+    .then((off) => { if (shellUnmounted) off(); else offHotkey = off; })
     .catch(() => { /* A host without hotkeys is not an error. */ });
   window.addEventListener("keydown", onShortcut);
 });
 onUnmounted(() => {
+  shellUnmounted = true;
   if (pauseTickTimer) clearInterval(pauseTickTimer);
   if (chatUnreadTimer) clearInterval(chatUnreadTimer);
   if (netpairStatusTimer) clearInterval(netpairStatusTimer);
@@ -7181,7 +7235,12 @@ async function translateText() {
                 </div>
                 <p v-if="updateState.phase === 'installing'" class="update-available setting-block setting-block--card" role="status">{{ t("正在安装更新，完成后应用会自动重启。") }}</p>
                 <template v-if="updateState.phase === 'ready'">
-                  <p class="update-available setting-block setting-block--card" role="status">{{ t("新版本 {version} 已就绪", { version: updateState.version }) }}</p>
+                  <!-- A staged archive is never installed on its own: the
+                       background check and a peer's push only download and
+                       verify it, and the reader's click is the consent.  The
+                       heading therefore asks for that click rather than
+                       saying the update is already on its way in. -->
+                  <p class="update-available setting-block setting-block--card" role="status">{{ updateInstallable ? t("新版本 {version} 已下载，点击「立即安装」完成安装并重启。", { version: updateState.version }) : t("新版本 {version} 已下载，请手动完成安装。", { version: updateState.version }) }}</p>
                   <!-- Which check settled it, and only when it was the weaker
                        one: an archive from a peer on this network is held to
                        the published release digest whenever the release server
@@ -7192,6 +7251,7 @@ async function translateText() {
                        is about to restart into a new build is owed the
                        difference, and it is not visible anywhere else. -->
                   <p v-if="updateState.verified === 'peer_verified'" class="note setting-note">{{ t("已核对来源设备声明的摘要：本机连不上发布服务器，无法与官方摘要比对。") }}</p>
+                  <p v-if="updateInstallable" class="note setting-note">{{ t("更新不会自动安装：点击「立即安装」后才会替换当前版本并重启。") }}</p>
                   <p v-if="!updateInstallable || updateReadyManual" class="note setting-note">{{ t("请退出当前应用，然后用下方文件替换旧版本。剪贴板历史与设备仍保留在本机。") }}</p>
                   <p class="update-ready-path selectable setting-block">{{ updateState.path }}</p>
                   <div class="setting-actions setting-actions--card">
@@ -7967,6 +8027,12 @@ async function translateText() {
         <template v-if="pauseLeftMs > 0">
           <span class="pause-status">⏸ {{ t("已暂停 · 剩余 {minutes} 分钟", { minutes: pauseLeftMinutes }) }}</span>
         </template>
+        <!-- W1: what is waiting for an offline or sleeping peer, in the one
+             surface that stays on screen.  The wording offline/asleep is
+             deliberate: this window cannot tell a sleeping machine from one
+             that is simply away, and the queue is delivered either way once
+             it returns. -->
+        <span v-if="delivery.total > 0" class="delivery-pending note" role="status">{{ t("待补发 {count} 条 · 离线/休眠中，上线后自动补发", { count: delivery.total }) }}</span>
         <!-- Legacy showed its notices as one floating toast rather than per
              page, and the footer is the surface that stays on screen: a message
              about a pause started here, or about a page the user has since left,

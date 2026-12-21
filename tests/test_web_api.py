@@ -1661,3 +1661,130 @@ def test_a_history_route_without_a_host_still_broadcasts(monkeypatch):
         status, _ct, _body = _history_dispatch(path, payload, monkeypatch, dialog_mgr=dlg)
         assert status == 200, path
         assert dlg.ws_manager.calls == expected, path
+
+
+# ── phone chat read-mark is a POST, not a GET side effect ─────────────────
+
+
+def _phone_dispatch(method, path, query, payload=b""):
+    return dispatch(
+        method,
+        path,
+        query,
+        payload,
+        _Cfg(),
+        None,
+        None,
+        lambda: [],
+        None,
+        None,
+        ".",
+    )
+
+
+def test_phone_chat_mark_read_requires_post_not_get(tmp_path, monkeypatch):
+    """`GET ...?mark_read=1` was a state-changing GET: with the token cleared a
+    cross-site <img> could trigger it.  The GET now refuses the parameter and
+    the phone POSTs /api/phone-chat/read first."""
+    from internal.application import phone_chat
+
+    store = phone_chat.PhoneChatStore(tmp_path / "phone_chat.json")
+    store.append("desktop", "unread message")
+    monkeypatch.setattr(phone_chat, "_store", store)
+
+    status, _ct, raw = _phone_dispatch(
+        "GET", "/api/phone-chat/messages", {"mark_read": ["1"]}
+    )
+    assert status == 400
+    assert json.loads(raw) == {
+        "ok": False,
+        "error": "mark_read requires POST /api/phone-chat/read",
+        "code": "use_post",
+    }
+    # The refused GET left the read state alone.
+    assert store.messages()["messages"][0]["read"] is False
+
+    status, _ct, raw = _phone_dispatch(
+        "GET", "/api/phone-chat/messages", {"after_id": ["0"]}
+    )
+    assert status == 200
+    assert json.loads(raw)["messages"][0]["read"] is False
+
+    status, _ct, raw = _phone_dispatch("POST", "/api/phone-chat/read", {}, b"{}")
+    assert status == 200 and json.loads(raw)["ok"] is True
+
+    status, _ct, raw = _phone_dispatch(
+        "GET", "/api/phone-chat/messages", {"after_id": ["0"]}
+    )
+    assert status == 200
+    assert json.loads(raw)["messages"][0]["read"] is True
+
+
+# ── P3: push / favourites field ceilings ────────────────────────────────
+
+
+def test_push_text_over_the_limit_is_refused_before_any_clipboard_write(monkeypatch):
+    from internal.web.api import history as history_api
+
+    def must_not_write():
+        raise AssertionError("an oversized push must not reach the clipboard writer")
+
+    monkeypatch.setattr("internal.clipboard.platform.create_writer", must_not_write)
+    data, status = history_api.push_text(
+        _body({"text": "x" * (history_api.MAX_PUSH_CHARS + 1)}), _Cfg(), None, None
+    )
+    assert status == 400
+    assert data == {"ok": False, "error": "text too long"}
+    assert history_api.MAX_PUSH_CHARS == 100_000  # the LAN runtime's own bound
+
+
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [("title", 256), ("content", 65536), ("group", 128)],
+)
+def test_favourite_fields_have_upper_bounds(tmp_path, monkeypatch, field, limit):
+    payload = {"title": "t", "content": "c", "group": "g"}
+    payload[field] = "x" * (limit + 1)
+    got, _ct, body = _favorites_dispatch(
+        "POST", "/api/favorites", payload, tmp_path, monkeypatch, None
+    )
+    assert got == 400
+    assert json.loads(body)["ok"] is False
+    assert field in json.loads(body)["error"]
+
+    # Exactly at the bound is still accepted.
+    payload[field] = "x" * limit
+    got, _ct, body = _favorites_dispatch(
+        "POST", "/api/favorites", payload, tmp_path, monkeypatch, None
+    )
+    assert got == 200, body
+    assert json.loads(body)["ok"] is True
+
+
+def test_favourite_update_and_batch_also_enforce_the_bounds(tmp_path, monkeypatch):
+    favorite_id = _add_favorite(tmp_path, monkeypatch, "Original")
+
+    got, _ct, _body = _favorites_dispatch(
+        "PATCH",
+        "/api/favorites",
+        {"id": favorite_id, "title": "x" * 257},
+        tmp_path,
+        monkeypatch,
+        None,
+    )
+    assert got == 400
+
+    got, _ct, _body = _favorites_dispatch(
+        "PATCH",
+        "/api/favorites",
+        {"updates": [{"id": favorite_id, "content": "x" * 65537}]},
+        tmp_path,
+        monkeypatch,
+        None,
+    )
+    assert got == 400
+
+    from internal.web.api import favorites as favorites_api
+
+    stored = favorites_api.get_favorites()[0]["favorites"]
+    assert [entry["title"] for entry in stored] == ["Original"]

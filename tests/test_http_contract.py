@@ -20,7 +20,10 @@ _SERVER_OWNED = {
     ("POST", "/api/upload"),
 }
 _BODY_UTILITIES = {"_body", "_body_dict", "_json_body", "_parse_multipart"}
-_FIELD_UTILITIES = {"_str_field", "_string"}
+# `_bounded_field` is the favourites API's length-checked string reader; it
+# reads one named field out of the decoded body exactly like `_string` does,
+# so the contract extraction has to treat it as a field utility too.
+_FIELD_UTILITIES = {"_str_field", "_string", "_bounded_field"}
 _QUERY_UTILITIES = {"_query_param"}
 _NO_BODY_HELPERS = (
     _BODY_UTILITIES
@@ -649,7 +652,12 @@ def _derive_routes() -> dict[str, Facts]:
             continue
         add(method, path, _analyze_nodes(modules["internal.web.routes"], statements, modules))
 
-    for name in ("aiconfig", "internetpair", "internetdelivery"):
+    # The /api/aiconfig/* REST surface was never bound in production (every
+    # route answered 503) and has been removed from routes.py, this contract
+    # and the api package; the AI-config feature lives on the sidecar RPC
+    # (`ai.*`), not HTTP.  Only the self-contained modules that are actually
+    # dispatched remain in this extraction.
+    for name in ("internetpair", "internetdelivery"):
         module = modules[f"internal.web.api.{name}"]
         for method, path, statements in _route_branches(module, "handle"):
             add(method, path, _analyze_nodes(module, statements, modules))

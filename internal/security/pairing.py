@@ -18,8 +18,24 @@ Threats addressed:
   because the accepting side never obtained the certificate the peer actually
   presented over TLS.
 - Brute-force pairing: 8-digit code (10^8 space) + rate limiting (5 attempts).
-- Rogue devices: unproved first contacts are limited to consent-gated chat;
-  trusted sync and every pairing trust upgrade require proof of key possession.
+- Rogue / unproved devices: a first contact that has not proved possession of
+  the key behind a pinned certificate is not admitted to paired-only traffic
+  (clipboard, nav, AI-config, favourites, relay and pairing-trust upgrades all
+  require proof, and ``pairing_confirm`` specifically is dropped from an
+  unproved connection).  It *is* admitted to the deliberately open families in
+  ``UNPAIRED_GATE_MSG_TYPES`` -- nearby chat (consent-gated at the application
+  layer), a plain ``file_request`` (auto-accepted only while the local
+  ``file_open_to_all`` setting is on, otherwise an accept prompt; never a
+  silent write), and the update/log exchanges.  Those last two are not trusted
+  on the sender's label: an update/log *transfer* is accepted only against a
+  ledger this machine armed by asking (``set_update_guard`` / ``set_log_guard``
+  in ``internal/sync/file_transfer.py``), an update blob is checked against the
+  signed release digest before it can be installed, a log request is answered
+  only when this machine's ``log_sharing`` setting is on (with a redacted copy),
+  and the update answers that change local state require a matching ledger
+  entry or a paired sender.  The transport gate is in
+  ``internal/protocol/codec.py`` (``UNPAIRED_GATE_MSG_TYPES``); the receive gate
+  is in ``internal/transport/connection.py``.
 """
 
 import datetime
@@ -684,8 +700,10 @@ class PairingManager:
         """Drop a pending pairing for *peer_id* entirely (no status change).
 
         Used when a connection that auto-generated a shared code turned out to
-        be a consent-gated chat connection — chatting with an unpaired device
-        must not surface as a pairing request.  No-op when nothing is pending.
+        be one of the other consent-gated first-contact flows — a chat invite
+        or an update offer — rather than a pairing request: talking to or
+        updating from an unpaired device must not surface as "wants to pair".
+        No-op when nothing is pending.
 
         Nothing here is an *answer* to the request, so no lifecycle status is
         recorded and no terminal is queued: a chat invite must not make the

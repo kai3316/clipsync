@@ -13,15 +13,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to mirror"
+        description: "Existing vX.Y.Z release tag to mirror (an older tag never replaces a newer manifest in R2)"
         required: true
-        default: "v1.4.0"
+        type: string
 
 permissions:
   contents: read
 
+# One mirror at a time, whichever tag triggered it.  The no-downgrade guard
+# below reads the manifest R2 currently serves and then writes over it; two
+# runs for different tags in parallel could both pass that read and let the
+# older tag finish last.  Serialised, the older run either lands first (and the
+# newer tag overwrites it) or sees a newer manifest in R2 and refuses to write.
 concurrency:
-  group: r2-mirror-${{ github.event.workflow_run.head_branch || github.event.release.tag_name || inputs.tag }}
+  group: r2-mirror
   cancel-in-progress: false
 
 jobs:
@@ -33,17 +38,35 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.workflow_run.head_branch || github.event.release.tag_name || inputs.tag }}
-      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      R2_BUCKET: ${{ secrets.R2_BUCKET }}
-      R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check the configuration is present
+      - name: Validate the release tag
+        # The tag reaches a shell, a checkout ref and `gh`; pin it to the release
+        # shape before any of that.  There is no default tag any more: a manual
+        # dispatch must name the release it means to mirror, and an old tag is
+        # refused below if R2 already serves something newer.
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Refusing to mirror '$TAG': expected a vMAJOR.MINOR.PATCH release tag"
+            exit 1
+          fi
+          echo "Mirroring $TAG"
+
+      - uses: actions/checkout@v4
+        with:
+          # Read the updater pubkey from the tag being mirrored, not from the
+          # default branch.  A release mirrored after a key rotation must be
+          # verified with the key it was signed by; the current tree would
+          # reject every payload of an older tag.
+          ref: ${{ github.event.workflow_run.head_branch || github.event.release.tag_name || inputs.tag }}
+
+      - name: Check the R2 configuration is present
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
         run: |
           set -euo pipefail
           for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_PUBLIC_BASE; do
@@ -53,11 +76,10 @@ jobs:
               exit 1
             fi
           done
-          echo "Mirroring $TAG to $R2_PUBLIC_BASE"
-
-      - uses: actions/checkout@v4
 
       - name: Download the published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -71,7 +93,7 @@ jobs:
         # stops the mirror instead of poisoning the update path.
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --quiet cryptography==46.0.5
           python3 - <<'PY'
           import base64, hashlib, json, pathlib
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -104,9 +126,84 @@ jobs:
 
       - name: Install the S3 client
         run: |
-          python3 -m pip install --quiet awscli
+          python3 -m pip install --quiet awscli==1.46.3
+
+      - name: Refuse to downgrade the published R2 manifest
+        # A manual dispatch for an old tag (or a stale queued run) must never
+        # replace the release R2 is already serving.  The comparison is against
+        # the manifest in the bucket, not against the tag alone: only a newer
+        # version may overwrite `latest.json` and `download/*`.  An equal
+        # version is a re-mirror of the same release (the 1.4.5 re-publish
+        # needed one) and may refresh its bytes.  The concurrency group above
+        # serialises mirror runs so two tags cannot both read the old value and
+        # then write in the wrong order.
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          python3 - "$TAG" "$ENDPOINT" "$R2_BUCKET" <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          import sys
+
+          tag, endpoint, bucket = sys.argv[1:4]
+          new = json.loads(pathlib.Path("dist/latest.json").read_text(encoding="utf-8")).get("version") or tag.lstrip("v")
+
+          def version(value):
+              core = str(value).strip().lstrip("v").split("-", 1)[0]
+              parts = core.split(".")
+              if len(parts) != 3 or not all(part.isdigit() for part in parts):
+                  raise SystemExit(f"unrecognised version {value!r}")
+              return tuple(int(part) for part in parts)
+
+          read = subprocess.run(
+              ["aws", "s3", "cp", f"s3://{bucket}/latest.json", "-",
+               "--endpoint-url", endpoint, "--only-show-errors"],
+              capture_output=True, text=True,
+          )
+          current = None
+          if read.returncode == 0 and read.stdout.strip():
+              try:
+                  current = json.loads(read.stdout).get("version")
+              except json.JSONDecodeError:
+                  current = None
+          elif read.returncode != 0:
+              error = read.stderr.lower()
+              # Only a missing key means "nothing published yet".  A missing
+              # bucket ("does not exist") or a credential failure must fail
+              # closed, so the tokens are limited to HeadObject's missing-key
+              # answers.
+              missing = any(token in error for token in ("404", "nosuchkey", "not found"))
+              if not missing:
+                  # A bucket, credential or network failure must not be mistaken
+                  # for "nothing published yet": without the current version the
+                  # no-downgrade guard cannot be checked, so stop here.
+                  sys.stderr.write(read.stderr)
+                  raise SystemExit("could not read the current R2 latest.json; refusing to write")
+
+          if current:
+              if version(new) < version(current):
+                  raise SystemExit(
+                      f"refusing to downgrade R2 from {current} to {new} (tag {tag}): "
+                      "an old tag cannot overwrite the published release"
+                  )
+              if version(new) == version(current):
+                  print(f"Re-mirroring {current}: an equal version may refresh its bytes")
+              else:
+                  print(f"Mirroring {new}, newer than R2's current {current}")
+          else:
+              print(f"No manifest in R2 yet; publishing {new}")
+          PY
 
       - name: Point the update manifest at R2
+        env:
+          R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
         run: |
           set -euo pipefail
           python3 - "$TAG" "$R2_PUBLIC_BASE" <<'PY'
@@ -155,6 +252,12 @@ jobs:
           PY
 
       - name: Upload the current installers and updater payloads
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
@@ -168,6 +271,12 @@ jobs:
             --cache-control "public, max-age=31536000, immutable"
 
       - name: Upload the update manifest last
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
@@ -177,6 +286,12 @@ jobs:
             --cache-control "no-cache, max-age=0"
 
       - name: Publish stable download names
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
@@ -221,6 +336,12 @@ jobs:
           done
 
       - name: Remove files from the previous release
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
         run: |
           set -euo pipefail
           ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
@@ -243,6 +364,8 @@ jobs:
             --endpoint-url "$ENDPOINT" --recursive
 
       - name: Verify the public domain serves the mirrored manifest
+        env:
+          R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
         run: |
           set -euo pipefail
           echo "HEAD $R2_PUBLIC_BASE/latest.json"

@@ -16,7 +16,8 @@ What is pinned here:
     reported to the requester instead of leaving a batch stuck
   - what a pull is allowed to do to a local file: overwrite backs the file it
     replaces up, copy protects it, and neither one lands a truncated source
-  - the REST surface (/api/aiconfig/*) and the settings whitelist fields
+  - the settings whitelist fields, and the removal of the never-bound
+    /api/aiconfig/* REST surface (the feature lives on the sidecar RPC `ai.*`)
 
 Handlers are exercised through lightweight stubs: no app/tkinter/transport
 stack boots here, and every frame crosses the wire through the real codec.
@@ -1118,85 +1119,83 @@ def test_legacy_preview_still_works(tmp_path):
     assert list(recv_roots.iterdir()) == []
 
 
-# ------------------------------------------------------------- REST layer
+# ------------------------------------------------- REST layer removed (W1/W2-4)
 
 
-def test_api_routes_with_bound_manager(tmp_path):
-    from internal.web.api import aiconfig as api
+def _dispatch_http(method, path, payload=b"", query=None):
+    """Call the HTTP dispatcher directly with only the required arguments."""
+    from internal.web.routes import dispatch
 
+    return dispatch(method, path, query or {}, payload, None, None, None, lambda: [], None, None, "")
+
+
+def test_aiconfig_rest_surface_is_removed_from_http():
+    """The REST surface was never bound in production and is gone (W1/W2-4).
+
+    Every former `/api/aiconfig/*` route answered 503 because nothing ever
+    called `bind()` outside tests; the feature moved to the sidecar RPC `ai.*`
+    family, which is the only surface the desktop uses.  The handler module,
+    the routes branch and the HTTP contract entries are removed, so these
+    paths now fall through to the router's ordinary 404 instead of a misleading
+    "temporarily unavailable" and can never come back by a bind() call.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    assert importlib.util.find_spec("internal.web.api.aiconfig") is None
+    routes_src = (
+        Path(__file__).resolve().parents[1] / "internal" / "web" / "routes.py"
+    ).read_text(encoding="utf-8")
+    assert "/api/aiconfig" not in routes_src
+
+    for method, path, payload in (
+        ("GET", "/api/aiconfig/inventory", b""),
+        ("GET", "/api/aiconfig/profiles", b""),
+        ("GET", "/api/aiconfig/local", b""),
+        ("GET", "/api/aiconfig/local/item", b""),
+        ("POST", "/api/aiconfig/pull", b"{}"),
+        ("POST", "/api/aiconfig/profiles", b"{}"),
+        ("POST", "/api/aiconfig/local/save", b"{}"),
+        ("POST", "/api/aiconfig/local/trash", b"{}"),
+        ("POST", "/api/aiconfig/open", b"{}"),
+        ("POST", "/api/aiconfig/preview", b"{}"),
+    ):
+        status, _ctype, raw = _dispatch_http(method, path, payload)
+        assert status == 404, (method, path)
+        assert json.loads(raw)["error"] == "not found"
+
+
+def test_manager_set_profiles_normalizes_and_broadcasts(tmp_path):
+    """The manager API the old REST handler wrapped is still what RPC calls."""
     s = _StubMgr(tmp_path, roots=[str(tmp_path / "r")])
     _mk(tmp_path / "r", "CLAUDE.md")
-    api.bind(s.mgr)
-    try:
-        data, status = api.handle("GET", "/api/aiconfig/inventory", {}, b"")
-        assert status == 200 and data["peers"] == {}
-        data, status = api.handle(
-            "GET", "/api/aiconfig/inventory", {"refresh": ["1"], "peer_id": ["p1"]}, b""
-        )
-        assert status == 200 and data["refreshed"] == ["p1"]
-        data, status = api.handle("GET", "/api/aiconfig/inventory", {"refresh": ["1"]}, b"")
-        assert status == 200 and data["refreshed"] == []  # no cached peers yet
-
-        data, status = api.handle(
-            "POST",
-            "/api/aiconfig/pull",
-            {},
-            json.dumps(
-                {
-                    "peer_id": "p1",
-                    "mode": "copy",
-                    "batch_id": "b1",
-                    "items": [{"tool": "custom", "rel_path": "CLAUDE.md"}, "junk"],
-                }
-            ).encode(),
-        )
-        assert status == 200 and data["requested"] == 1
-        assert data["expanded"] == 2
-
-        data, status = api.handle(
-            "POST", "/api/aiconfig/pull", {}, json.dumps({"items": []}).encode()
-        )
-        assert status == 400  # missing peer_id
-        data, status = api.handle("GET", "/api/aiconfig/nonsense", {}, b"")
-        assert status == 404
-    finally:
-        api.bind(None)
+    result = s.mgr.set_profiles(
+        ["claude_code", "bogus", "claude_code"],
+        [str(tmp_path / "x"), "", str(tmp_path / "x"), str(tmp_path / "y")],
+    )
+    assert result["ok"] is True
+    assert result["tools"] == ["claude_code"]
+    assert result["custom_paths"] == [str(tmp_path / "x"), str(tmp_path / "y")]
+    assert s.cfg.ai_config_tools == ["claude_code"]
+    assert s.cfg.ai_config_custom_paths == [str(tmp_path / "x"), str(tmp_path / "y")]
+    assert s.saved == [1]
 
 
-def test_api_profiles_get_and_post(tmp_path, tool_home):
-    from internal.web.api import aiconfig as api
-
+def test_manager_set_profiles_filters_dangerous_custom_paths(tmp_path):
+    """Runtime-side defence: a path saved before validation cannot become a root."""
     s = _StubMgr(tmp_path, roots=[str(tmp_path / "r")])
-    api.bind(s.mgr)
-    try:
-        data, status = api.handle("GET", "/api/aiconfig/profiles", {}, b"")
-        assert status == 200
-        assert data["ok"] is True
-        assert data["tools"] == ai_profiles.TOOLS  # single source of truth
-        assert data["enabled"] == []  # no built-ins enabled yet
-        assert data["custom_paths"] == [str(tmp_path / "r")]
-
-        # POST normalizes + persists + recollects + rebroadcasts
-        data, status = api.handle(
-            "POST",
-            "/api/aiconfig/profiles",
-            {},
-            json.dumps(
-                {
-                    "tools": ["claude_code", "bogus", "claude_code"],
-                    "custom_paths": ["~/x", "", "~/x", "~/y"],
-                }
-            ).encode(),
-        )
-        assert status == 200
-        assert data["tools"] == ["claude_code"]
-        assert data["custom_paths"] == ["~/x", "~/y"]
-        assert "broadcast_to" in data
-        assert s.cfg.ai_config_tools == ["claude_code"]
-        assert s.cfg.ai_config_custom_paths == ["~/x", "~/y"]
-        assert s.saved == [1]
-    finally:
-        api.bind(None)
+    # `/etc` is a POSIX system tree; on Windows it resolves to <drive>:\etc,
+    # which is not a system directory there.  The save-time policy
+    # (`is_safe_ai_custom_path`) refuses the literal on every platform; this
+    # runtime filter is platform-resolved, so the case is asserted where it is
+    # a system tree.  (It is covered unconditionally in the settings tests.)
+    dangerous = ["~", "~/.ssh", "/"]
+    if os.name != "nt":
+        dangerous.append("/etc")
+    result = s.mgr.set_profiles([], [*dangerous, str(tmp_path / "ok")])
+    assert result["ok"] is True
+    assert result["custom_paths"] == [str(tmp_path / "ok")]
+    assert s.cfg.ai_config_custom_paths == [str(tmp_path / "ok")]
 
 
 # ------------------------------------------------------------- local manager
@@ -1394,65 +1393,30 @@ def test_open_posix_branches_use_open_and_xdg_open(tmp_path, monkeypatch):
 # ------------------------------------------------------- local REST layer
 
 
-def test_local_routes_via_rest(tmp_path):
-    from internal.web.api import aiconfig as api
-
+def test_local_manager_roundtrip_without_rest(tmp_path):
+    """The local listing/read/save/trash functions the removed REST handlers
+    wrapped still work — they are what RPC `ai.local.*` calls."""
     s = _StubMgr(tmp_path, roots=[str(tmp_path / "r")], data_dir=tmp_path)
     _mk(tmp_path / "r", "CLAUDE.md", b"# rules\n")
-    api.bind(s.mgr)
-    try:
-        # GET /api/aiconfig/local
-        data, status = api.handle("GET", "/api/aiconfig/local", {}, b"")
-        assert status == 200
-        assert set(data) == {"collected_at", "tools", "custom_paths", "roots", "entries"}
-        assert len(data["entries"]) == 1
+    listing = s.mgr.local_listing()
+    assert set(listing) == {"collected_at", "tools", "custom_paths", "roots", "entries"}
+    assert len(listing["entries"]) == 1
 
-        # GET /api/aiconfig/local/item
-        data, status = api.handle(
-            "GET", "/api/aiconfig/local/item", {"tool": ["custom"], "rel_path": ["CLAUDE.md"]}, b""
-        )
-        assert status == 200 and data["content"] == "# rules\n"
-        data, status = api.handle(
-            "GET", "/api/aiconfig/local/item", {"tool": ["custom"], "rel_path": ["nope.md"]}, b""
-        )
-        assert status == 404 and data["error"] == "not_found"
-        data, status = api.handle(
-            "GET",
-            "/api/aiconfig/local/item",
-            {"tool": ["custom"], "rel_path": ["../escape.md"]},
-            b"",
-        )
-        assert status == 400 and data["error"] == "no_local_root"
+    result = s.mgr.local_read("custom", "CLAUDE.md")
+    assert result["ok"] is True and result["content"] == "# rules\n"
+    missing = s.mgr.local_read("custom", "nope.md")
+    assert missing == {"ok": False, "error": "not_found"}
+    escape = s.mgr.local_read("custom", "../escape.md")
+    assert escape == {"ok": False, "error": "no_local_root"}
 
-        # POST /api/aiconfig/local/save
-        data, status = api.handle(
-            "POST",
-            "/api/aiconfig/local/save",
-            {},
-            json.dumps(
-                {"tool": "custom", "rel_path": "CLAUDE.md", "content": "# saved\n"}
-            ).encode(),
-        )
-        assert status == 200 and data["ok"] is True
-        assert (tmp_path / "r" / "CLAUDE.md").read_text(encoding="utf-8") == "# saved\n"
+    saved = s.mgr.local_save("custom", "CLAUDE.md", "# saved\n")
+    assert saved["ok"] is True
+    assert (tmp_path / "r" / "CLAUDE.md").read_text(encoding="utf-8") == "# saved\n"
 
-        # POST /api/aiconfig/local/trash
-        data, status = api.handle(
-            "POST",
-            "/api/aiconfig/local/trash",
-            {},
-            json.dumps({"tool": "custom", "rel_path": "CLAUDE.md"}).encode(),
-        )
-        assert status == 200 and data["ok"] is True
-        assert Path(data["trashed_to"]).exists()
-        assert not (tmp_path / "r" / "CLAUDE.md").exists()
-
-        # unbound -> 503
-        api.bind(None)
-        data, status = api.handle("POST", "/api/aiconfig/local/save", {}, b"{}")
-        assert status == 503
-    finally:
-        api.bind(None)
+    trashed = s.mgr.local_trash("custom", "CLAUDE.md")
+    assert trashed["ok"] is True
+    assert Path(trashed["trashed_to"]).exists()
+    assert not (tmp_path / "r" / "CLAUDE.md").exists()
 
 
 # ══════════════════════════════════════════════════
@@ -1857,4 +1821,3 @@ def test_local_listing_stores_the_scan_it_just_did(tmp_path):
     assert "AGENTS.md" in stored  # ...and so does the peer
     wire = {e["rel_path"] for e in s.mgr.build_inv_payload()["entries"]}
     assert "AGENTS.md" in wire
-

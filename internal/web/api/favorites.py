@@ -71,6 +71,24 @@ def _string(data, name):
     return value
 
 
+#: Per-field ceilings for a favourite, the same ones the sync layer and the
+#: sidecar's favourites adapter enforce (``favorites_sync.MAX_TITLE`` /
+#: ``MAX_CONTENT`` / ``MAX_GROUP``).  The web route used to accept any string
+#: length up to the 32 MiB request-body cap, so a phone could grow the SQLite
+#: store and every future sync snapshot without bound.
+_FAVORITE_FIELD_LIMITS = {"title": 256, "content": 65536, "group": 128}
+
+
+def _bounded_field(data, name, *, strip=False):
+    value = _string(data, name)
+    if strip:
+        value = value.strip()
+    limit = _FAVORITE_FIELD_LIMITS[name]
+    if len(value) > limit:
+        raise ValueError(f"{name} must be at most {limit} characters")
+    return value
+
+
 def get_favorites(query_str=None, group_str=None):
     """The favourites library, optionally narrowed the way the window narrows it.
 
@@ -126,9 +144,9 @@ def get_favorites(query_str=None, group_str=None):
 def add_favorite(body):
     try:
         data = _body(body)
-        title = _string(data, "title").strip()
-        content = _string(data, "content")
-        group = _string(data, "group").strip()
+        title = _bounded_field(data, "title", strip=True)
+        content = _bounded_field(data, "content")
+        group = _bounded_field(data, "group", strip=True)
         if not title and not content:
             raise ValueError("title or content is required")
     except ValueError as exc:
@@ -163,7 +181,9 @@ def update_favorite(body):
         if not favorite_id:
             raise ValueError("id is required")
         changes = {
-            name: _string(data, name) for name in ("title", "content", "group") if name in data
+            name: _bounded_field(data, name)
+            for name in ("title", "content", "group")
+            if name in data
         }
         if "position" in data:
             try:
@@ -219,7 +239,7 @@ def _changes(item):
     changes = {}
     for name in ("title", "content", "group"):
         if name in item:
-            changes[name] = _string(item, name)
+            changes[name] = _bounded_field(item, name)
     if "position" in item:
         position = item["position"]
         if isinstance(position, bool) or not isinstance(position, int) or position < 0:

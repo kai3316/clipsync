@@ -314,13 +314,32 @@ const healthLabel = computed(() => {
   return t("检查网络");
 });
 const devicesOnline = computed(() => overview.value?.connected_count || 0);
+/** W1: relayed sends queued for peers that are away.  Read from the delivery
+ *  mirror, the same total the window's bottom bar and the per-device rows use,
+ *  so the overview cannot claim a different number from the rest of the app.
+ *  A host without the relay ledger leaves it at zero and nothing is drawn. */
+const pendingDelivery = computed(() => {
+  const total = Number(props.store.delivery?.total || 0);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+});
 /** What the device slot says, and its three cases are three next steps: devices
  * here, devices paired but away, or nothing paired yet.  A zero is said as a way
  * to pair rather than as a number to look at. */
 const deviceLine = computed(() => {
   const paired = overview.value?.paired_count || 0;
-  if (devicesOnline.value > 0) return t("{count} 台设备在线", { count: devicesOnline.value });
-  if (paired > 0) return t("已配对 {count} 台 · 当前离线", { count: paired });
+  const pending = pendingDelivery.value;
+  if (devicesOnline.value > 0) {
+    return pending > 0
+      ? t("{count} 台设备在线 · 待补发 {pending}", { count: devicesOnline.value, pending })
+      : t("{count} 台设备在线", { count: devicesOnline.value });
+  }
+  if (paired > 0) {
+    // Offline/asleep: this window cannot tell a sleeping machine from one that
+    // is simply away, and the queued rows go out once it returns either way.
+    return pending > 0
+      ? t("已配对 {count} 台 · 离线/休眠中 · 待补发 {pending}", { count: paired, pending })
+      : t("已配对 {count} 台 · 当前离线", { count: paired });
+  }
   return t("还没有配对设备 · 去配对");
 });
 
@@ -396,6 +415,17 @@ const attention = computed<AttentionRow[]>(() => {
     rows.push({
       id: "pairing", text: t("有 {count} 个配对请求等待确认", { count: pending }),
       action: "devices", actionLabel: t("去处理"),
+    });
+  }
+  // A queue for a peer that is away is not visible on this page anywhere else
+  // except the status line's pending number: said once as what it means and
+  // what will happen, so a reader who copied a clip and saw nothing arrive can
+  // find out that it is queued rather than lost.
+  if (pendingDelivery.value > 0) {
+    rows.push({
+      id: "delivery",
+      text: t("有 {count} 条内容待补发：离线/休眠中，上线后自动补发", { count: pendingDelivery.value }),
+      action: "devices", actionLabel: t("去查看"),
     });
   }
   return rows;

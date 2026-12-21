@@ -121,7 +121,14 @@ def test_chat_async_responses_are_bound_to_the_open_conversation():
         assert "var sessionId = chatOpenSession;" in body
         assert "generation === chatGeneration && sessionId === chatOpenSession" in body
         assert body.count("if (!current()) return;") >= 3
-    assert "getJson('/api/phone-chat/messages?after_id=0&mark_read=1')" in load
+    # Marking the conversation read is a write: it goes through the
+    # same-origin POST route, followed by a side-effect-free GET.
+    assert "apiFetch('/api/phone-chat/read', { method: 'POST'" in load
+    assert "getJson('/api/phone-chat/messages?after_id=0')" in load
+    assert "mark_read=1" not in load
+    assert load.index("apiFetch('/api/phone-chat/read'") < load.index(
+        "getJson('/api/phone-chat/messages?after_id=0')"
+    )
     assert "if (!current()) return;" in load
     opened = function("chatOpen")
     backed = function("chatBack")
@@ -240,3 +247,53 @@ def test_all_seven_tabs_fit_and_the_chat_conversation_fills_the_screen():
     assert "chatView.querySelector('.chat-conv__msgs')" in scroll
     assert "chatSessions: ZH ? '附近会话' : 'Nearby sessions'," in text
     assert "chatEmptySessions: ZH ? '暂无附近会话' : 'No nearby sessions'," in text
+
+
+# ── service worker: no token-bearing HTML in Cache Storage ────────────────
+
+SW = ROOT / "internal" / "web" / "static" / "sw.js"
+
+
+def test_service_worker_never_caches_token_bearing_html():
+    """The HTML document has the auth token injected into its body and its URL.
+    Caching it persisted a reusable credential across sessions and rotations,
+    so navigations are network-only now; the cache version is bumped so old
+    cache entries are purged on activate."""
+    sw = SW.read_text(encoding="utf-8")
+    assert "var CACHE = 'clipsync-shell-v3';" in sw
+    assert "clipsync-shell-v2" not in sw.split("var CACHE")[0]
+
+    nav_start = sw.index("if (request.mode === 'navigate')")
+    nav_block = sw[nav_start:sw.index("// Static shell asset", nav_start)]
+    assert "cache.put" not in nav_block
+    assert "OFFLINE_PAGE" in nav_block
+    # No token-bearing response is ever written by the navigation branch.
+    assert "response.clone()" not in nav_block
+
+
+def test_service_worker_offline_fallback_always_resolves_to_a_response():
+    """The old `hit || caches.match(...) || caches.match('/')` chain resolved
+    undefined when nothing was cached (respondWith then rejected).  Every
+    fallback step now yields a Response, with a self-contained offline page as
+    the last resort."""
+    sw = SW.read_text(encoding="utf-8")
+    assert "return hit || caches.match('/index.html') || caches.match('/');" not in sw
+    assert "return hit || new Response(OFFLINE_PAGE, {" in sw
+    assert "status: 503" in sw
+    assert "Content-Type': 'text/html; charset=utf-8'" in sw
+    # The offline page is inline and carries no credential or external asset.
+    assert "var OFFLINE_PAGE = '<!doctype html>" in sw
+    offline = sw[sw.index("var OFFLINE_PAGE"):sw.index("self.addEventListener('install'")]
+    assert "token" not in offline.lower()
+    assert "src=" not in offline and "href=" not in offline
+
+
+def test_service_worker_caches_assets_under_token_less_keys():
+    sw = SW.read_text(encoding="utf-8")
+    shell_start = sw.index("if (isShellAsset(url.pathname))")
+    shell_block = sw[shell_start:]
+    assert "var assetKey = new Request(url.origin + url.pathname);" in shell_block
+    assert "cache.put(assetKey, response.clone())" in shell_block
+    assert "caches.match(assetKey)" in shell_block
+    # Offline misses on an uncached asset still answer with a Response.
+    assert "return hit || Response.error();" in shell_block

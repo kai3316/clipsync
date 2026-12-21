@@ -3,6 +3,14 @@
  * The links are stable, versionless names under Cloudflare's /download/
  * prefix; this file only adds the recommendation.  Without JavaScript every
  * link is still a working download.
+ *
+ * Detection is deliberately conservative.  User-Agent Client Hints name the
+ * CPU architecture on Chromium browsers; Safari and Firefox do not expose
+ * them.  There is no trustworthy fallback for macOS: Safari reports
+ * "Intel Mac OS X" on Apple silicon too, and Firefox reports an Intel user
+ * agent on both architectures.  Guessing from the UA is how Intel Macs were
+ * being recommended the arm64 build, so an unknown architecture gets no
+ * recommendation at all and the reader picks a build themselves.
  */
 (() => {
   const zh = (document.documentElement.lang || "").toLowerCase().startsWith("zh");
@@ -10,11 +18,13 @@
     ? {
         detected: (name, arch) => `检测到 ${name}（${arch}），推荐版本已标出。`,
         choose: "选择适合你的版本，全部由 Cloudflare 提供下载。",
+        unknown: "未能识别你的处理器架构，请手动选择适合你机器的版本（Apple 芯片 / Intel / x86_64 / ARM64）。",
         badge: "推荐",
       }
     : {
         detected: (name, arch) => `${name} (${arch}) detected — the recommended build is marked.`,
         choose: "Pick the build that fits your machine. All downloads are hosted by Cloudflare.",
+        unknown: "Could not detect your CPU architecture — pick the build that matches your machine (Apple silicon / Intel / x86_64 / ARM64).",
         badge: "Recommended",
       };
 
@@ -32,40 +42,34 @@
         : "other";
 
   async function architecture() {
-    if (platform === "macos") {
-      try {
-        const values = await navigator.userAgentData?.getHighEntropyValues?.(["architecture"]);
-        if (values?.architecture === "x86") return "x64";
-        if (values?.architecture === "arm") return "arm64";
-      } catch {
-        /* fall through to the common case */
-      }
-      return "arm64";
+    // Windows ships a single x64 installer; it also runs on Windows on ARM.
+    if (platform === "windows") return "x64";
+    if (platform === "other") return "";
+    try {
+      const values = await navigator.userAgentData?.getHighEntropyValues?.(["architecture"]);
+      if (values?.architecture === "x86") return "x64";
+      if (values?.architecture === "arm") return "arm64";
+    } catch {
+      /* fall through: the architecture stays unknown */
     }
-    if (platform === "linux") {
-      try {
-        const values = await navigator.userAgentData?.getHighEntropyValues?.(["architecture"]);
-        if (values?.architecture === "arm") return "arm64";
-      } catch {
-        /* fall through to x64 */
-      }
-    }
-    return "x64";
+    return "";
   }
 
   architecture().then((arch) => {
     const key =
       platform === "windows"
         ? "windows-x64"
-        : platform === "macos"
+        : platform === "macos" && arch
           ? `macos-${arch}`
-          : platform === "linux"
+          : platform === "linux" && arch
             ? `linux-${arch}-appimage`
             : "";
 
     const link = links.find((item) => item.dataset.download === key);
     if (!link) {
-      if (note) note.textContent = text.choose;
+      // No recommendation when the architecture is unknown: an unmarked card
+      // and the "pick a build" note are truthful; the wrong build is not.
+      if (note) note.textContent = platform === "macos" || platform === "linux" ? text.unknown : text.choose;
       return;
     }
 

@@ -225,6 +225,53 @@ class TestWhatIsRefused:
         assert assembler.add(transfer_id, 1, 3, b"y" * 8, "peer") is None
         assert assembler.pending_count() == 0, "the over-cap assembly is dropped, not grown"
 
+    def test_the_first_chunk_alone_cannot_bypass_the_frame_cap(self):
+        """A single oversized first chunk used to be stored past max_bytes.
+
+        The new-assembly branch had no cap check: ``max_bytes=100`` accepted a
+        500-byte chunk, reported the frame complete and returned all 500 bytes.
+        """
+        transfer_id = mint_clip_transfer_id()
+        assembler = ClipChunkAssembler(max_bytes=100)
+
+        assert assembler.add(transfer_id, 0, 1, b"x" * 500, "peer") is None
+        assert assembler.pending_count() == 0
+        assert assembler.missing(transfer_id) is None
+
+        # Nothing was stored under a half-open state either.
+        assert assembler.add(transfer_id, 0, 2, b"x" * 101, "peer") is None
+        assert assembler.pending_count() == 0
+
+    def test_exactly_max_bytes_is_still_accepted_in_one_chunk(self):
+        assembler = ClipChunkAssembler(max_bytes=100)
+        transfer_id = mint_clip_transfer_id()
+        assert assembler.add(transfer_id, 0, 1, b"x" * 100, "peer") == b"x" * 100
+        assert assembler.pending_count() == 0
+
+    def test_an_oversized_first_chunk_does_not_evict_or_disturb_a_real_assembly(self):
+        """The four-slot ceiling made a bogus first chunk a denial of service."""
+        assembler = ClipChunkAssembler(max_bytes=100)
+        real = mint_clip_transfer_id()
+        assert assembler.add(real, 0, 2, b"r" * 60, "peer") is None
+        assert assembler.pending_count() == 1
+
+        for _ in range(MAX_ASSEMBLIES * 4):
+            bogus = mint_clip_transfer_id()
+            assert assembler.add(bogus, 0, 1, b"x" * 101, "peer") is None
+
+        assert assembler.pending_count() == 1
+        assert assembler.missing(real) == [1]
+        assert assembler.add(real, 1, 2, b"r" * 40, "peer") == b"r" * 100
+
+    def test_the_cumulative_cap_still_applies_when_individual_chunks_fit(self):
+        """First chunk under the cap, cumulative over it: still dropped."""
+        assembler = ClipChunkAssembler(max_bytes=100)
+        transfer_id = mint_clip_transfer_id()
+        assert assembler.add(transfer_id, 0, 2, b"x" * 60, "peer") is None
+        assert assembler.pending_count() == 1
+        assert assembler.add(transfer_id, 1, 2, b"x" * 41, "peer") is None
+        assert assembler.pending_count() == 0
+
     def test_only_the_newest_assemblies_are_kept(self):
         assembler = ClipChunkAssembler()
         ids = [mint_clip_transfer_id() for _ in range(MAX_ASSEMBLIES + 1)]

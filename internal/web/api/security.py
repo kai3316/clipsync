@@ -438,6 +438,157 @@ def is_safe_receive_dir(path: str) -> tuple[bool, str]:
     return True, ""
 
 
+#: Longest single AI-config custom watch path the settings surface accepts.
+#: The profile table caps the *count* (``ai_profiles.MAX_CUSTOM_PATHS``); this
+#: caps one entry so a malformed frame cannot ask the collector to stat a
+#: megabyte-long path.
+MAX_AI_CUSTOM_PATH_LEN = 4096
+
+#: Longest ``ai_config_tools`` value accepted, mirroring the RPC frame bound.
+MAX_AI_TOOL_KEYS = 32
+
+#: POSIX system trees, checked against the *literal* spelling before
+#: realpath resolution.  On Windows ``/etc`` resolves to ``<current drive>:\etc``
+#: which is not a system directory there, so a cross-platform blocklist that
+#: only looked at resolved paths let the exact value the audit named through.
+#: The literal check only rejects values written in POSIX-root form; a real
+#: Windows folder such as ``C:\dev`` is judged by the resolved Windows policy
+#: and is not caught by the POSIX ``/dev`` entry.
+_POSIX_SYSTEM_TREES = (
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/var",
+    "/sys",
+    "/proc",
+    "/dev",
+    "/boot",
+    "/root",
+    "/system",
+    "/library",
+    "/private",
+)
+
+
+def _posix_literal_system_tree(text: str) -> bool:
+    raw = text.replace("\\", "/")
+    if not raw.startswith("/"):
+        return False
+    import posixpath
+
+    collapsed = "/" + posixpath.normpath(raw).lstrip("/")
+    low = collapsed.lower()
+    return any(low == tree or low.startswith(tree + "/") for tree in _POSIX_SYSTEM_TREES)
+
+
+def _home_container_roots(home: Path) -> list[Path]:
+    """Directories whose immediate children are users' home directories."""
+    containers = {home.parent, _real("/home"), _real("/Users")}
+    if os.name == "nt":
+        drive = os.path.splitdrive(str(home))[0]
+        if drive:
+            containers.add(_real(os.path.join(drive + os.sep, "Users")))
+    return [c for c in containers if c != home and c != Path(c.anchor)]
+
+
+def is_safe_ai_custom_path(path) -> tuple[bool, str]:
+    """Whether *path* may be saved as an AI-config custom watch root.
+
+    A custom watch root is collected, hashed and served to paired peers, so it
+    carries the same "not the whole home directory, not a credentials dotdir,
+    not a system/autostart location" policy as the receive directory (see
+    :func:`is_safe_receive_dir`).  The well-known AI tool dotdirs stay reachable
+    through their built-in profiles; a *custom* root is an ordinary user
+    folder, which is what the older validator (dedupe + truncate only) let a
+    LAN token holder turn into ``~`` or ``~/.ssh``.
+
+    Returns ``(True, "")`` or ``(False, reason)``.
+    """
+    if not isinstance(path, str):
+        return False, "type"
+    text = path.strip()
+    if not text:
+        return False, "empty"
+    if len(text) > MAX_AI_CUSTOM_PATH_LEN:
+        return False, "too_long"
+    if "\x00" in text:
+        return False, "unresolvable"
+    if _posix_literal_system_tree(text):
+        return False, "system_directory"
+    ok, why = is_safe_receive_dir(text)
+    if not ok:
+        return False, why
+    # Parent-of-home is the gap the resolved blocklist alone leaves open:
+    # `~/..` is `/home` (or `C:\Users`), which is not itself "the home
+    # directory" nor a listed other user's home, yet walking it recursively
+    # reads every other account's files.  Any ancestor of home is refused, as
+    # are the container directories themselves.
+    resolved = _real(text)
+    home = _real(os.path.expanduser("~"))
+    if home == resolved or home.is_relative_to(resolved):
+        return False, "home_directory"
+    for container in _home_container_roots(home):
+        # The container itself, or any directory under it that is not under
+        # this user's own home, belongs to (or is reserved for) another
+        # account — including a home that does not exist yet.
+        if resolved == container or (
+            resolved.is_relative_to(container) and not resolved.is_relative_to(home)
+        ):
+            return False, "other_users_home"
+    return True, ""
+
+
+def normalize_ai_custom_paths(paths) -> tuple[list[str] | None, str]:
+    """Normalize + safety-check the ``ai_config_custom_paths`` list.
+
+    Returns ``(cleaned, "")`` or ``(None, error)``.  Empties and duplicates are
+    dropped the same way ``ai_profiles.validate_custom_paths`` always did, but
+    an unsafe entry rejects the whole save instead of being silently kept.
+    Shared by the HTTP settings surface, the RPC ``settings.update`` path and
+    ``Application.update_ai_profiles`` (``ai.profiles.update``) so all three
+    enforce one policy.
+    """
+    from internal.sync import ai_profiles
+
+    if not isinstance(paths, list):
+        return None, "ai_config_custom_paths_type"
+    if len(paths) > ai_profiles.MAX_CUSTOM_PATHS:
+        return None, "ai_config_custom_paths_too_many"
+    cleaned: list[str] = []
+    for raw in paths:
+        if not isinstance(raw, str):
+            return None, "ai_config_custom_paths_type"
+        text = raw.strip()
+        if not text or text in cleaned:
+            continue
+        ok, why = is_safe_ai_custom_path(text)
+        if not ok:
+            return None, "ai_config_custom_paths_" + why
+        cleaned.append(text)
+    return cleaned, ""
+
+
+def normalize_ai_tool_keys(keys) -> tuple[list[str] | None, str]:
+    """Normalize + bound the ``ai_config_tools`` list.
+
+    Unknown keys are dropped (the profile table is the authority, as it always
+    was), but a malformed value or an over-long list is refused explicitly
+    rather than silently truncated.
+    """
+    from internal.sync import ai_profiles
+
+    if not isinstance(keys, list):
+        return None, "ai_config_tools_type"
+    if len(keys) > MAX_AI_TOOL_KEYS:
+        return None, "ai_config_tools_too_many"
+    if any(not isinstance(item, str) or len(item) > 128 for item in keys):
+        return None, "ai_config_tools_type"
+    return ai_profiles.validate_tool_keys(keys), ""
+
+
 def blocked_address_reason(ip_text: str) -> str:
     """Why a connection to *ip_text* is refused, or ``""`` when it is allowed.
 

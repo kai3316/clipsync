@@ -49,6 +49,11 @@
 
 <main class="wrap">
 
+  <aside class="maintenance" role="note">
+    <p><strong>Final release 1.4.6 · no longer maintained (2026-12-21)</strong></p>
+    <p>This is the last version of ClipSync. There will be no new features, compatibility updates or security updates; security reports are no longer guaranteed a response or fix after 2026-12-21. The existing 1.4.6 installers, update manifest and source stay as-is; GitHub Releases and the R2 mirror are best-effort with no long-term availability guarantee. If <code>kai3316.dpdns.org</code> / <code>dl.kai3316.dpdns.org</code> or R2 stops working, use <a href="https://github.com/kai3316/clipsync/releases">GitHub Releases</a>. The update manifest is read from GitHub first with R2 as fallback; nothing installs in the background, an install only happens after your click, and an update from a peer only prompts until you click "Install now". The sponsor page remains only as a thank-you for past work, not a promise of continued maintenance. See the <a href="https://github.com/kai3316/clipsync/blob/master/docs/FINAL-MAINTENANCE.md">final maintenance notice</a>.</p>
+  </aside>
+
   <section class="hero">
     <div>
       <p class="eyebrow">Clipboard across devices · Windows / macOS / Linux</p>
@@ -409,6 +414,11 @@
     </div>
 
     <p class="download-note" data-download-detect>Pick the build that fits your machine. All downloads are hosted by Cloudflare.</p>
+    <div class="download-notes">
+      <p><b>macOS</b>: macOS 12 (Monterey) or later; pick the Apple silicon or Intel build. The app is only ad-hoc signed and not notarized by Apple, so Gatekeeper blocks the first launch: on macOS 15 and later use System Settings → Privacy &amp; Security → Security → "Open Anyway"; on macOS 12–14 right-click → Open in Finder. If it still says damaged, run <code class="mono">xattr -dr com.apple.quarantine /Applications/ClipSync.app</code>. Allow Local Network access on first launch.</p>
+      <p><b>Windows</b>: the installer has no Authenticode signature. When SmartScreen says "Windows protected your PC", click More info → Run anyway. After downloading, run <code class="mono">Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code> and compare it with the digest in the release notes.</p>
+      <p><b>Linux</b>: the <code class="mono">.deb</code> depends on <code class="mono">libayatana-appindicator3-1</code>, <code class="mono">libwebkit2gtk-4.1-0</code>, <code class="mono">libgtk-3-0</code> and <code class="mono">xclip</code>, and recommends <code class="mono">wl-clipboard</code> (needed on Wayland; apt installs Recommends by default, otherwise run <code class="mono">sudo apt install wl-clipboard</code>). The AppImage installs neither, so add <code class="mono">xclip</code> (X11) or <code class="mono">wl-clipboard</code> (Wayland) yourself. Linux ARM64 is best-effort; if it is missing, use x64 or check Releases.</p>
+    </div>
   </div>
 </section>
 
@@ -451,7 +461,15 @@
       </details>
       <details class="faq-item">
         <summary>macOS says the app cannot be verified. What now?</summary>
-        <p>Right-click ClipSync in Finder, choose Open and confirm. If it still says the app is damaged, run <code class="mono">xattr -dr com.apple.quarantine /Applications/ClipSync.app</code> in Terminal and open it again.</p>
+        <p>ClipSync is only ad-hoc signed and not notarized by Apple, so Gatekeeper blocks the first launch. <b>macOS 15 (Sequoia) and later</b>: open System Settings → Privacy &amp; Security → Security, click "Open Anyway" next to the blocked ClipSync, enter your password and click "Open Anyway" again; macOS 15 removed the Finder right-click → Open bypass. <b>macOS 12–14</b>: right-click ClipSync in Finder, choose Open and confirm. If it still says the app is damaged, run <code class="mono">xattr -dr com.apple.quarantine /Applications/ClipSync.app</code> in Terminal and open it again. macOS 12 (Monterey) or later is required.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Windows says "Windows protected your PC" — or how do I check the installer?</summary>
+        <p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code class="mono">Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code> (or <code class="mono">certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Clipboard does not work on Linux?</summary>
+        <p>X11 sessions need <code class="mono">xclip</code>; Wayland sessions need <code class="mono">wl-clipboard</code>. With the <code class="mono">.deb</code>, Depends installs <code class="mono">xclip</code> and Recommends installs <code class="mono">wl-clipboard</code>; if apt is configured without Recommends, or clipboard access still fails on Wayland, run <code class="mono">sudo apt install wl-clipboard</code>. The AppImage installs neither, so install the one your session needs.</p>
       </details>
       <details class="faq-item">
         <summary>Is ClipSync free?</summary>
@@ -463,9 +481,9 @@
 
 <section class="band sponsor-band">
   <div class="wrap">
-    <p class="eyebrow">Support the project</p>
+    <p class="eyebrow">Thank you</p>
     <h2>If ClipSync helps you</h2>
-    <p class="lede">There are no ads and no account. Your support keeps it maintained and improving.</p>
+    <p class="lede">The project is no longer maintained — 1.4.6 is the final release. There are no ads and no account; the sponsor page remains only as a thank-you for past work, not a promise of continued maintenance or updates.</p>
     <p class="cta"><a class="btn btn-primary" href="sponsor/?lang=en">Ways to support</a></p>
   </div>
 </section>
@@ -480,6 +498,7 @@
     <a href="https://github.com/kai3316/clipsync">GitHub</a>
     <a href="https://github.com/kai3316/clipsync/releases">Releases</a>
     <a href="https://github.com/kai3316/clipsync/blob/master/README_en.md">README</a>
+    <a href="https://github.com/kai3316/clipsync/blob/master/docs/FINAL-MAINTENANCE.md">Maintenance notice</a>
     <a href="index.html">中文</a>
   </div>
 </footer>

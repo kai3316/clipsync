@@ -140,6 +140,17 @@ KEEPALIVE_COUNT = 6  # TCP keepalive: failed probes before declaring the connect
 # with silent TLS connections (they pass health checks: healthy TCP keeps
 # SO_ERROR clear).
 ANON_CONN_MAX_LIFE = 60
+# Hard ceiling on those connections, counted across everything this manager is
+# still responsible for (``_connections`` and ``_peers`` alike).  The lifetime
+# alone is not a bound: a LAN host could keep opening TLS connections that send
+# nothing and hold one recv thread, one socket and one PeerConnection each for
+# up to ``ANON_CONN_MAX_LIFE``, so the number alive at once has to be capped
+# too — and a connection past the ceiling is refused and closed immediately
+# rather than queued.  Anonymous connections are counted separately from
+# ``MAX_UNPAIRED_CONNECTIONS``: they are not pairing/nearby-chat candidates
+# (the receive gate drops every app frame from them), so sharing that budget
+# would let junk connections crowd out a real unpaired peer.
+MAX_ANON_CONNECTIONS = 32
 
 # Authenticated but unpaired peers may legitimately keep a pairing or nearby
 # chat alive.  Bound both their number and how long they may stay silent; any
@@ -295,18 +306,89 @@ WAKE_GAP_SECONDS = 60.0
 _TLS_SNI_HOSTNAME = "clipsync.local"
 
 
-def _looks_like_wake(wall_gap: float, mono_gap: float) -> bool:
+def _boot_clock() -> float | None:
+    """Read a clock that keeps running while this machine is asleep, or None.
+
+    ``time.monotonic()`` is not that clock everywhere: on Linux
+    ``CLOCK_MONOTONIC`` and on macOS ``mach_absolute_time`` both pause while
+    the system sleeps (the Mac log this project analysed showed exactly that:
+    ``Sleep/wake detected (wall gap=248s, monotonic gap=15s)``).  The wall
+    clock is what moved, but the wall clock also moves on a forward NTP step or
+    a manual clock change — and treating that as a wake tears down every
+    connection on a healthy network.  Each platform has a boot-time clock that
+    does count suspend and is not moved by a clock step; this reads it:
+
+    * Linux — ``CLOCK_BOOTTIME`` (monotonic plus time spent suspended).
+    * Windows — ``GetTickCount64()`` (documented to include sleep/hibernation;
+      ``time.monotonic()`` on modern CPython is QueryPerformanceCounter, whose
+      suspend behaviour is not something to rely on).
+    * macOS — ``mach_continuous_time()``, the suspend-inclusive twin of the
+      ``mach_absolute_time`` that ``time.monotonic()`` reads.
+
+    Any failure (an old kernel without ``CLOCK_BOOTTIME``, an unknown platform,
+    a ctypes hiccup) returns None: the caller then falls back to the wall-clock
+    comparison in :func:`_looks_like_wake`, which still detects a sleep on
+    Linux/macOS at the cost of a rare false reconnect on a clock step.  Never
+    raising is part of the contract — this runs on the health thread.
+    """
+    try:
+        if sys.platform.startswith("linux"):
+            clock_gettime = getattr(time, "clock_gettime", None)
+            boottime = getattr(time, "CLOCK_BOOTTIME", None)
+            if clock_gettime is None or boottime is None:
+                return None
+            return float(clock_gettime(boottime))
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetTickCount64.restype = ctypes.c_uint64
+            kernel32.GetTickCount64.argtypes = []
+            return float(kernel32.GetTickCount64()) / 1000.0
+        if sys.platform == "darwin":
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            continuous = libc.mach_continuous_time
+            continuous.restype = ctypes.c_uint64
+            continuous.argtypes = []
+
+            class _Timebase(ctypes.Structure):
+                _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+            info = _Timebase()
+            timebase = libc.mach_timebase_info
+            timebase.argtypes = [ctypes.POINTER(_Timebase)]
+            timebase.restype = ctypes.c_int
+            if timebase(ctypes.byref(info)) != 0 or not info.denom:
+                return None
+            return float(continuous()) * info.numer / info.denom / 1e9
+    except Exception:
+        return None
+    return None
+
+
+def _looks_like_wake(wall_gap: float, mono_gap: float, boot_gap: float | None = None) -> bool:
     """True if the health loop was frozen (system sleep), not merely re-clocked.
 
-    Neither clock alone is enough.  ``time.monotonic()`` includes suspend time
-    on Windows and macOS, so a large ``mono_gap`` is direct proof the loop
-    stopped running; on Linux ``CLOCK_MONOTONIC`` pauses during suspend, and the
-    only evidence is the wall clock having run far ahead of it.  Reading the
-    wall gap alone (the original check) fired a full reconnect sweep on any
-    forward NTP step, and a *backward* correction made the gap negative — so a
-    genuine sleep went unnoticed and every peer socket stayed dead until the
-    user restarted the app.
+    With *boot_gap* — the same interval read on :func:`_boot_clock`, which keeps
+    running across suspend and ignores clock steps — the evidence is direct:
+    a large boot gap is a real sleep, and a large ``mono_gap`` means the loop
+    itself was starved.  The wall clock is not evidence at all then, so a
+    forward NTP step (wall gap large, boot/monotonic gap normal) no longer
+    fires a reconnect sweep, and a backward correction still never does.
+
+    Without a boot clock (``boot_gap is None``: an unsupported platform or the
+    clock could not be read) the wall clock running far ahead of the monotonic
+    one is the only evidence a Linux/macOS-style suspend leaves, and a forward
+    clock step looks identical.  The fallback keeps the old behaviour there:
+    a rare unnecessary reconnect on a clock step is preferable to a sleeping Mac
+    never noticing that its sockets died.  The two-argument form of this
+    function is that fallback, which is why the existing tests can keep calling
+    it without a boot gap.
     """
+    if boot_gap is not None:
+        return mono_gap > WAKE_GAP_SECONDS or boot_gap > WAKE_GAP_SECONDS
     if mono_gap > WAKE_GAP_SECONDS:
         return True
     return (wall_gap - mono_gap) > WAKE_GAP_SECONDS
@@ -642,11 +724,23 @@ class PeerConnection:
                 try:
                     msg = self._frame_decoder(payload)
                     if msg and self._on_message:
-                        # Incoming pairing gate: only paired peers may send app-level
-                        # messages. Pairing happens via the connection's own identity
-                        # frames, not decoded app frames, so no legitimate pre-pairing
-                        # app frames exist. Dropping them stops unpaired LAN peers
-                        # from injecting clipboard / nav_url / file-dialog content.
+                        # Incoming trust gate.  A paired peer may send the app
+                        # frames its connection admits.  An unpaired (but
+                        # identity-authenticated) peer is limited to the
+                        # deliberately open families in
+                        # ``UNPAIRED_GATE_MSG_TYPES``: pairing lifecycle,
+                        # nearby chat, plain file offers and their chunks, and
+                        # the update/log exchanges.  That is a product decision,
+                        # not an oversight: nearby chat and open file receiving
+                        # are first-contact features, the update/log *transfers*
+                        # are licensed by a ledger this machine armed when it
+                        # asked (``set_update_guard`` / ``set_log_guard``), and
+                        # ``log_sharing`` decides whether a log is shared at all.
+                        # Everything else -- clipboard, nav_url, AI-config,
+                        # favourites, relay frames, ... -- is dropped for an
+                        # unpaired peer, so a fresh connection cannot inject
+                        # them.  The model is written out in
+                        # ``internal/security/pairing.py``.
                         if self._pairing_mgr is not None and not self._pairing_mgr.is_peer_paired(
                             self.device_id
                         ):
@@ -668,13 +762,19 @@ class PeerConnection:
                             # Nearby-chat messages also pass: they are consent-gated
                             # at the application layer (the receiving user must
                             # explicitly accept each chat invitation before any
-                            # content flows). ``file_chunk`` additionally passes so
-                            # chat file bytes can reach unpaired peers (the app
-                            # router gives chat right-of-first-refusal on it, and
-                            # FileTransferManager no-ops unknown transfer_ids, so
-                            # clipboard transfers still cannot be initiated by
-                            # unpaired peers). Every other app frame from an
-                            # unpaired peer is dropped.
+                            # content flows). ``file_request``/``file_chunk``
+                            # additionally pass so a plain file can reach an
+                            # unpaired peer: with ``file_open_to_all`` on (the
+                            # default) the transfer manager takes it on arrival like
+                            # a chat attachment, with it off it raises the accept
+                            # prompt, and chunks for an unknown transfer_id are
+                            # no-ops.  Update/log frames pass too; their *file*
+                            # landings are checked against the local ledger rather
+                            # than the sender's label, and an update blob is
+                            # verified against the signed release digest before it
+                            # can be installed.  Every other app frame from an
+                            # unpaired peer is dropped; ``pairing_confirm`` alone
+                            # additionally requires a proved identity (below).
                             msg_type = getattr(msg, "msg_type", "clipboard")
                             if msg_type == "pairing_confirm" and not self.identity_proved:
                                 logger.warning(
@@ -849,6 +949,9 @@ class TransportManager:
         self._stop_calls = 0
         self._last_health_tick = 0.0
         self._last_health_mono = 0.0
+        # Last reading of the suspend-inclusive clock, or None when this
+        # platform cannot provide one (see ``_boot_clock``).
+        self._last_health_boot: float | None = None
         self._peer_addresses: dict[str, tuple[str, str, int]] = {}
         self._peer_endpoints: dict[str, list[PeerEndpoint]] = {}
         # peer_id -> (name, address, port) for peers that dialed US, learned
@@ -1271,11 +1374,30 @@ class TransportManager:
                 conn.stop()
                 return False
             self._prune_workers()
-            if unpaired:
-                # Count started-but-not-yet-installed connections too.  The check
-                # and insertion share the lock, so concurrent handshakes cannot all
-                # pass a check against _peers and then exceed the ceiling.
-                active = self._connections | set(self._peers.values())
+            # Count started-but-not-yet-installed connections too.  The check
+            # and insertion share the lock, so concurrent handshakes cannot all
+            # pass a check against _peers and then exceed the ceiling.  A
+            # connection can be in both tables (``_peers`` holds it for the
+            # health sweep and ``_connections`` until its recv thread exits),
+            # so the two are unioned by object identity rather than added.
+            active = self._connections | set(self._peers.values())
+            if conn.is_anonymous:
+                # Unauthenticated connections never sent an identity frame.
+                # Nearby chat needs authenticated identities, so anonymous
+                # connections carry no app traffic at all (see the receive
+                # gate); they are still accepted briefly because that is how
+                # an older peer or a probe reaches the identity exchange, but
+                # only MAX_ANON_CONNECTIONS of them may be alive at once.
+                anonymous_count = sum(1 for item in active if item.is_anonymous)
+                if anonymous_count >= MAX_ANON_CONNECTIONS:
+                    logger.warning(
+                        "[%s] refusing anonymous connection: %d already active",
+                        conn.device_name,
+                        anonymous_count,
+                    )
+                    conn.stop()
+                    return False
+            elif unpaired:
                 unpaired_count = sum(self._is_unpaired(item) for item in active)
                 if unpaired_count >= MAX_UNPAIRED_CONNECTIONS:
                     logger.warning(
@@ -1348,6 +1470,13 @@ class TransportManager:
         try:
             key_path.write_text(identity.private_key_pem, encoding="ascii")
             cert_path.write_text(identity.certificate_pem, encoding="ascii")
+            if os.name != "nt":
+                # The scratch directory is already 0700; the private key file
+                # itself is narrowed to its owner as well (audit L3), so a
+                # stale file left by a crash is never readable under a wider
+                # umask.  Best-effort: the directory is the real barrier.
+                with contextlib.suppress(OSError):
+                    key_path.chmod(0o600)
 
             if server_side:
                 ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -1630,6 +1759,7 @@ class TransportManager:
                 # Wall time advances across sleep; monotonic is immune to NTP.
                 self._last_health_tick = time.time()
                 self._last_health_mono = time.monotonic()
+                self._last_health_boot = _boot_clock()
                 self._health_thread = self._start_worker(self._health_check_loop)
                 accept_threads = [
                     self._start_worker(self._accept_loop, (ssl_context, listener))
@@ -1823,7 +1953,9 @@ class TransportManager:
                     [requested], self._peer_endpoints.get(peer_id, [])
                 )
             self._peer_addresses[peer_id] = (peer_name, address, port)
-        logger.info("[%s] connecting to %s:%d (peer_id=%s)", peer_name, address, port, peer_id[:12])
+        logger.debug(
+            "[%s] connecting to %s:%d (peer_id=%s)", peer_name, address, port, peer_id[:12]
+        )
 
         def _connect():
             # The peer is free to answer with a name of its own (its identity
@@ -1838,7 +1970,7 @@ class TransportManager:
             real_peer_id = ""
             server_device_name = ""
             try:
-                logger.info("[%s] TCP connecting to %s:%d", peer_name, address, port)
+                logger.debug("[%s] TCP connecting to %s:%d", peer_name, address, port)
                 # Through `_dial`, not `socket.create_connection`: the socket has
                 # to be registered before it connects, or a stop during the dial
                 # has nothing to close and this thread outlives the teardown.
@@ -3107,7 +3239,7 @@ class TransportManager:
                 )
                 return
             peer_name, address, port = saved
-        logger.info(
+        logger.debug(
             "[%s] reconnect timer fired — reconnecting to %s:%d", peer_id[:12], address, port
         )
         self.connect_to_peer(peer_id, peer_name, address, port, explicit=False)
@@ -3121,27 +3253,40 @@ class TransportManager:
 
             now = time.time()  # wall clock — advances across sleep
             now_mono = time.monotonic()  # immune to clock adjustments
+            now_boot = _boot_clock()  # advances across sleep, ignores clock steps
             gap = now - self._last_health_tick
             mono_gap = now_mono - self._last_health_mono
+            boot_gap = (
+                now_boot - self._last_health_boot
+                if now_boot is not None and self._last_health_boot is not None
+                else None
+            )
             self._last_health_tick = now
             self._last_health_mono = now_mono
+            if now_boot is not None:
+                self._last_health_boot = now_boot
 
-            # Two independent signals, because no single clock covers every
-            # platform: on Windows/macOS monotonic includes suspend time, so a
-            # large mono_gap is itself proof the loop was frozen; on Linux
-            # CLOCK_MONOTONIC stops during suspend, and only the wall clock
-            # running ahead of it reveals the sleep.  Keying off the wall gap
-            # alone (as before) fired a full reconnect sweep on any forward NTP
-            # step, and — worse — a backward clock correction made `gap`
-            # negative, so a real sleep went undetected and every peer socket
-            # stayed dead until the user restarted the app.
-            slept = _looks_like_wake(gap, mono_gap)
+            # What decides is whether a clock that keeps running across suspend
+            # moved by more than a tick: a large `boot_gap` is a real sleep (its
+            # sockets are stale and have to be redialled), a large `mono_gap`
+            # means this loop itself was starved.  The wall clock is not used
+            # while that clock is available: reading it alone (as before) fired
+            # a full reconnect sweep on any forward NTP step, and a backward
+            # correction made `gap` negative so a real sleep went unnoticed —
+            # and the Mac logs show real sleeps present as a large wall gap
+            # beside a normal monotonic gap, the same shape as a forward clock
+            # step.  `_boot_clock` tells the two apart on Linux, Windows and
+            # macOS; where it cannot be read (`boot_gap is None`), the old
+            # wall-vs-monotonic comparison remains the fallback.  See
+            # `_looks_like_wake`.
+            slept = _looks_like_wake(gap, mono_gap, boot_gap)
             if slept:
                 logger.info(
-                    "Sleep/wake detected (wall gap=%.0fs, monotonic gap=%.0fs), "
-                    "recovering %d connections",
+                    "Sleep/wake detected (wall gap=%.0fs, monotonic gap=%.0fs, "
+                    "boot gap=%s), recovering %d connections",
                     gap,
                     mono_gap,
+                    f"{boot_gap:.0f}s" if boot_gap is not None else "n/a",
                     len(self._peers),
                 )
                 self._handle_wake()

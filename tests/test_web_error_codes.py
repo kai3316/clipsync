@@ -83,6 +83,11 @@ def test_the_code_set_is_small_and_stable():
         "bad_path",
         "failed",
         "server_error",
+        # W2-2: a destructive settings action arrived from a non-loopback
+        # HTTP client (LAN token).
+        "admin_action_local_only",
+        # mark_read moved off GET onto POST /api/phone-chat/read.
+        "use_post",
     }
 
 

@@ -404,3 +404,29 @@ def test_staging_a_collected_log_leaves_five_for_that_device(tmp_path):
     assert filed.name in names
     assert existing[0].name not in names, "the oldest copy made room"
     assert not saved.exists()
+
+
+def test_known_zeroconf_network_switch_noise_is_filtered_but_real_warnings_remain():
+    """macOS sleep/Wi-Fi switch makes zeroconf log socket warnings with tracebacks.
+
+    Those exact Errno 49/51/65 sendto messages are expected transitions and
+    used to dominate exported logs; other zeroconf warnings must still pass.
+    """
+    flt = logs_module._KnownZeroconfNetworkNoise()
+
+    def record(message):
+        return logging.LogRecord("zeroconf", logging.WARNING, __file__, 1, message, None, None)
+
+    assert not flt.filter(
+        record("Error with socket 19 (('0.0.0.0', 5353))): [Errno 65] No route to host")
+    )
+    assert not flt.filter(
+        record(
+            "Error with socket 43 (('192.168.31.238', 5353))): [Errno 49] "
+            "Can't assign requested address"
+        )
+    )
+    assert flt.filter(record("Some real zeroconf warning"))
+
+    logs_module._quiet_noisy_loggers()
+    assert logs_module._ZEROCONF_NOISE_FILTER in logging.getLogger("zeroconf").filters

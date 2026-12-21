@@ -3902,10 +3902,15 @@ def test_disconnect_is_announced_only_after_the_grace_window(rig, monkeypatch):
 
 
 def test_a_second_notice_inside_the_minimum_interval_is_suppressed(rig, monkeypatch, caplog):
-    """The final spam guard: two notices for one peer never land close together."""
+    """The final spam guard: two notices for one peer never land close together.
+
+    A suppressed flapping notice is diagnostic detail (DEBUG), not INFO: the
+    user's log used to get one INFO line per flap even though the notice itself
+    was already being coalesced.
+    """
     runtime, _, transport, _, _, _, events, *_ = rig
     clock = presence_clock(monkeypatch, runtime)
-    caplog.set_level(logging.INFO, logger="internal.infrastructure.runtime.lan")
+    caplog.set_level(logging.DEBUG, logger="internal.infrastructure.runtime.lan")
     transport.connected.add("remote")
     runtime._refresh()
     clock[0] += lan.PRESENCE_CONNECT_DELAY
@@ -3920,6 +3925,8 @@ def test_a_second_notice_inside_the_minimum_interval_is_suppressed(rig, monkeypa
     runtime._refresh()
     assert events_named(events, "device.disconnected") == []
     assert "Presence notice for remote (disconnected) suppressed" in caplog.text
+    suppressed = [r for r in caplog.records if "suppressed" in r.getMessage()]
+    assert suppressed and all(r.levelno == logging.DEBUG for r in suppressed)
 
     # The way back is suppressed the same way: still one notice in total.
     transport.connected.add("remote")
@@ -3929,6 +3936,8 @@ def test_a_second_notice_inside_the_minimum_interval_is_suppressed(rig, monkeypa
     assert len(events_named(events, "device.connected")) == 1
     assert "Presence notice for remote (connected) suppressed" in caplog.text
     assert events_named(events, "device.disconnected") == []
+    suppressed = [r for r in caplog.records if "suppressed" in r.getMessage()]
+    assert suppressed and all(r.levelno == logging.DEBUG for r in suppressed)
 
 
 def test_notify_device_connect_off_suppresses_notices_but_keeps_the_device_state(
@@ -6725,3 +6734,157 @@ def test_delivery_metadata_fast_path_matches_decoding_the_frame(rig, tmp_path, m
     )
     assert file_row["preview"] == expected_file["preview"]
     assert file_row["content_hash"] == expected_file["content_hash"]
+
+# ── M2 runtime side: unproved first contacts stay guard-limited (2026-12-21) ─
+
+
+def test_unproved_first_contact_log_request_is_refused_without_building_a_share(
+    rig, monkeypatch
+):
+    """M2: sharing is a setting, not the asker's claim; an unproved first
+    contact asking for the log gets only the refusal and no file is built."""
+    runtime, pairing, transport, *_ = rig
+    assert getattr(runtime.config, "log_sharing", False) is False
+    transport.connected.add("remote")
+    transport.unproved.add("remote")  # link established, identity NOT proved; unpaired
+    calls = []
+    monkeypatch.setattr(lan, "write_share_copy", lambda cfg: calls.append(cfg) or None)
+
+    transport.message(frame("log_request", version="1.0.5"), "remote")
+
+    assert calls == [], "no log copy may be built while sharing is off"
+    assert [m.msg_type for _, m in transport.sent] == ["log_denied"]
+    assert transport.sent[0][1]._raw_payload["reason"] == "disabled"
+
+
+def test_unproved_first_contact_update_answers_need_the_local_ledger(rig, monkeypatch, caplog):
+    """M2: update/log family answers are read only when this machine asked.
+
+    An unproved first contact's unsolicited ``update_verdict`` /
+    ``update_unavailable`` change nothing (no event, no warning, no ledger
+    change).  A newer same-platform ``update_offer`` is the designed M2 path:
+    this machine asks back and the ledger it arms is what licenses the blob.
+    """
+    runtime, pairing, transport, _, _, _, events, *_ = rig
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+    monkeypatch.setattr(lan, "_local_platform", lambda: ("windows", "amd64"))
+    monkeypatch.setattr(lan, "__version__", "1.0.8")
+    assert not runtime._update_outstanding_for("remote")
+
+    with caplog.at_level(logging.WARNING, logger=lan.__name__):
+        transport.message(
+            frame("update_verdict", verdict="refused", file_name="evil.exe"), "remote"
+        )
+        transport.message(frame("update_unavailable", reason="not_newer"), "remote")
+    assert not events_named(events, "update.peer_unavailable")
+    assert not [r for r in caplog.records if "refused the update we sent" in r.getMessage()]
+    assert not runtime._update_outstanding_for("remote")
+
+    transport.message(
+        frame("update_offer", version="1.0.9", os="windows", arch="amd64", has_asset=True),
+        "remote",
+    )
+    assert [m.msg_type for _, m in transport.sent] == ["update_request"]
+    assert runtime._update_outstanding_for("remote")
+
+
+def test_unproved_first_contact_cannot_get_a_log_or_update_blob_without_a_ledger(rig, tmp_path):
+    """M2: a ``kind="log"`` / ``kind="update"`` blob nobody asked for is refused."""
+    runtime, pairing, transport, *_ = rig
+    runtime.file_transfer._output_dir = tmp_path
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+    staged = []
+    runtime.set_update_sink(lambda path, sha256="": staged.append(path))
+
+    for kind in ("update", "log"):
+        transfer_id = kind * 5
+        transport.message(
+            decode_message(
+                encode_frame(
+                    {
+                        "msg_type": "file_request",
+                        "transfer_id": transfer_id,
+                        "file_name": f"{kind}-blob.bin",
+                        "file_size": 4,
+                        "mime_type": "application/octet-stream",
+                        "kind": kind,
+                        "sha256": "0" * 64,
+                    },
+                    source_device="remote",
+                )
+            ),
+            "remote",
+        )
+    assert staged == []
+    assert list(tmp_path.iterdir()) == []
+    rejected = sorted(
+        m._raw_payload["transfer_id"] for _, m in transport.sent if m.msg_type == "file_reject"
+    )
+    assert rejected == ["log" * 5, "update" * 5]
+
+
+def test_unproved_first_contact_plain_file_still_reaches_the_consent_prompt(rig):
+    """M2 keeps the nearby-file feature: ``file_open_to_all`` off prompts the
+    user; an unproved first contact does not silently bypass consent."""
+    runtime, pairing, transport, _, _, _, events, *_ = rig
+    runtime.file_transfer.set_file_open_to_all(False)
+    transport.connected.add("remote")
+    transport.unproved.add("remote")
+
+    transport.message(
+        frame(
+            "file_request",
+            transfer_id="f" * 32,
+            file_name="note.txt",
+            file_size=5,
+            mime_type="text/plain",
+        ),
+        "remote",
+    )
+
+    prompts = events_named(events, "transfer.request")
+    assert prompts and prompts[-1]["transfer_id"] == "f" * 32
+    assert [m.msg_type for _, m in transport.sent if m.msg_type == "file_accept"] == []
+    # And the default stays on: the feature the user asked to keep is still set.
+    assert getattr(runtime.config, "file_open_to_all", True) is True
+
+
+# ── W2a: repeated LAN runtime logs are debug/throttled, behaviour unchanged ─
+
+
+def test_a_flapping_heartbeat_warns_once_then_logs_debug_but_still_replaces(rig, caplog):
+    runtime, pairing, transport, *_ = rig
+    connect(pairing, transport)
+    stale = time.monotonic() - runtime.LAN_HEARTBEAT_TIMEOUT - 1
+    runtime._lan_heartbeats["remote"] = ("ping-1", stale)
+
+    with caplog.at_level(logging.DEBUG, logger=lan.__name__):
+        runtime._probe_lan_online()
+    first = [r for r in caplog.records if "stopped answering" in r.getMessage()]
+    assert [r.levelno for r in first] == [logging.WARNING]
+    assert transport.invalidated == ["remote"]
+
+    caplog.clear()
+    transport.connected.add("remote")
+    runtime._lan_heartbeats["remote"] = ("ping-2", stale)
+    with caplog.at_level(logging.DEBUG, logger=lan.__name__):
+        runtime._probe_lan_online()
+    second = [r for r in caplog.records if "stopped answering" in r.getMessage()]
+    assert [r.levelno for r in second] == [logging.DEBUG]
+    # Same behaviour as before: the unresponsive link is replaced again.
+    assert transport.invalidated == ["remote", "remote"]
+
+
+def test_a_suppressed_presence_notice_is_logged_at_debug_not_info(caplog):
+    now = 1000.0
+    entry = {"last_notice": now - 10.0}
+    with caplog.at_level(logging.INFO, logger=lan.__name__):
+        assert LanRuntime._presence_notice_due(entry, now, "peer1234567890", "connected") is False
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO]
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=lan.__name__):
+        assert LanRuntime._presence_notice_due(entry, now, "peer1234567890", "connected") is False
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]

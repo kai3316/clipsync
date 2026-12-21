@@ -289,3 +289,218 @@ def test_language_choice_is_true_in_the_persisted_snapshot(cfg, monkeypatch):
 
     assert status == 200
     assert saved == [("zh-CN", True)]
+
+
+# ---------------------------------------------------------------------------
+# W2-1: AI-config custom watch paths are validated at save time
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "~",
+        "~/.ssh",
+        "~/.aws",
+        "/",
+        "/etc",
+        "/etc/ssh",
+        "~/..",
+        "~/.config/autostart",
+    ],
+)
+def test_setting_a_dangerous_ai_custom_path_is_refused(cfg, no_disk, bad):
+    data, status = _update(cfg, {"ai_config_custom_paths": [bad]})
+
+    assert status == 400
+    assert data["ok"] is False
+    assert data["error"].startswith("ai_config_custom_paths_")
+    assert cfg.ai_config_custom_paths == []
+    assert no_disk == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "~",
+        "~/.ssh",
+        "/",
+        "/etc",
+        "~/..",
+    ],
+)
+def test_rpc_schema_accepts_the_ai_fields_but_the_save_still_refuses_dangerous_paths(
+    cfg, no_disk, bad
+):
+    """RPC `settings.update` now recognises the two AI fields, so it reaches the
+    same save-time validation as HTTP instead of only rejecting the keys."""
+    # The schema itself admits a list of strings (the policy check is the save).
+    Dispatcher(_ValidationApp()).call("settings.update", {"ai_config_custom_paths": [bad]})
+
+    data, status = _update(cfg, {"ai_config_custom_paths": [bad]})
+
+    assert status == 400
+    assert data["error"].startswith("ai_config_custom_paths_")
+    assert cfg.ai_config_custom_paths == []
+
+
+def test_safe_ai_custom_paths_are_saved_and_a_bad_entry_rejects_the_whole_request(
+    cfg, no_disk, tmp_path
+):
+    good = ["~/ai-configs", str(tmp_path / "notes")]
+    data, status = _update(
+        cfg,
+        {
+            "ai_config_custom_paths": good,
+            "ai_config_tools": ["claude_code", "bogus", "claude_code"],
+            "plain_text_only": False,
+        },
+    )
+
+    assert status == 200
+    assert data["ok"] is True
+    assert cfg.ai_config_custom_paths == good
+    assert cfg.ai_config_tools == ["claude_code"]
+    assert cfg.plain_text_only is False
+    assert no_disk == [cfg]
+
+    # One unsafe entry refuses the list; nothing from the request is applied.
+    data, status = _update(
+        cfg,
+        {"ai_config_custom_paths": ["~/ok", "~"], "ai_config_tools": [], "plain_text_only": True},
+    )
+    assert status == 400
+    assert data["error"] == "ai_config_custom_paths_home_directory"
+    assert cfg.ai_config_custom_paths == good
+    assert cfg.ai_config_tools == ["claude_code"]
+    assert cfg.plain_text_only is False
+    assert no_disk == [cfg]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "~/ai-configs", ["ok", 1], ["x"] * 51, ["~/ai-configs"]],
+)
+def test_ai_custom_paths_shape_is_validated(cfg, no_disk, value):
+    """Non-lists, non-strings and over-long lists are refused outright; the
+    last case is the one legitimate list."""
+    data, status = _update(cfg, {"ai_config_custom_paths": value})
+    if value == ["~/ai-configs"]:
+        assert status == 200
+        assert cfg.ai_config_custom_paths == ["~/ai-configs"]
+    else:
+        assert status == 400
+        assert data["ok"] is False
+        assert cfg.ai_config_custom_paths == []
+        assert no_disk == []
+
+
+def test_ai_tools_shape_is_validated(cfg, no_disk):
+    for bad in (None, "codex", ["codex", 1], ["x"] * 33):
+        data, status = _update(cfg, {"ai_config_tools": bad})
+        assert status == 400, bad
+        assert data["ok"] is False
+    assert cfg.ai_config_tools == Config().ai_config_tools
+    assert no_disk == []
+
+
+# ---------------------------------------------------------------------------
+# W2-2: destructive settings actions are loopback-only over HTTP
+# ---------------------------------------------------------------------------
+
+_DESTRUCTIVE = [
+    {"password": "Str0ng-Passw0rd!"},
+    {"password": "", "clear_password": True},
+    {"factory_reset": True},
+    {"regenerate_web_token": True},
+    {"clear_web_token": True},
+]
+
+
+@pytest.mark.parametrize("payload", _DESTRUCTIVE)
+def test_destructive_actions_are_refused_from_a_non_loopback_http_client(
+    cfg, no_disk, payload
+):
+    calls = []
+    data, status = _update(
+        cfg,
+        {**payload, "device_name": "hijacked"},
+        on_settings_change=lambda updated, special: calls.append((updated, special)),
+        client_is_loopback=False,
+    )
+
+    assert status == 403
+    assert data == {"ok": False, "error": "admin action requires local access"}
+    assert cfg.device_name != "hijacked"
+    assert cfg.encryption_password == ""
+    assert cfg.web_token == Config().web_token
+    assert calls == []
+    assert no_disk == []
+
+
+@pytest.mark.parametrize("payload", _DESTRUCTIVE)
+def test_destructive_actions_remain_available_to_the_loopback_dashboard(
+    cfg, no_disk, payload
+):
+    calls = []
+    data, status = _update(
+        cfg,
+        payload,
+        on_settings_change=lambda updated, special: calls.append((updated, special)) or {},
+        client_is_loopback=True,
+    )
+
+    assert status == 200
+    assert data["ok"] is True
+    assert calls and calls[0][1] == payload
+
+
+def test_rpc_settings_update_is_not_restricted_by_the_http_loopback_rule(cfg, no_disk):
+    """The trusted sidecar RPC path leaves the loopback flag unset."""
+    calls = []
+    data, status = _update(
+        cfg,
+        {"password": "Str0ng-Passw0rd!"},
+        on_settings_change=lambda updated, special: calls.append((updated, special)) or {},
+    )
+    assert status == 200
+    assert data["ok"] is True
+    assert calls and calls[0][1] == {"password": "Str0ng-Passw0rd!"}
+
+
+def test_non_destructive_settings_stay_available_to_lan_clients(cfg, no_disk):
+    calls = []
+    data, status = _update(
+        cfg,
+        {"device_name": "From Phone", "set_translate_key": "panel-key"},
+        on_settings_change=lambda updated, special: calls.append((updated, special)) or {},
+        client_is_loopback=False,
+    )
+    assert status == 200
+    assert cfg.device_name == "From Phone"
+    assert calls and calls[0][1] == {"set_translate_key": "panel-key"}
+
+
+def test_http_settings_cannot_move_the_data_directory(cfg, no_disk, tmp_path):
+    target = str(tmp_path / "elsewhere")
+    data, status = _update(cfg, {"data_dir": target}, client_is_loopback=False)
+    assert status == 400
+    assert data == {"ok": False, "error": "data_dir_not_writable_over_http"}
+    assert cfg.data_dir == ""
+    # Even the loopback dashboard's HTTP surface refuses it: the desktop sets
+    # data_dir through the sidecar RPC, where the native directory picker lives.
+    data, status = _update(cfg, {"data_dir": target}, client_is_loopback=True)
+    assert status == 400
+    assert cfg.data_dir == ""
+    assert no_disk == []
+    # The trusted RPC/desktop path is unchanged.
+    data, status = _update(cfg, {"data_dir": target})
+    assert status == 200
+    assert cfg.data_dir == target
+
+
+def test_data_dir_stays_rpc_settable_but_http_refuses_it():
+    # The shared table is also the RPC/desktop path (native directory picker),
+    # so the key stays in it; the HTTP entry point refuses it explicitly.
+    assert "data_dir" in settings_api._MUTABLE_FIELDS
+    assert "data_dir" in settings_api._SAFE_FIELDS
