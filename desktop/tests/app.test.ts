@@ -401,9 +401,10 @@ describe("history rendering", () => {
       emit({ type: "event", session_id: "s", name: "aiconfig.file",
         data: { type: "aiconfig_inventory", peer_id: "other" } });
       await flushPromises();
-      // The two reads so far are the priming one and the reader's own; a peer
-      // that is not the selected one costs no read of its own.
-      expect(bridge.aiInventory).toHaveBeenCalledTimes(2);
+      // The three reads so far are the priming one, the cached read that
+      // selecting a peer now makes, and the reader's own; a peer that is not
+      // the selected one costs no read of its own.
+      expect(bridge.aiInventory).toHaveBeenCalledTimes(3);
       emit({ type: "event", session_id: "s", name: "aiconfig.file",
         data: { type: "aiconfig_inventory", peer_id: "a" } });
       await flushPromises();
@@ -5223,7 +5224,7 @@ describe("files dropped on the window", () => {
     vi.clearAllMocks();
     setLocale("zh-CN");
     vi.mocked(bridge.sendChatFile).mockRejectedValue({
-      code: "CHAT_FILE_TOO_LARGE", message: "File exceeds the 2 GiB chat file limit",
+      code: "CHAT_FILE_TOO_LARGE", message: "File exceeds the 15 GiB chat file limit",
     });
     vi.mocked(bridge.chatSessions).mockResolvedValue({ sessions: [{
       session_id: "s1", peer_id: "p1", peer_name: "Pixel", status: "active",
@@ -5241,7 +5242,7 @@ describe("files dropped on the window", () => {
       // The file's name, the limit, and what to do instead — not the sidecar's
       // own English sentence.
       expect(app.get(".chat-view").text()).toContain("big.iso");
-      expect(app.get(".chat-view").text()).toContain("文件超过 2 GB");
+      expect(app.get(".chat-view").text()).toContain("文件超过 15 GiB");
       expect(app.get(".chat-view").text()).not.toContain("GiB chat file limit");
     } finally {
       app.unmount();
@@ -7068,7 +7069,7 @@ describe("the file card", () => {
     try {
       await flushPromises();
       await openFilesCard(app);
-      expect((input(app, t("单个文件大小上限")).element as HTMLInputElement).value).toBe("2048");
+      expect((input(app, t("单个文件大小上限")).element as HTMLInputElement).value).toBe("15360");
       expect((input(app, t("粘贴前确认的文件大小")).element as HTMLInputElement).value).toBe("512");
       expect((input(app, t("中继取回文件上限")).element as HTMLInputElement).value).toBe("50");
       expect((input(app, t("文件接收目录")).element as HTMLInputElement).value).toBe("");

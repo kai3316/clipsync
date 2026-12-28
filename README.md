@@ -26,10 +26,6 @@
 
 ---
 
-> **最终版 1.4.6 · 已停止维护（2026-12-21）**
->
-> 1.4.6 是 ClipSync 的最后一个版本，2026-12-21 起项目停止维护：**不再提供新功能、兼容性更新或安全更新**。漏洞报告在 2026-12-21 之后不再承诺响应或修复；欢迎在 [Issues](https://github.com/kai3316/clipsync/issues) 留下复现步骤供其他使用者参考。现有 1.4.6 安装包、更新清单与源码按现状保留，GitHub Releases 与 Cloudflare R2 镜像均为 best-effort、不承诺长期可用或 SLA；若 `kai3316.dpdns.org` / `dl.kai3316.dpdns.org` 域名或 R2 失效，请以 [GitHub Releases](https://github.com/kai3316/clipsync/releases) 为准。已安装的版本可继续离线、局域网和互联网同步使用。赞助入口仅保留为感谢与历史支持，不再对应持续维护或后续更新。详见[最终维护说明](docs/FINAL-MAINTENANCE.md)。
-
 ## 这是什么
 
 ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另一边直接粘贴。文字、图片、链接和文件都可以。
@@ -51,7 +47,7 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 - **跨网同步**：不在同一网络也能用。局域网内直接连接，跨网络时内容端到端加密后经中继转发；公司、家里、手机热点都能接上。
 - **多平台**：Windows、macOS、Linux 桌面端互相同步；手机不用装 App，浏览器扫码就能用。
 - **AI 配置同步**：内置 Claude Code、Codex、Cursor、Gemini CLI、Windsurf、Continue 等工具的配置管理，可跨设备对比，选择覆盖、另存或合并。
-- **文件与文件夹传输**：文件、文件夹拖进窗口就能发送；发送端自动打包，接收端粘贴时解压成文件夹。大文件按需取回，不提前占磁盘。
+- **文件与文件夹传输**：文件、文件夹拖进窗口就能发送；发送端自动打包，接收端粘贴时解压成文件夹。已配对且在同一局域网直连时，复制的**最新一批**文件会自动取回到另一台电脑并写入系统剪贴板，直接 `Ctrl+V` / `Cmd+V` 即可；跨网络时仍按需取回。单文件与单次批量总量上限 15 GiB。
 - **粘贴面板**：`Ctrl+Shift+V` 呼出，输入即搜索，方向键选择，回车直接粘到当前应用；支持纯文本、图片、文件和收藏。
 - **一块剪贴板**：文字、图片、链接、HTML、文件都能同步；历史可搜索、筛选、收藏，来回复制不会重复。
 
@@ -66,15 +62,15 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 下载
 
-到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.6（最终版）对应系统的安装包：
+到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.7 对应系统的安装包：
 
 | 系统 | 安装包 |
 |---|---|
-| Windows 10 / 11（64 位） | `ClipSync_1.4.6_x64-setup.exe` |
-| macOS 12+（Apple 芯片） | `ClipSync_1.4.6_aarch64.dmg` |
-| macOS 12+（Intel 芯片） | `ClipSync_1.4.6_x64.dmg` |
-| Linux（x86_64） | `ClipSync_1.4.6_amd64.deb` 或 `.AppImage` |
-| Linux（ARM64，尽力构建） | `ClipSync_1.4.6_arm64.deb` 或 `ClipSync_1.4.6_aarch64.AppImage` |
+| Windows 10 / 11（64 位） | `ClipSync_1.4.7_x64-setup.exe` |
+| macOS 12+（Apple 芯片） | `ClipSync_1.4.7_aarch64.dmg` |
+| macOS 12+（Intel 芯片） | `ClipSync_1.4.7_x64.dmg` |
+| Linux（x86_64） | `ClipSync_1.4.7_amd64.deb` 或 `.AppImage` |
+| Linux（ARM64，尽力构建） | `ClipSync_1.4.7_arm64.deb` 或 `ClipSync_1.4.7_aarch64.AppImage` |
 
 下载安装后打开就能用。**macOS 最低支持 macOS 12（Monterey）**，Apple 芯片与 Intel 对应上表两个安装包。应用只做了 ad-hoc 签名、未使用 Developer ID，也未经 Apple 公证，所以首次启动会被 Gatekeeper 拦下：
 
@@ -86,14 +82,14 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 **Windows** 安装包没有 Authenticode 代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。下载后建议核对 SHA-256，与 Release 说明中公布的值比对（不一致就不要运行）：
 
 ```powershell
-Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256
 # 或
-certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
+certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256
 ```
 
 **Linux**：`.deb` 依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.1-0`、`libgtk-3-0`、`xclip`，并推荐（Recommends）安装 `wl-clipboard`（apt 默认会安装）；使用 AppImage 时请自行确保已安装 `xclip`（X11）或 `wl-clipboard`（Wayland）。
 
-也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.6 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.7 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## 第一次使用
 
@@ -127,7 +123,11 @@ certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
 
 把文件或文件夹拖进窗口，选一台设备就能发送。大文件不用先传网盘，同一局域网里的电脑也不用提前连接。
 
-局域网内复制文件后，另一台电脑不用先点下载：在粘贴面板或历史记录里执行「粘贴」时才会按需取回该文件，并显示传输进度，可随时取消。单文件大小上限在 设置 → 文件 里调整（默认 2 GB，协议上限约 5.4 GB），超过确认阈值（默认 512 MB）会先询问；跨网络中继取回默认上限 50 MB。取回完成后文件落到接收目录并自动写入剪贴板。
+**自然复制粘贴（仅局域网直连）**：在一台已配对的电脑上复制文件或文件夹，另一台已配对、同一局域网直连的电脑会自动取回**最新一批**并写入系统剪贴板；进度显示在右上角置顶的进度面板里，面板在传完后自动消失，之后直接 `Ctrl+V` / `Cmd+V` 就能粘贴。期间有新的复制或本地复制时，旧的自动取回会被替换；失败或超限不弹提示，原来的文件行仍可手动取回。通过互联网/中继同步时保持按需取回，不会自动下载。可以在 设置 → 文件 →「保留与自动取回」关闭自动取回。
+
+手动粘贴/下载仍可在粘贴面板或历史里按需取回，并可随时取消。单文件与单次批量总量上限默认 15 GiB，可在 设置 → 文件 调整（协议上限约 21.9 GiB）；超过确认阈值（默认 512 MB）的手动取回会先询问；跨网络中继取回默认上限 50 MB。取回完成后文件落到接收目录并自动写入剪贴板。
+
+ClipSync 自己下载到接收目录的文件默认保留 7 天，缓存总量默认上限 40 GB，都可以在 设置 → 文件 →「保留与自动取回」调整（设为 0 表示不自动清理 / 不限制）。自动取回但被新复制替换、尚未粘贴的文件，会在被替换 24 小时后提前清理。清理只删除 ClipSync 自己下载并记录的文件，不会动你的原文件；失败或取消留下的临时文件也会被清理。想长期保留某个下载的文件，把它移出 ClipSync 的接收目录即可（或把保留天数设为 0 关闭自动清理）。
 
 ### 附近聊天
 
@@ -164,8 +164,6 @@ certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
 
 **任何来源的更新都不会在后台自动安装，安装只会在你点击之后发生**：点「下载并安装」表示你同意由这次点击触发下载、校验并直接安装重启；如果更新已经进入「已就绪」状态（例如来自同一局域网对端设备的更新，或先点「下载更新」完成下载），应用只会提示「新版本已就绪」，必须由你在本机再点「立即安装」才会安装并重启——来自对端的更新永远不会自动安装。在 macOS / Linux 上，如果就绪的是 `.dmg`、`.deb` 或 AppImage，应用会打开所在文件夹，由你手动完成替换。
 
-1.4.6 是最后一个版本，之后不会再有新版本，更新检查不会找到更新。更新清单与 R2 镜像的保留安排见[最终维护说明](docs/FINAL-MAINTENANCE.md)。
-
 ## 常见问题
 
 <details>
@@ -185,7 +183,7 @@ certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
 
 <details>
 <summary>另一台电脑复制的文件，为什么我这边要等一下才粘出来？</summary>
-<p>为了不占你的磁盘和带宽，文件默认不会在复制时自动下载。等你在这台电脑上执行「粘贴」时才按需取回，会显示进度并可取消；超过设置里的确认阈值（默认 512 MB）会先问一句，单文件上限（默认 2 GB）可在 设置 → 文件 里调整。取回完成后文件保存在接收目录，同时写入剪贴板，之后再次粘贴就是本机文件、立即完成。</p>
+<p>已配对且在同一局域网直连时，最新一批文件会在复制后自动取回，完成后直接粘贴即可；通过互联网/中继同步时仍按需取回。手动取回或超过确认阈值（默认 512 MB）时会先问一句；单文件与单次批量总量上限默认 15 GiB，可在 设置 → 文件 调整。取回完成后文件保存在接收目录，同时写入剪贴板，之后再次粘贴就是本机文件、立即完成。下载的文件默认保留 7 天、缓存上限 40 GB，可在 设置 → 文件 →「保留与自动取回」调整或关闭自动取回；只清理 ClipSync 自己下载的文件。</p>
 </details>
 
 <details>
@@ -230,7 +228,7 @@ certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
 
 <details>
 <summary>Windows 提示「已保护你的电脑」，或者怎么核对安装包？</summary>
-<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
+<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
 </details>
 
 <details>
@@ -240,16 +238,15 @@ certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
 
 ## 反馈与支持
 
-- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.6 最终版安装包和更新清单（权威下载源）
-- [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈；安全漏洞报告截止 2026-12-21，此后不再承诺响应或修复，欢迎留下复现步骤供其他使用者参考
-- [最终维护说明](docs/FINAL-MAINTENANCE.md)：停止维护状态、更新通道、R2/域名与下载保留安排、漏洞报告截止
+- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.7 安装包和更新清单（权威下载源）
+- [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈与漏洞报告
 - [官网](https://kai3316.dpdns.org/)：功能介绍和界面截图（域名若失效请以 GitHub 为准）
 - [下载](https://kai3316.dpdns.org/#download)：Windows / macOS / Linux 安装包（Cloudflare R2 镜像）
-- [赞助](https://kai3316.dpdns.org/sponsor/)：项目已停止维护；赞助入口仅保留为感谢与历史支持，不再对应持续维护承诺
+- [赞助](https://kai3316.dpdns.org/sponsor/)：自愿赞助，支持项目继续开发与维护
 
 ## 开发者
 
-想从源码运行，可以查看仓库里的 `scripts/build-tauri.ps1`、`Start-ClipSync.bat`、`scripts/tauri.mjs` 和 `.github/workflows/`（跨平台发布步骤以 `.github/workflows/desktop.yml` 为准）。普通使用不需要这些。项目已停止维护，源码按现状保留，不再接受功能更新或兼容性适配。
+想从源码运行，可以查看仓库里的 `scripts/build-tauri.ps1`、`Start-ClipSync.bat`、`scripts/tauri.mjs` 和 `.github/workflows/`（跨平台发布步骤以 `.github/workflows/desktop.yml` 为准）。普通使用不需要这些。
 
 ## 许可
 

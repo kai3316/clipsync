@@ -468,6 +468,13 @@ def backup_config_dict(cfg: Config) -> dict:
         "max_file_mb": cfg.max_file_mb,
         "confirm_large_file_mb": cfg.confirm_large_file_mb,
         "relay_paste_max_mb": cfg.relay_paste_max_mb,
+        # ---- file retention and LAN auto-fetch (1.4.7) ----
+        # Preferences like the ceilings above: a restore that dropped them would
+        # silently reset the retention window, the cache ceiling and the LAN
+        # auto-fetch switch to the shipped defaults.
+        "file_retention_days": cfg.file_retention_days,
+        "file_cache_max_gb": cfg.file_cache_max_gb,
+        "clipboard_auto_fetch": cfg.clipboard_auto_fetch,
         # ---- per-type sync switches (next 1.3.0 iteration) ----
         # A restore that dropped these would silently send a type its owner had
         # switched off; the switches are preferences like every other one.

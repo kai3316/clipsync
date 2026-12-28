@@ -76,8 +76,10 @@ from internal.protocol.codec import (
 # clipboard file transfers, so share the one implementation.
 from internal.sync.file_transfer import (
     _IncomingDiskReservations,
+    _MissingChunks,
     _reserve_dest_name,
     _sanitize_file_name,
+    record_download_ledger,
 )
 from internal.transport.relay import MAX_RELAY_FRAME, frame_limit_for
 
@@ -90,11 +92,19 @@ SendFn = Callable[[bytes], Any]
 # Kept apart from the clipboard file transfer's limits on purpose: those are a
 # user policy (``max_file_mb``) inside a protocol ceiling derived from the chunk
 # count, while chat attachments are their own feature with their own shape (and
-# their own chunk sender).  It stays at the value the app has always used --
-# 2 GiB -- and moving it is a separate decision, so a change to the file
-# transfer policy can never silently widen or narrow what a chat can carry.
-CHAT_MAX_FILE_SIZE = 2 * 1024**3
-CHAT_MAX_FILE_CHUNKS = 100_000
+# their own chunk sender).  The two ceilings are independent constants, so a
+# change to the file transfer policy can never silently widen or narrow what a
+# chat can carry.
+#
+# 15 GiB since 1.4.7 (the same single-file ceiling the LAN file transfer now
+# defaults to).  The chunk budget is the file-transfer protocol cap: 15 GiB is
+# 61,440 chunks at the LAN CHUNK_SIZE (256 KiB) and ~720,000 chunks at the
+# narrowest relay chunk (~24 KiB, a 32 KiB broker narrowed to one message), well
+# inside 1,048,576.  The receiver tracks missing chunks as the same bitmap the
+# file transfer uses, so a 1M-chunk offer costs 128 KiB of bookkeeping, not the
+# ~60 MB a set of a million ints would take.
+CHAT_MAX_FILE_SIZE = 15 * 1024**3
+CHAT_MAX_FILE_CHUNKS = 1_048_576
 
 
 class ChatFileTooLargeError(Exception):
@@ -1252,7 +1262,10 @@ class ChatManager:
             state["temp_path"] = temp_path
             state["accepted"] = True
             state["received_bytes"] = 0
-            state["chunks_remaining"] = set(range(state["total_chunks"]))
+            # A bitmap, not a set: the offer can name up to CHAT_MAX_FILE_CHUNKS
+            # chunks before any consent, so the bookkeeping must not grow with
+            # the sender's numbers (see ``_MissingChunks``).
+            state["chunks_remaining"] = _MissingChunks(state["total_chunks"])
             state["entry"].status = "sending"
             state["last_progress_mono"] = time.monotonic()
             ok = self._send_frame(
@@ -2089,7 +2102,8 @@ class ChatManager:
                 "fh": None,
                 "temp_path": None,
                 "received_bytes": 0,
-                "chunks_remaining": set(),
+                # Empty until accept_file fills it from the validated offer.
+                "chunks_remaining": _MissingChunks(0),
                 "_reserved_bytes": 0,
                 "cancel": False,
                 "_done_fired": False,
@@ -2272,6 +2286,11 @@ class ChatManager:
         # the lock so a slow UI/WS callback can't freeze the recv thread.
         for sid_f, tid_f, ok_f, path_f, st_f in file_done_fired:
             self._fire("_on_file_done", sid_f, tid_f, ok_f, path_f, st_f)
+            if ok_f and path_f:
+                # A received chat attachment is a download the app owns: record
+                # it for the retention policy (kind="chat").  Best-effort and
+                # lazy-imported; a ledger failure can never fail the transfer.
+                record_download_ledger(path_f, kind="chat", source="chat")
         return processed
 
     def handle_binary_chunk(
@@ -2397,6 +2416,8 @@ class ChatManager:
                 file_done_fired = self._finalize_receive(transfer_id)
         for sid_f, tid_f, ok_f, path_f, st_f in file_done_fired:
             self._fire("_on_file_done", sid_f, tid_f, ok_f, path_f, st_f)
+            if ok_f and path_f:
+                record_download_ledger(path_f, kind="chat", source="chat")
         return True
 
     def _finalize_receive(self, transfer_id: str) -> list:

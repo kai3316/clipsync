@@ -1188,6 +1188,38 @@ describe("desktop application store", () => {
     store.dispose();
   });
 
+  it("queues every AI inventory announcement in order, including peers answering in one tick", async () => {
+    // The page used to watch a single slot: two peers answering in the same
+    // tick left only the last one.  The ordered queue keeps each announcement
+    // with a monotonic revision so the page can walk the whole burst, and the
+    // old single-slot mirror still names the newest arrival for compatibility.
+    const store = createApplicationStore();
+    await store.start();
+    const emit = vi.mocked(bridge.subscribe).mock.calls[0][0];
+    const inventory = (peer_id: string) => ({
+      type: "event" as const, name: "aiconfig.file", session_id: "session",
+      data: { type: "aiconfig_inventory", peer_id },
+    });
+    emit(inventory("a"));
+    emit(inventory("b"));
+    emit({ type: "resync", session_id: "session" });
+    expect(store.state.aiInventoryEvents.map((entry) => entry.peerId)).toEqual(["a", "b", ""]);
+    expect(store.state.aiInventoryEvents.map((entry) => entry.event.data?.type)).toEqual([
+      "aiconfig_inventory", "aiconfig_inventory", undefined,
+    ]);
+    const revisions = store.state.aiInventoryEvents.map((entry) => entry.revision);
+    expect(revisions).toEqual([...revisions].sort((left, right) => left - right));
+    expect(new Set(revisions).size).toBe(revisions.length);
+    // The compatibility mirror is the newest arrival.
+    expect(store.state.aiInventoryEvent?.event.type).toBe("resync");
+    expect(store.state.aiInventoryEvent?.revision).toBe(revisions[revisions.length - 1]);
+    // Another AI-config event is not an inventory answer and never enters it.
+    emit({ type: "event", name: "aiconfig.file", session_id: "session",
+      data: { type: "aiconfig_file", peer_id: "a" } });
+    expect(store.state.aiInventoryEvents).toHaveLength(3);
+    store.dispose();
+  });
+
   it("never lets reports push an unanswered action notice off the stack", async () => {
     vi.useFakeTimers();
     const store = createApplicationStore();

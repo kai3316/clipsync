@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>ClipSync</title>
+    <!-- The always-on-top file transfer progress panel's own document.  It is
+         a third window rather than a route in `index.html`: the host creates it
+         frameless, always on top, out of the taskbar and never focusable, and
+         loads `/transfer-progress.html` into it — see `desktop/src-tauri`'s
+         `transfer-progress` window.  A blank first frame is all it needs,
+         because the host shows the window only after the page has loaded; the
+         panel paints its rows from the first poll. -->
+    <style>
+      html {
+        color-scheme: light dark;
+        background: #fff;
+      }
+      @media (prefers-color-scheme: dark) {
+        html { background: #202423; }
+      }
+      body { margin: 0; }
+      #app { height: 100vh; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/transfer-progress/main.ts"></script>
+  </body>
+</html>

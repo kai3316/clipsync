@@ -5,7 +5,11 @@ import { bridge } from "../src/api/bridge";
 import type { FavoritesPage, HistoryItem, HistoryPage } from "../src/api/types";
 
 vi.mock("../src/api/bridge", () => ({
-  bridge: { history: vi.fn(), favorites: vi.fn() },
+  bridge: {
+    history: vi.fn(),
+    favorites: vi.fn(),
+    onSidecarEvent: vi.fn().mockResolvedValue(() => {}),
+  },
 }));
 
 /** A clipboard row, with whatever a case asserts on. */

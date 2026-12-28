@@ -26,10 +26,6 @@
 
 ---
 
-> **Final release 1.4.6 · no longer maintained (2026-12-21)**
->
-> 1.4.6 is the last version of ClipSync. The project is no longer maintained as of 2026-12-21: **there will be no new features, compatibility updates or security updates**. Security reports are no longer guaranteed a response or a fix after 2026-12-21; you are welcome to leave reproduction steps in [Issues](https://github.com/kai3316/clipsync/issues) for other users. The existing 1.4.6 installers, update manifest and source remain available as-is. GitHub Releases and the Cloudflare R2 mirror are best-effort, with no long-term availability or SLA; if the `kai3316.dpdns.org` / `dl.kai3316.dpdns.org` domains or R2 stop working, treat [GitHub Releases](https://github.com/kai3316/clipsync/releases) as the source of truth. Installed copies keep working for offline, LAN and internet sync. The sponsor page remains only as a thank-you for past work; it no longer stands for continued maintenance or updates. See the [final maintenance notice](docs/FINAL-MAINTENANCE.md).
-
 ## What it is
 
 ClipSync lets you copy and paste naturally between computers: copy on one, paste on another. Text, pictures, links and files all work.
@@ -51,7 +47,7 @@ The first time two devices connect, both show the same 8-digit number. Check tha
 - **Cross-network sync**: works beyond one Wi-Fi. Devices connect directly on the LAN, and across networks content is end-to-end encrypted and relayed; office, home and a phone hotspot all stay on the same clipboard.
 - **Multi-platform**: Windows, macOS and Linux desktop apps sync with each other. A phone needs no app: scan a QR code and use it from the browser.
 - **AI config sync**: built-in profiles for Claude Code, Codex, Cursor, Gemini CLI, Windsurf and Continue. Compare configuration across devices, then overwrite, keep a copy or merge.
-- **File and folder transfer**: drop files or folders on the window to send them. Folders are packed automatically and unpacked on paste at the receiver; large files are fetched on demand instead of occupying disk up front.
+- **File and folder transfer**: drop files or folders on the window to send them. Folders are packed automatically and unpacked on paste at the receiver. When both computers are paired and directly connected on the same LAN, the **latest batch** of files you copy is fetched automatically onto the other computer and placed on its clipboard, ready for `Ctrl+V` / `Cmd+V`; across networks files are still fetched on demand. The limit is 15 GiB per file and per batch.
 - **Paste panel**: press `Ctrl+Shift+V`, type to search, pick with the arrow keys and press Enter to paste into the active app. Plain text, images, files and favorites are all supported.
 - **One clipboard**: text, pictures, links, HTML and files all sync; history is searchable, filterable and pinnable, and copying back and forth between two machines does not duplicate entries.
 
@@ -66,15 +62,15 @@ The first time two devices connect, both show the same 8-digit number. Check tha
 
 ## Download
 
-Get the installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest) (final release 1.4.6):
+Get the 1.4.7 installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest):
 
 | System | Installer |
 |---|---|
-| Windows 10 / 11 (64-bit) | `ClipSync_1.4.6_x64-setup.exe` |
-| macOS 12+ (Apple silicon) | `ClipSync_1.4.6_aarch64.dmg` |
-| macOS 12+ (Intel) | `ClipSync_1.4.6_x64.dmg` |
-| Linux (x86_64) | `ClipSync_1.4.6_amd64.deb` or `.AppImage` |
-| Linux (ARM64, best-effort build) | `ClipSync_1.4.6_arm64.deb` or `ClipSync_1.4.6_aarch64.AppImage` |
+| Windows 10 / 11 (64-bit) | `ClipSync_1.4.7_x64-setup.exe` |
+| macOS 12+ (Apple silicon) | `ClipSync_1.4.7_aarch64.dmg` |
+| macOS 12+ (Intel) | `ClipSync_1.4.7_x64.dmg` |
+| Linux (x86_64) | `ClipSync_1.4.7_amd64.deb` or `.AppImage` |
+| Linux (ARM64, best-effort build) | `ClipSync_1.4.7_arm64.deb` or `ClipSync_1.4.7_aarch64.AppImage` |
 
 Download, install and open. **macOS 12 (Monterey) or later is required**; use the Apple silicon or Intel DMG above for your Mac. The app is only ad-hoc signed, uses no Developer ID and is not notarized by Apple, so Gatekeeper blocks the first launch:
 
@@ -86,14 +82,14 @@ Download, install and open. **macOS 12 (Monterey) or later is required**; use th
 **Windows**: the installer has no Authenticode signature, so SmartScreen may say "Windows protected your PC": click More info → Run anyway. After downloading, check the SHA-256 against the value published in the release notes (do not run it if they differ):
 
 ```powershell
-Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256
 # or
-certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256
+certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256
 ```
 
 **Linux**: the `.deb` depends on `libayatana-appindicator3-1`, `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `xclip`, and recommends `wl-clipboard` (apt installs Recommends by default). With the AppImage, make sure `xclip` (X11) or `wl-clipboard` (Wayland) is installed yourself.
 
-A Cloudflare R2 mirror is also available (the same 1.4.6 bytes as GitHub Releases, checked before publication; use Releases if the mirror is unavailable): [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+A Cloudflare R2 mirror is also available (the same 1.4.7 bytes as GitHub Releases, checked before publication; use Releases if the mirror is unavailable): [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## First time
 
@@ -127,7 +123,11 @@ Keep the things you reuse in one place: groups, editing, ordering and Markdown e
 
 Drop files or folders on the window, choose a computer and send. No cloud drive, and computers on the same network do not need to be connected first.
 
-Copying a file on another computer in the same network does not download it up front: the file is fetched on demand only when you paste it — from the paste panel or the history — with a progress panel you can cancel. The single-file limit is adjustable in Settings → Files (2 GB by default, protocol ceiling about 5.4 GB), a confirmation appears above the threshold (512 MB by default), and relay fetches over the internet are capped at 50 MB by default. When the fetch completes the file lands in the receive folder and is copied to the clipboard.
+**Natural copy and paste (direct LAN only)**: copy files or folders on one paired computer and the other paired computer on the same LAN fetches the **latest batch** automatically and puts it on its system clipboard. Progress appears in a small always-on-top panel in the top-right corner, which disappears when the transfer finishes; then just press `Ctrl+V` / `Cmd+V`. A newer copy or a local copy replaces the old automatic fetch; a failure or size refusal shows no prompt and the original file row can still be fetched manually. Sync over the internet/relay stays on demand and never auto-downloads. You can turn automatic fetching off in Settings → Files → “Retention and automatic fetch”.
+
+Manual paste/download is still on demand from the paste panel or history and can be cancelled. The limit is 15 GiB per file and per batch by default, adjustable in Settings → Files (protocol ceiling about 21.9 GiB); manual fetches above the confirmation threshold (512 MB by default) ask first, and relay fetches over the internet are capped at 50 MB by default. When a fetch completes the file lands in the receive folder and is copied to the clipboard.
+
+Files ClipSync downloaded into its own receive folder are kept for 7 days by default, with a 40 GB cache cap — both adjustable in Settings → Files → “Retention and automatic fetch” (0 means never auto-clean / no cap). Auto-fetched files replaced by a newer copy before you pasted them are cleaned 24 hours after being replaced. Cleanup only removes files ClipSync itself downloaded and recorded; your own files are never touched, and temporary files left by failed or cancelled transfers are cleaned up too. To keep a downloaded file long-term, move it out of ClipSync's receive folder (or set the retention days to 0 to turn automatic cleanup off).
 
 ### Nearby chat
 
@@ -164,8 +164,6 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 **No update is ever installed in the background, whatever its source; an install only happens after you click.** Clicking "Download and install" is your consent for that one click to download, verify and install right away. When an update is already in the ready state — for example one sent by a device on the same LAN, or one fetched with "Download update" — the app only says the new version is ready, and nothing is installed or restarted until you click "Install now" on this machine; a peer-sent update is never installed on its own. On macOS / Linux, when the ready file is a `.dmg`, `.deb` or AppImage, the app opens its folder and you finish the replacement by hand.
 
-1.4.6 is the final version; no newer release will appear, so the update check will not find one. See the [final maintenance notice](docs/FINAL-MAINTENANCE.md) for how the manifest and R2 mirror are kept.
-
 ## FAQ
 
 <details>
@@ -185,7 +183,7 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 <details>
 <summary>Why does a file copied on the other computer take a moment to paste here?</summary>
-<p>Files are not downloaded when they are copied — that would use your disk and bandwidth for something you may not need. The file is fetched when you paste it, with progress and a cancel button. A confirmation appears above the threshold (512 MB by default), the per-file limit (2 GB by default) is adjustable in Settings → Files, and once fetched the file is saved in the receive folder and copied to the clipboard, so the next paste is instant.</p>
+<p>When both computers are paired and directly connected on the same LAN, the latest batch is fetched automatically after the copy and is ready to paste; sync over the internet/relay still fetches on demand. Manual fetches above the threshold (512 MB by default) ask first, and the limit of 15 GiB per file and per batch is adjustable in Settings → Files. Once fetched, the file is saved in the receive folder and copied to the clipboard, so the next paste is instant. Downloaded files are kept for 7 days by default with a 40 GB cache cap, adjustable in Settings → Files → “Retention and automatic fetch”; you can also turn automatic fetching off there. Only files ClipSync itself downloaded are cleaned.</p>
 </details>
 
 <details>
@@ -230,7 +228,7 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 <details>
 <summary>Windows says "Windows protected your PC" — or how do I check the installer?</summary>
-<p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code>Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code> (or <code>certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
+<p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code>Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256</code> (or <code>certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
 </details>
 
 <details>
@@ -240,16 +238,15 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 ## Links
 
-- [Releases](https://github.com/kai3316/clipsync/releases): the 1.4.6 final installers and update manifest (authoritative download source)
-- [Issues](https://github.com/kai3316/clipsync/issues): bug reports; security reports are no longer guaranteed a response or fix after 2026-12-21, but reproduction steps are welcome for other users
-- [Final maintenance notice](docs/FINAL-MAINTENANCE.md): maintenance status, update channel, R2/domain and download retention, security-report cutoff
+- [Releases](https://github.com/kai3316/clipsync/releases): the 1.4.7 installers and update manifest (authoritative download source)
+- [Issues](https://github.com/kai3316/clipsync/issues): bug reports and security reports
 - [Website](https://kai3316.dpdns.org/index_en.html): screenshots and a fuller introduction (fall back to GitHub if the domain stops working)
 - [Downloads](https://kai3316.dpdns.org/index_en.html#download): Windows / macOS / Linux installers (Cloudflare R2 mirror)
-- [Support](https://kai3316.dpdns.org/sponsor/?lang=en): the project is no longer maintained; the sponsor page remains only as a thank-you for past work and no longer stands for continued maintenance
+- [Support](https://kai3316.dpdns.org/sponsor/?lang=en): voluntary sponsorship that supports continued development and maintenance
 
 ## Development
 
-For running from source, see `scripts/build-tauri.ps1`, `Start-ClipSync.bat`, `scripts/tauri.mjs` and `.github/workflows/` (the cross-platform release steps in `.github/workflows/desktop.yml` are authoritative). You do not need any of that to use ClipSync. The project is no longer maintained; the source stays as-is and no further feature or compatibility work is planned.
+For running from source, see `scripts/build-tauri.ps1`, `Start-ClipSync.bat`, `scripts/tauri.mjs` and `.github/workflows/` (the cross-platform release steps in `.github/workflows/desktop.yml` are authoritative). You do not need any of that to use ClipSync.
 
 ## License
 

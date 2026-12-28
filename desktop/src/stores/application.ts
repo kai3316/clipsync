@@ -121,7 +121,18 @@ export function createApplicationStore() {
     // event, which does not raise a notice for a message arriving in the very
     // conversation on screen.
     openChatSession: "",
+    // The newest AI inventory announcement, kept as the last-arrival mirror
+    // older readers used.  The ordered queue beside it (`aiInventoryEvents`)
+    // is what the page consumes: an inventory answer for two peers can land in
+    // the same tick, and a single slot left only the last one; an event for a
+    // peer the reader was not looking at was then dropped by the page.  The
+    // mirror is kept so any reader of the old field still sees an arrival.
     aiInventoryEvent: null as { revision: number; event: SidecarEvent } | null,
+    // Every AI inventory announcement (including a resync, which carries no
+    // peer), in arrival order with a monotonic revision.  The page walks the
+    // queue by revision and refreshes the peer it is showing, so a same-tick
+    // burst for several peers is never collapsed to its last entry.
+    aiInventoryEvents: [] as Array<{ revision: number; peerId: string; event: SidecarEvent }>,
     // One pulled AI-config file landing (or failing to).  The pull itself
     // answers with how many requests the peer accepted; the files arrive
     // afterwards, one event each, so this is the only way a page can say how a
@@ -241,6 +252,11 @@ export function createApplicationStore() {
   /** How many pulled-file events the window remembers.  Enough for any batch
    *  the sidecar accepts (MAX_ENTRIES), small enough to stay a few KB. */
   const AI_FILE_EVENT_CAP = 256;
+  /** How many AI inventory announcements the window remembers.  A burst is
+   *  normally one per peer, but keeping a queue slightly larger than any
+   *  realistic peer count means a same-tick resync plus several peer answers
+   *  cannot lose one. */
+  const AI_INVENTORY_EVENT_CAP = 64;
   /** When each peer's queued toast was last shown, so a run of messages queued
    *  for the same offline device is one sentence rather than one per message.
    *  The ledger re-broadcasts `queued` on every retry, and a copy that is
@@ -1136,7 +1152,16 @@ export function createApplicationStore() {
             }
           }
           if ((event.name === "aiconfig.file" && data.type === "aiconfig_inventory") || event.type === "resync") {
-            state.aiInventoryEvent = { revision: (state.aiInventoryEvent?.revision || 0) + 1, event };
+            const revision = (state.aiInventoryEvent?.revision || 0) + 1;
+            state.aiInventoryEvent = { revision, event };
+            state.aiInventoryEvents.push({
+              revision,
+              peerId: event.type === "resync" ? "" : String(data.peer_id || ""),
+              event,
+            });
+            if (state.aiInventoryEvents.length > AI_INVENTORY_EVENT_CAP) {
+              state.aiInventoryEvents.splice(0, state.aiInventoryEvents.length - AI_INVENTORY_EVENT_CAP);
+            }
           }
           // A file the peer sent because this window asked for it.  Kept apart
           // from the inventory above: the inventory says what the peer has, and

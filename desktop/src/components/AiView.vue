@@ -21,6 +21,7 @@ import {
   RefreshCw, RotateCcw, Save, Search, Trash2, Wand2, X,
 } from "@lucide/vue";
 import { bridge } from "../api/bridge";
+import type { SidecarEvent } from "../api/types";
 import { t } from "../i18n";
 import { type createApplicationStore } from "../stores/application";
 import { aiCompareState, aiDiffCounts, aiEntryKey, buildAiLocalIndex } from "../lib/aiconfig-diff";
@@ -484,12 +485,13 @@ async function openAiMigrate() {
 // The wizard decides from the diff, so it reads the inventory itself — when it
 // opens with a device already chosen, and again if the device is changed in the
 // dialog (which clears the list, so there is nothing to decide from until then).
-// That read is also what reads the local listing, and both halves are needed to
-// decide: a peer inventory the card had already cached is half of the answer, so
-// it cannot stand in for the read.
+// A cached inventory is not allowed to stand in for that read: a reader who
+// opens the wizard after a peer's files changed would otherwise be shown the
+// old list and make the pull decision from it.  This asks the peer, as the
+// wizard always did.  While the wizard is open the page's own peer watcher
+// leaves the refresh to here, so changing the source is one read, not two.
 watch([aiMigrateOpen, aiPeerId], () => {
   if (!aiMigrateOpen.value || !aiPeerId.value) return;
-  if (aiRemoteItems.value.length && aiLocalIndex.value) return;
   void refreshAiRemote();
 });
 // Ticking the rows the strategy chose shows the reader what is about to move
@@ -665,12 +667,49 @@ async function confirmAiPull() {
 }
 let aiRemoteGeneration = 0;
 let aiInventoryGeneration = 0;
-watch(() => state.aiInventoryEvent, (update) => {
-  if (!update || !aiPeerId.value) return;
-  if (update.event.type === "resync" || update.event.data?.peer_id === aiPeerId.value) {
-    void refreshAiRemote(false);
+/** The last `state.aiInventoryEvents` revision this page has consumed.  Seeded
+ *  from what is already queued so mounting the page late does not replay
+ *  announcements from before it existed. */
+let aiInventoryRevision = state.aiInventoryEvents[state.aiInventoryEvents.length - 1]?.revision || 0;
+let aiInventoryRefreshQueued = false;
+/** Queue one cached read of the selected peer for the inventory announcements
+ *  just consumed.
+ *
+ *  The queue in the store is walked in full, so a same-tick burst for several
+ *  peers is never collapsed to its last event.  An announcement for the peer on
+ *  screen refreshes it; one for another peer is not read now (that would cost a
+ *  request per peer nobody is looking at) — switching to that peer reads the
+ *  runtime cache, so the announcement is still honoured when it matters.  A
+ *  resync is about everything, and re-reads either the selected peer or, with
+ *  nothing selected, the picker's counts.  Reads coalesce to one per tick. */
+function queueAiInventoryRefresh(event: SidecarEvent, peerId: string) {
+  const selected = aiPeerId.value;
+  const resync = event.type === "resync";
+  if (!resync && (!peerId || !selected || peerId !== selected)) return;
+  if (aiInventoryRefreshQueued) return;
+  aiInventoryRefreshQueued = true;
+  void Promise.resolve().then(() => {
+    aiInventoryRefreshQueued = false;
+    if (aiPeerId.value) {
+      // The reader moved while the read was queued: that switch already reads
+      // the peer now on screen, so this announcement belongs to a peer nobody
+      // is looking at any more.
+      if (aiPeerId.value === selected) void refreshAiRemote(false);
+    } else if (resync) {
+      void primeAiInventories(true);
+    }
+  });
+}
+// Watch the newest revision rather than the queue's length: once the store's
+// cap is reached an arrival trims the oldest entry, so the length stops
+// changing while the announcements keep coming.
+watch(() => state.aiInventoryEvents[state.aiInventoryEvents.length - 1]?.revision, () => {
+  for (const entry of state.aiInventoryEvents) {
+    if (entry.revision <= aiInventoryRevision) continue;
+    aiInventoryRevision = entry.revision;
+    queueAiInventoryRefresh(entry.event, entry.peerId || "");
   }
-});
+}, { flush: "sync" });
 
 watch(aiPeerId, () => {
   aiPullRetry.value = null;
@@ -690,6 +729,12 @@ watch(aiPeerId, () => {
   aiPullBatch = null;
   aiPullProgress.value = null;
   aiPullOutcome.value = "";
+  // A peer switch is not a fresh page: the runtime may have heard from this
+  // device since the last time it was on screen, so read the cache for the
+  // peer just chosen.  `false` does not ask the peer to re-send anything; the
+  // card's own button is for that.  While the migration wizard is open it
+  // owns the read (see its watcher above), so the source change is one read.
+  if (aiPeerId.value && !aiMigrateOpen.value) void refreshAiRemote(false);
 }, { flush: "sync" });
 watch(() => state.devices.filter(device => device.paired).map(device => device.id), (ids) => {
   if (aiPeerId.value && !ids.includes(aiPeerId.value)) aiPeerId.value = "";
@@ -828,11 +873,18 @@ function aiInventoryMap(peers: Record<string, any>) {
  * place, and they cannot exist until something has asked: the legacy device bar
  * had them because its panel primed the inventory on mount, and this is that
  * same read.  Failures are swallowed — the card's own read reports its own, and
- * a picker with no counts is still a working picker. */
-async function primeAiInventories() {
-  if (Object.keys(aiInventories.value).length) return;
+ * a picker with no counts is still a working picker.
+ *
+ * `force` re-reads even when the map is already filled: a visit to the page is
+ * a fresh look at the picker, and a map from ten minutes ago is not what the
+ * reader should choose from.  The generation is shared with `refreshAiRemote`
+ * so a slow prime cannot overwrite a newer peer read (or the reverse). */
+async function primeAiInventories(force = false) {
+  if (!force && Object.keys(aiInventories.value).length) return;
+  const generation = ++aiInventoryGeneration;
   try {
     const result = await bridge.aiInventory(false, "");
+    if (generation !== aiInventoryGeneration) return;
     if (result?.peers) aiInventories.value = aiInventoryMap(result.peers);
   } catch { /* The reader can still pick a device and read it. */ }
 }
@@ -1220,13 +1272,15 @@ async function trashAiLocal(item: Record<string, any>) {
  * The way into the page, called by the window's own `openAiPage`.
  *
  * The page stays mounted (the window shows and hides it), so a visit is not a
- * mount: the two reads a visit makes -- the form and the picker's cached counts
- * -- are asked for here.  The inventory is deliberately not read: it walks every
- * configured tool's directories, and that is the card's button.
+ * mount: the reads a visit makes are asked for here.  The form and the picker's
+ * cached counts are refreshed, and a peer already selected re-reads its cached
+ * inventory so a visit never opens on a list from an earlier one.  Nothing here
+ * asks a peer to re-send: walking another machine's tools is the card's button.
  */
 function enter() {
   void loadAiProfiles();
-  void primeAiInventories();
+  if (aiPeerId.value) void refreshAiRemote(false);
+  else void primeAiInventories(true);
 }
 
 /**

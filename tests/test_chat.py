@@ -427,6 +427,30 @@ class TestFileTransfer:
         assert received["saved_path"]
         assert open(received["saved_path"], "rb").read() == src.read_bytes()  # noqa: SIM115
 
+    def test_a_received_attachment_goes_into_the_retention_ledger(self, monkeypatch):
+        """A chat download is recorded with kind="chat" once the file has landed.
+
+        The ledger module is injected here because it is optional: when it is
+        absent the hook is a silent no-op (all the other chat tests run that
+        way), and when it raises the transfer still finishes.
+        """
+        recorded: list[tuple[str, dict]] = []
+        monkeypatch.setitem(
+            sys.modules,
+            "internal.data.file_retention",
+            SimpleNamespace(
+                record_download=lambda path, **kwargs: recorded.append((path, kwargs))
+            ),
+        )
+        src = self._make_source(2048)
+        tid = self.pair.a.send_file(self.sid, str(src), self.pair.send_from_a)
+        assert tid, "send_file returned None"
+        assert _wait_until(lambda: (self._b_entry(tid) or {}).get("status") == "done")
+        received = next(e for e in self.pair.b.get_messages(self.sid) if e["transfer_id"] == tid)
+        assert recorded == [
+            (received["saved_path"], {"kind": "chat", "size": None, "source": "chat"})
+        ]
+
     def test_collision_rename_avoids_overwrite(self):
         src = self._make_source(2048)
         # Pre-create the destination so the receiver must rename.
@@ -563,7 +587,7 @@ class TestIncomingDiskReservations:
         finally:
             mgr.shutdown()
 
-    def test_two_gib_offer_is_refused_before_opening_without_free_space(
+    def test_a_max_size_offer_is_refused_before_opening_without_free_space(
         self, tmp_path, monkeypatch
     ):
         mgr, sid = self._manager(tmp_path)
@@ -747,7 +771,7 @@ class TestIncomingChunkValidation:
             state["fh"].flush()
             assert state["temp_path"].stat().st_size == 0
             assert state["received_bytes"] == 0
-            assert state["chunks_remaining"] == {0, 1}
+            assert set(state["chunks_remaining"]) == {0, 1}
             assert mgr._reserved_incoming_bytes == 8
             for index, payload in enumerate((b"data", b"more")):
                 assert (
@@ -1005,7 +1029,7 @@ class TestInternetRelayFileTransfers:
         # ...and the receiver, which received nothing, is not left looking done.
         assert (self._b_entry(tid) or {}).get("status") != "done"
 
-    def test_an_oversize_file_is_refused_before_any_offer(self):
+    def test_an_oversize_file_is_refused_before_any_offer(self, monkeypatch):
         """Only ``CHAT_MAX_FILE_SIZE`` refuses now — the relay's 5 MiB file cap is gone.
 
         The relay limits one *message*, not the file, and ``send_file`` already
@@ -1013,11 +1037,20 @@ class TestInternetRelayFileTransfers:
         crosses (the case above sends three chunks of one).  What is left is the
         app's own ceiling, and it has to raise rather than return None so the UI
         can name the reason instead of reporting a transfer that never started.
-        The file is truncated into place: 2 GiB of real bytes is not the point.
+        The size is faked at the stat call rather than truncated into place:
+        15 GiB of real bytes on disk is not the point (and on NTFS extending a
+        file by 15 GiB may allocate the whole thing).
         """
         src = self.dir_a / "huge.bin"
-        with open(src, "wb") as fh:
-            fh.truncate(CHAT_MAX_FILE_SIZE + 1)
+        src.write_bytes(b"")
+        real_stat = Path.stat
+
+        def fake_stat(self, *args, **kwargs):
+            if self == src:
+                return SimpleNamespace(st_size=CHAT_MAX_FILE_SIZE + 1)
+            return real_stat(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", fake_stat)
         with pytest.raises(ChatFileTooLargeError):
             self.pair.a.send_file(self.sid, str(src), self._relay_fn())
         # No offer frame should have left the sender.

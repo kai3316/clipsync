@@ -101,6 +101,37 @@ struct QuickPasteOpenedFromMain(std::sync::Mutex<bool>);
 #[derive(Default)]
 struct QuickPastePinned(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
+/// Shared flags for the always-on-top transfer progress panel.
+///
+/// `wanted` is set by every transfer/chat-file event and cleared when the panel
+/// hides itself; `loaded` is set once its page has finished loading.  The pair
+/// is what lets the first event build the window hidden and show it only after
+/// its page is painted, while later events show an already-loaded window
+/// immediately — never the other way round, which either flashed an empty frame
+/// or left a live transfer with nothing on screen.
+#[derive(Default)]
+pub(crate) struct TransferProgressState {
+    wanted: std::sync::atomic::AtomicBool,
+    loaded: std::sync::atomic::AtomicBool,
+    /// Wall-clock ms of the last event that asked the panel to appear.  The
+    /// page sends the time of the last activity it saw with its hide request;
+    /// an event newer than that has already re-shown the panel, so the hide is
+    /// refused rather than racing the show and leaving a live row in a hidden
+    /// window.
+    last_show_ms: std::sync::atomic::AtomicU64,
+}
+
+/// What the progress panel needs to know that `transfers.list` does not carry:
+/// the latest chat-file progress/outcome and a folder being unpacked for a
+/// paste.  Kept on the host because a sidecar event can arrive before the
+/// window's page has loaded (or while it is hidden); without this buffer that
+/// event would be emitted into nothing and the row would never appear.
+#[derive(Default)]
+pub(crate) struct TransferProgressFeed {
+    chat: std::sync::Mutex<Option<Value>>,
+    paste: std::sync::Mutex<Option<Value>>,
+}
+
 /// Take the recorded foreground application, leaving the slot empty for the
 /// next open.
 fn take_paste_origin(app: &tauri::AppHandle) -> Option<paste::Foreground> {
@@ -243,7 +274,12 @@ async fn recover_after_failed_update(app: &tauri::AppHandle) {
 
 fn emit_sidecar_state(app: &tauri::AppHandle, state: Value) {
     use tauri::Emitter;
-    let _ = app.emit_to("main", "sidecar:state", state);
+    let _ = app.emit_to("main", "sidecar:state", state.clone());
+    // The overlay outlives each opening and may be pinned while the sidecar is
+    // restarted; give it the same state channel as the main window so it can
+    // keep its list fresh without relying on `resync` (which only fills an
+    // event-journal gap and is not sent on an ordinary restart).
+    let _ = app.emit_to("quick-paste", "sidecar:state", state);
 }
 
 /// The wait before relaunch attempt `attempt` (1-based). The wait grows with
@@ -4589,6 +4625,13 @@ fn open_quick_paste_for(app: tauri::AppHandle) {
                 if existing {
                     let _ = window.show();
                     let _ = window.set_focus();
+                    // Showing an already-focused window (a pinned overlay, or
+                    // a second press of the shortcut) emits no DOM `focus`
+                    // event.  Tell the page this is a new opening: it resets
+                    // the query/filters and the pin, matching the host's own
+                    // pin reset above.
+                    use tauri::Emitter;
+                    let _ = app.emit_to("quick-paste", "quick-paste:open", json!({}));
                 }
             }
             Err(error) => eprintln!("quick-paste window unavailable: {error}"),
@@ -4652,6 +4695,340 @@ fn ensure_quick_paste_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWin
         }
     });
     Ok(window)
+}
+
+/// Whether the caller is the transfer progress panel.
+///
+/// A third window rather than a broader `authorize`: it may read the live
+/// transfer list, read the few settings it draws and hide itself, and nothing
+/// else.  Its capability file grants exactly those three commands.
+fn authorize_transfer_progress(window: &WebviewWindow) -> Result<(), BridgeError> {
+    if window.label() != "transfer-progress" {
+        return Err(BridgeError::new(
+            "PERMISSION_DENIED",
+            "Command is restricted to the transfer-progress window",
+        ));
+    }
+    Ok(())
+}
+
+/// The progress panel's shape, in logical pixels.  Compact: a title, a few
+/// rows and the two-line note; more rows scroll rather than grow the window.
+const TRANSFER_PROGRESS_SIZE: (f64, f64) = (400.0, 260.0);
+/// Gap from the top/right screen edges, so a maximized window's close button
+/// and scrollbar stay reachable behind the panel.
+const TRANSFER_PROGRESS_MARGIN: f64 = 24.0;
+
+/// Where the panel sits: the top-right corner of the monitor, inside the
+/// margin.  Split from the builder so a unit test can pin the arithmetic —
+/// physical monitor metrics are divided by the scale factor (the builder's
+/// `position` takes logical pixels), a second monitor's origin is honoured,
+/// and a monitor narrower than the panel clamps rather than landing off-screen.
+fn transfer_progress_position(
+    origin: (i32, i32),
+    size: (u32, u32),
+    scale: f64,
+    width: f64,
+) -> (f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let left = origin.0 as f64 / scale;
+    let top = origin.1 as f64 / scale;
+    let screen_width = size.0 as f64 / scale;
+    let x = (left + screen_width - width - TRANSFER_PROGRESS_MARGIN).max(left);
+    (x, top + TRANSFER_PROGRESS_MARGIN)
+}
+
+/// Wall-clock milliseconds, for the age stamps on the progress feed.  A clock
+/// before the epoch (or a broken one) reads as zero rather than panicking.
+fn transfer_progress_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Lock a feed slot, recovering from a poisoned mutex (see `bridge.rs`).
+fn lock_feed<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Remember the part of a forwarded event that the panel's poll cannot rebuild
+/// from `transfers.list`.
+///
+/// `chat.file.progress`/`chat.file.done` belong to the chat manager's own file
+/// transfers, which never enter the file-transfer list; the
+/// `clip_files.paste_progress` extracting phase covers unpacking a folder
+/// after its download has already left the active list.  The event's own `at`
+/// stamp lets a page that loads late — or one holding a stale row — tell how
+/// old it is.  The two paste outcomes clear the extracting slot, so a panel
+/// that is already showing drops the row at once instead of waiting out the
+/// stale timeout.
+pub(crate) fn note_transfer_progress_event(app: &tauri::AppHandle, value: &Value) {
+    let Some(feed) = app.try_state::<TransferProgressFeed>() else {
+        return;
+    };
+    record_transfer_progress_feed(&feed, value, transfer_progress_now_ms());
+}
+
+/// Fold one forwarded event into the panel's buffer.  Split from the state
+/// lookup so a unit test can drive it without a running Tauri app.
+fn record_transfer_progress_feed(feed: &TransferProgressFeed, value: &Value, now: u64) {
+    let stamped = |mut data: Value| -> Value {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("at".into(), json!(now));
+            data
+        } else {
+            json!({"at": now})
+        }
+    };
+    match value["name"].as_str() {
+        Some("chat.file.progress") | Some("chat.file.done") => {
+            *lock_feed(&feed.chat) = Some(stamped(value["data"].clone()));
+        }
+        Some("clip_files.paste_progress") => {
+            let mut paste = lock_feed(&feed.paste);
+            if value["data"]["phase"] == "extracting" {
+                *paste = Some(stamped(value["data"].clone()));
+            } else {
+                *paste = None;
+            }
+        }
+        Some("clip_files.paste_ready") | Some("clip_files.paste_failed") => {
+            *lock_feed(&feed.paste) = None;
+        }
+        _ => {}
+    }
+}
+
+/// The feed as the panel's poll reads it: one object per category, null when
+/// there is nothing buffered.
+fn transfer_progress_feed_snapshot(app: &tauri::AppHandle) -> Value {
+    let Some(feed) = app.try_state::<TransferProgressFeed>() else {
+        return json!({"chat": null, "paste": null});
+    };
+    json!({
+        "chat": lock_feed(&feed.chat).clone(),
+        "paste": lock_feed(&feed.paste).clone(),
+    })
+}
+
+/// Drop everything buffered for the panel.  Called when the sidecar can no
+/// longer answer `transfers.list`: a restarted or dead sidecar is not still
+/// moving a file for us, and a stale chat row must not outlive it.
+fn clear_transfer_progress_feed(app: &tauri::AppHandle) {
+    if let Some(feed) = app.try_state::<TransferProgressFeed>() {
+        *lock_feed(&feed.chat) = None;
+        *lock_feed(&feed.paste) = None;
+    }
+}
+
+/// Build the progress panel the first time a transfer event needs it, then
+/// reuse it.
+///
+/// Frameless, always on top, out of the taskbar and never focusable: a
+/// read-only progress surface, not a second main window.  Built hidden and
+/// shown from its page-load hook when an event is already waiting, so the first
+/// event cannot flash an empty frame.  `focusable(false)` is what keeps
+/// `show()` from activating the panel on Windows (`WS_EX_NOACTIVATE`) and from
+/// taking key focus on macOS/Linux — the reader's typing is never interrupted.
+fn ensure_transfer_progress_window(app: &tauri::AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(window) = app.get_webview_window("transfer-progress") {
+        return Ok(window);
+    }
+    let (width, height) = TRANSFER_PROGRESS_SIZE;
+    let (x, y) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| {
+            let origin = monitor.position();
+            let size = monitor.size();
+            transfer_progress_position(
+                (origin.x, origin.y),
+                (size.width, size.height),
+                monitor.scale_factor(),
+                width,
+            )
+        })
+        .unwrap_or((TRANSFER_PROGRESS_MARGIN, TRANSFER_PROGRESS_MARGIN));
+    let window = tauri::WebviewWindowBuilder::new(
+        app,
+        "transfer-progress",
+        tauri::WebviewUrl::App("transfer-progress.html".into()),
+    )
+    .title("ClipSync")
+    .inner_size(width, height)
+    .position(x, y)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(true)
+    .visible(false)
+    .focusable(false)
+    .focused(false)
+    .on_page_load(|window, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Finished {
+            match window.app_handle().try_state::<TransferProgressState>() {
+                Some(state) => {
+                    state.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if state.wanted.load(std::sync::atomic::Ordering::SeqCst) {
+                        // show(), never set_focus(): the panel reports and gets
+                        // out of the way.
+                        let _ = window.show();
+                    }
+                }
+                // The state is managed before the sidecar starts; showing here
+                // is the safe fallback for a host whose setup changed.
+                None => {
+                    let _ = window.show();
+                }
+            }
+        }
+    })
+    .build()?;
+    Ok(window)
+}
+
+/// Ask the progress panel to appear for one forwarded event.
+///
+/// `wanted` is raised first so a page still loading shows itself from its
+/// page-load hook; an already-loaded window is shown directly.  Neither path
+/// calls `set_focus`, so showing the panel never moves focus away from the
+/// application the reader is working in.
+pub(crate) fn show_transfer_progress_for(app: &tauri::AppHandle) {
+    let state = app.try_state::<TransferProgressState>();
+    if let Some(state) = &state {
+        state.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .last_show_ms
+            .store(transfer_progress_now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(window) = app.get_webview_window("transfer-progress") {
+        let loaded = state
+            .as_ref()
+            .map(|state| state.loaded.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false);
+        if loaded {
+            let _ = window.show();
+        }
+        return;
+    }
+    if let Err(error) = ensure_transfer_progress_window(app) {
+        eprintln!("transfer-progress window unavailable: {error}");
+    }
+}
+
+/// What the progress panel draws, and when to poll again.
+///
+/// One round trip: the live transfers (`transfers.list`, the same call the
+/// Transfers page makes) plus the chat-file / folder-prep events that list
+/// cannot carry.  The panel polls this while it is showing; the host pushes
+/// only the forwarded events that wake it, so an idle panel is silent.
+#[tauri::command]
+async fn transfer_progress_state(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    host: State<'_, Host>,
+) -> Result<Value, BridgeError> {
+    authorize_transfer_progress(&window)?;
+    let feed = transfer_progress_feed_snapshot(&app);
+    let transfers = match host.bridge().await {
+        Ok(bridge) => bridge.call("transfers.list", json!({})).await,
+        Err(error) => Err(error),
+    };
+    match transfers {
+        Ok(transfers) => Ok(json!({
+            "transfers": transfers,
+            "feed": feed,
+            "now": transfer_progress_now_ms(),
+        })),
+        Err(error) => {
+            clear_transfer_progress_feed(&app);
+            Err(error)
+        }
+    }
+}
+
+/// The few settings the panel draws in: its language, theme, and the retention
+/// promise in its footer note.  Read once per showing.
+#[tauri::command]
+async fn transfer_progress_settings(
+    window: WebviewWindow,
+    host: State<'_, Host>,
+) -> Result<Value, BridgeError> {
+    authorize_transfer_progress(&window)?;
+    let payload = host.bridge().await?.call("settings.get", json!({})).await?;
+    // `settings.get` wraps the snapshot in `settings`; it is the same RPC the
+    // main window reads, so the panel cannot show a different policy.
+    let settings = payload.get("settings").unwrap_or(&payload);
+    Ok(json!({
+        "language": settings
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("zh-CN"),
+        "appearance_mode": settings
+            .get("appearance_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("system"),
+        "file_retention_days": settings
+            .get("file_retention_days")
+            .and_then(Value::as_u64)
+            .unwrap_or(7),
+        "clipboard_auto_fetch": settings
+            .get("clipboard_auto_fetch")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    }))
+}
+
+/// Hide the panel once it has nothing left to show.  Called by the panel
+/// itself after a short grace, never by the user: the window has no controls.
+/// Clearing `wanted` means the next event has to ask for it again.
+///
+/// `since` is the wall-clock ms of the last activity the page observed.  When
+/// a newer event has already asked for the panel again (the host records that
+/// in `last_show_ms`), the hide is refused and reports `hidden: false`: the
+/// show and this hide were racing, and hiding here would leave a transfer
+/// running behind a hidden window until its next event happened to show it.
+#[tauri::command]
+fn transfer_progress_hide(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    since: Option<u64>,
+) -> Result<Value, BridgeError> {
+    authorize_transfer_progress(&window)?;
+    let state = app.try_state::<TransferProgressState>();
+    let last_show_ms = state
+        .as_ref()
+        .map(|state| state.last_show_ms.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(0);
+    if !may_hide_transfer_progress(last_show_ms, since) {
+        return Ok(json!({"hidden": false, "stale": true}));
+    }
+    let _ = window.hide();
+    if let Some(state) = &state {
+        state.wanted.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(json!({"hidden": true}))
+}
+
+/// Whether a hide request may proceed.
+///
+/// `since` is the page's last observed activity, `last_show_ms` the host's
+/// time of the newest event that asked for the panel.  A show after that
+/// activity means the two crossed in flight: the panel must stay up for the
+/// transfer that just re-summoned it.  No `since` (an older page, or a
+/// deliberate hide) is always allowed.
+fn may_hide_transfer_progress(last_show_ms: u64, since: Option<u64>) -> bool {
+    match since {
+        Some(since) => last_show_ms <= since,
+        None => true,
+    }
 }
 
 /// Make a sound for an incoming chat message the reader asked to hear.
@@ -4954,6 +5331,11 @@ fn main() {
             // still be running from them.
             #[cfg(target_os = "windows")]
             cleanup_stale_installer_copies();
+            // Managed before the sidecar starts: the bridge's reader task
+            // raises `wanted` and buffers chat/prep events the moment the first
+            // transfer frame arrives, which can race the rest of setup.
+            app.manage(TransferProgressState::default());
+            app.manage(TransferProgressFeed::default());
             let host = Host {
                 bridge: Arc::new(Mutex::new(Slot::Idle)),
                 app: app.handle().clone(),
@@ -5253,6 +5635,9 @@ fn main() {
             quick_paste_settings,
             prepare_paste_entry,
             cancel_paste_entry,
+            transfer_progress_state,
+            transfer_progress_settings,
+            transfer_progress_hide,
             quit_app,
         ])
         .build(tauri::generate_context!())
@@ -5722,6 +6107,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_progress_panel_sits_in_the_monitors_top_right_corner() {
+        // 1920x1080 at 100%: 24px in from the right edge, 24px from the top.
+        // The right edge is where a file transfer's progress belongs: it does
+        // not cover the centre of the screen the reader is working in.
+        assert_eq!(
+            transfer_progress_position((0, 0), (1920, 1080), 1.0, 400.0),
+            (1496.0, 24.0)
+        );
+        // A 200% display reports physical pixels: the same logical position,
+        // not one pushed off the right edge by the scale factor.
+        assert_eq!(
+            transfer_progress_position((0, 0), (3840, 2160), 2.0, 400.0),
+            (1496.0, 24.0)
+        );
+        // A second monitor's origin is honoured, so the panel appears on the
+        // same screen as the main window rather than the first one.
+        assert_eq!(
+            transfer_progress_position((1920, 0), (2560, 1440), 1.0, 400.0),
+            (4056.0, 24.0)
+        );
+        // A monitor narrower than the panel clamps to its left edge instead of
+        // computing negative coordinates.
+        assert_eq!(
+            transfer_progress_position((0, 0), (320, 200), 1.0, 400.0),
+            (0.0, 24.0)
+        );
+        // A scale factor that is zero or not a number falls back to 1: a bad
+        // monitor answer must not put the panel at infinity.
+        assert_eq!(
+            transfer_progress_position((0, 0), (1920, 1080), 0.0, 400.0),
+            (1496.0, 24.0)
+        );
+        assert_eq!(
+            transfer_progress_position((0, 0), (1920, 1080), f64::NAN, 400.0),
+            (1496.0, 24.0)
+        );
+    }
+
+    #[test]
+    fn the_progress_feed_keeps_chat_and_folder_prep_apart() {
+        let feed = TransferProgressFeed::default();
+        let event = |name: &str, data: Value| json!({"type": "event", "name": name, "data": data});
+
+        // A chat file's progress is stamped so a page that loads late can tell
+        // whether it is still current, and it never touches the paste slot.
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "chat.file.progress",
+                json!({"session_id": "s1", "transfer_id": "c1", "fraction": 0.25}),
+            ),
+            1_000,
+        );
+        let chat = lock_feed(&feed.chat).clone().expect("chat progress buffered");
+        assert_eq!(chat["transfer_id"], "c1");
+        assert_eq!(chat["fraction"], 0.25);
+        assert_eq!(chat["at"], 1_000);
+        assert!(lock_feed(&feed.paste).is_none());
+
+        // Extracting a folder is the only paste_progress phase the panel draws.
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "clip_files.paste_progress",
+                json!({"entry_id": "e1", "phase": "extracting"}),
+            ),
+            2_000,
+        );
+        let paste = lock_feed(&feed.paste).clone().expect("folder prep buffered");
+        assert_eq!(paste["entry_id"], "e1");
+        assert_eq!(paste["phase"], "extracting");
+        assert_eq!(paste["at"], 2_000);
+        // Buffering the paste phase did not disturb the chat row.
+        assert_eq!(lock_feed(&feed.chat).as_ref().unwrap()["transfer_id"], "c1");
+
+        // A paste outcome ends the extracting row at once, and only that row:
+        // the chat file has its own done event.
+        record_transfer_progress_feed(
+            &feed,
+            &event("clip_files.paste_ready", json!({"entry_id": "e1", "paths": []})),
+            2_500,
+        );
+        assert!(lock_feed(&feed.paste).is_none());
+        assert!(lock_feed(&feed.chat).is_some());
+
+        // The failure outcome clears it the same way.
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "clip_files.paste_progress",
+                json!({"entry_id": "e2", "phase": "extracting"}),
+            ),
+            3_000,
+        );
+        assert!(lock_feed(&feed.paste).is_some());
+        record_transfer_progress_feed(
+            &feed,
+            &event("clip_files.paste_failed", json!({"entry_id": "e2", "reason": "x"})),
+            3_100,
+        );
+        assert!(lock_feed(&feed.paste).is_none());
+
+        // A progress phase that is not the folder prep is not drawn, and its
+        // arrival clears anything that was.
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "clip_files.paste_progress",
+                json!({"entry_id": "e3", "phase": "extracting"}),
+            ),
+            4_000,
+        );
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "clip_files.paste_progress",
+                json!({"entry_id": "e3", "phase": "ready"}),
+            ),
+            4_100,
+        );
+        assert!(lock_feed(&feed.paste).is_none());
+
+        // Chat completion replaces the progress row, with its own stamp.
+        record_transfer_progress_feed(
+            &feed,
+            &event(
+                "chat.file.done",
+                json!({"session_id": "s1", "transfer_id": "c1", "success": true,
+                       "saved_path": "C:/x", "status": "success"}),
+            ),
+            5_000,
+        );
+        let chat = lock_feed(&feed.chat).clone().expect("chat outcome buffered");
+        assert_eq!(chat["success"], true);
+        assert_eq!(chat["at"], 5_000);
+
+        // Unrelated events are not this feed's business.
+        record_transfer_progress_feed(&feed, &event("transfer.progress", json!({})), 6_000);
+        assert_eq!(lock_feed(&feed.chat).as_ref().unwrap()["at"], 5_000);
+    }
+
+    #[test]
+    fn a_hide_cannot_race_a_newer_transfer_event() {
+        // No activity since the panel was last shown: the panel is idle and may
+        // hide.  `since` is the page's last observed activity time; equal means
+        // the event the page last saw is the one that showed the panel.
+        assert!(may_hide_transfer_progress(1_000, Some(1_000)));
+        assert!(may_hide_transfer_progress(900, Some(1_000)));
+        // A show after the page's last activity: an event re-summoned the
+        // panel while the hide was in flight.  Hiding now would leave that
+        // transfer running behind a hidden window, so the hide is refused and
+        // the page is told to keep polling.
+        assert!(!may_hide_transfer_progress(1_001, Some(1_000)));
+        // A request with no `since` (older page) hides as asked.
+        assert!(may_hide_transfer_progress(1_001, None));
+    }
+
+    #[test]
     fn an_update_download_adds_the_github_release_asset_as_a_fallback() {
         let primary = tauri::Url::parse(
             "https://dl.kai3316.dpdns.org/latest/ClipSync_1.4.2_x64-setup.exe?rev=49474463974",
@@ -6082,6 +6625,7 @@ mod tests {
         let acls = [
             include_str!("../capabilities/main.json"),
             include_str!("../capabilities/quick-paste.json"),
+            include_str!("../capabilities/transfer-progress.json"),
         ];
         for command in commands {
             assert!(

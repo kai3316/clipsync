@@ -140,19 +140,24 @@ async function load() {
  * nobody. */
 const health = ref<DiagnosticStatus | "">("");
 const healthAvailable = computed(() => !!state.status?.capabilities?.includes("diagnostics.report"));
+/** Only the newest health read may write the chip: a wake-up and the 120 s
+ *  timer can overlap, and a slow older report must not paint over the newer
+ *  verdict.  Mirrors the overview read's own generation guard. */
+let healthGeneration = 0;
 
 async function loadHealth() {
   if (!props.enabled || disposed || !healthAvailable.value) return;
+  const mine = ++healthGeneration;
   try {
     // Through the store, which keeps the report for a minute: the chip is how a
     // reader opens the diagnostics card, and the card would otherwise run the
     // same suite again for the verdict this line just took.
     const report = await props.store.diagnostics();
-    if (!disposed) health.value = report?.summary || "";
+    if (!disposed && mine === healthGeneration) health.value = report?.summary || "";
   } catch {
     // A report that cannot be read leaves the chip saying so rather than
     // showing a verdict it does not have.
-    if (!disposed) health.value = "";
+    if (!disposed && mine === healthGeneration) health.value = "";
   }
 }
 
@@ -210,10 +215,28 @@ async function loadQr() {
 function awake() {
   return !document.hidden;
 }
+/** When the window comes back, the numbers and the verdict are read at once
+ *  rather than at the end of the next five-second or two-minute interval.
+ *
+ *  A returning window usually fires `visibilitychange` and `focus` together;
+ *  one read pair answers both events, so a burst of focus changes does not
+ *  become a burst of overview reads.  The generation guards above still pick
+ *  the newest answer if a read overlaps the timers. */
+let lastWakeAt = -Infinity;
+function wake() {
+  if (!awake()) return;
+  const now = Date.now();
+  if (now - lastWakeAt < 500) return;
+  lastWakeAt = now;
+  void load();
+  void loadHealth();
+}
 onMounted(() => {
   void load();
   void loadHealth();
   void loadQr();
+  document.addEventListener("visibilitychange", wake);
+  window.addEventListener("focus", wake);
   overviewTimer = setInterval(() => { if (awake()) void load(); }, 5000);
   healthTimer = setInterval(() => { if (awake()) void loadHealth(); }, HEALTH_POLL_MS);
 });
@@ -247,6 +270,9 @@ const starting = computed(() =>
   !state.error && (!state.status || state.status.health === "starting"));
 onUnmounted(() => {
   disposed = true;
+  ++healthGeneration;
+  document.removeEventListener("visibilitychange", wake);
+  window.removeEventListener("focus", wake);
   if (overviewTimer) clearInterval(overviewTimer);
   if (healthTimer) clearInterval(healthTimer);
 });

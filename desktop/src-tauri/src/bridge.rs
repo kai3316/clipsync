@@ -250,14 +250,19 @@ fn hides_main_window(value: &Value) -> bool {
 /// Whether a sidecar frame belongs on the quick-paste overlay's own channel.
 ///
 /// The overlay starts a remote-file fetch and draws its progress; those are the
-/// four announcements that describe it — the transfer's progress and the paste
-/// fetch's ready/failed outcomes — plus `history.changed`, because the row it
-/// pasted from turns into a local file row and the overlay re-reads it before
-/// handing the paste to `quick_paste_choose`.  A narrow allow-list rather than
-/// a blanket forward: the overlay has no business receiving every event the
-/// main window gets (chat messages, device state, update phases), and the
-/// capability file grants it only its own commands.
+/// announcements that describe it — the transfer's progress and the paste
+/// fetch's ready/failed outcomes.  It also draws the history/favorites list,
+/// which is live: `history.changed` and `favorites.changed` re-read it in
+/// place, `data.changed` covers a restore/reset, `resync` covers a restarted
+/// sidecar, and the two settings events let a pinned panel pick up a language
+/// or theme changed in the main window.  A narrow allow-list rather than a
+/// blanket forward: the overlay has no business receiving every event the main
+/// window gets (chat messages, device state, update phases), and the capability
+/// file grants it only its own commands.
 fn forward_to_quick_paste(value: &Value) -> bool {
+    if value["type"] == "resync" {
+        return true;
+    }
     value["type"] == "event"
         && matches!(
             value["name"].as_str(),
@@ -268,6 +273,57 @@ fn forward_to_quick_paste(value: &Value) -> bool {
                     | "clip_files.paste_failed"
                     | "clip_files.paste_progress"
                     | "history.changed"
+                    | "favorites.changed"
+                    | "data.changed"
+                    | "settings.changed"
+                    | "settings.live_applied"
+            )
+        )
+}
+
+/// Whether a sidecar frame belongs on the always-on-top transfer progress panel.
+///
+/// The panel draws every live file transfer from `transfers.list`, but it has
+/// to know when to look, and a few announcements never reach that list at all:
+/// the chat manager's own file sends (`chat.file.progress` / `chat.file.done`)
+/// and the folder-unpacking phase of an on-demand paste
+/// (`clip_files.paste_progress`).  Those, plus the file-transfer progress and
+/// completion events, are forwarded to the panel.  The two `clip_files.paste_*`
+/// endings are forwarded too: they end an extracting row without needing the
+/// panel to wait for its stale timeout.  A narrow allow-list, the same shape as
+/// the overlay's — the panel has no business receiving chat text, device state
+/// or update phases, and its capability grants it only its own three commands.
+fn forward_to_transfer_progress(value: &Value) -> bool {
+    value["type"] == "event"
+        && matches!(
+            value["name"].as_str(),
+            Some(
+                "transfer.progress"
+                    | "transfer.complete"
+                    | "transfers.changed"
+                    | "chat.file.progress"
+                    | "chat.file.done"
+                    | "clip_files.paste_progress"
+                    | "clip_files.paste_ready"
+                    | "clip_files.paste_failed"
+            )
+        )
+}
+
+/// Whether a frame should bring the progress panel up at all.
+///
+/// Only events that describe live progress summon the panel: a completion,
+/// `transfers.changed` (which the phone-upload path emits for a finished row)
+/// or a paste outcome only update/close a panel that is already up.  Summoning
+/// on those made a short, empty sheet flash for work that was already over.
+fn shows_transfer_progress(value: &Value) -> bool {
+    value["type"] == "event"
+        && matches!(
+            value["name"].as_str(),
+            Some(
+                "transfer.progress"
+                    | "chat.file.progress"
+                    | "clip_files.paste_progress"
             )
         )
 }
@@ -591,7 +647,13 @@ impl Bridge {
                 }
                 *session = value["session_id"].as_str().map(str::to_owned);
                 self.ready.send_replace(Some(Ok(())));
-                let _ = app.emit_to("main", "sidecar:state", json!({"state": "ready"}));
+                let state = json!({"state": "ready"});
+                let _ = app.emit_to("main", "sidecar:state", state.clone());
+                // The quick-paste overlay is a long-lived second window; it
+                // needs the same restart signal so a pinned panel re-reads
+                // its list when a new sidecar is ready (no resync is promised
+                // for an ordinary restart).
+                let _ = app.emit_to("quick-paste", "sidecar:state", state);
             }
             Some("response") => {
                 let id = value["id"]
@@ -713,7 +775,20 @@ impl Bridge {
                 // overlay needs to know how its own fetch is doing, not what
                 // the rest of the application is announcing.
                 if forward_to_quick_paste(&value) {
-                    let _ = app.emit_to("quick-paste", "sidecar:event", value);
+                    let _ = app.emit_to("quick-paste", "sidecar:event", value.clone());
+                }
+                // The always-on-top transfer progress panel is a third window
+                // with the same need for a narrow slice of the stream.  The
+                // host buffers the chat-file and folder-prep parts before
+                // showing it, because a window that is still loading its page
+                // would miss an emit that arrived first; the panel's poll then
+                // reads the buffer along with `transfers.list`.
+                if forward_to_transfer_progress(&value) {
+                    crate::note_transfer_progress_event(app, &value);
+                    if shows_transfer_progress(&value) {
+                        crate::show_transfer_progress_for(app);
+                    }
+                    let _ = app.emit_to("transfer-progress", "sidecar:event", value);
                 }
             }
             Some("fatal") => return Err(Self::remote_error(&value["error"])),
@@ -770,16 +845,14 @@ impl Bridge {
         // sentence worded on one route but not the other is how half of them
         // arrived in English.  Read before `code` moves into the frame below.
         let message = error.localized_message();
-        let _ = app.emit_to(
-            "main",
-            "sidecar:state",
-            json!({
-                "state": "failed",
-                "error": error.code,
-                "message": message,
-                "retryable": error.retryable,
-            }),
-        );
+        let state = json!({
+            "state": "failed",
+            "error": error.code,
+            "message": message,
+            "retryable": error.retryable,
+        });
+        let _ = app.emit_to("main", "sidecar:state", state.clone());
+        let _ = app.emit_to("quick-paste", "sidecar:state", state);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -1204,6 +1277,127 @@ mod tests {
             &json!({"type":"response","name":"settings.changed"})
         ));
         assert!(!changes_the_tray(&json!({"type":"event"})));
+    }
+
+    #[test]
+    fn the_quick_paste_overlay_gets_its_live_list_and_settings_events_only() {
+        let event = |name: &str| json!({"type":"event","name":name});
+        // The overlay's list is live: a clip taken anywhere, a favorite edited
+        // in the main window, a restore/reset and a language/theme change all
+        // reach this second window (previously only history.changed was in the
+        // allow-list, and the page did not even listen to that).
+        for name in [
+            "history.changed",
+            "favorites.changed",
+            "data.changed",
+            "settings.changed",
+            "settings.live_applied",
+            "transfer.progress",
+            "transfers.changed",
+            "clip_files.paste_ready",
+            "clip_files.paste_failed",
+            "clip_files.paste_progress",
+        ] {
+            assert!(forward_to_quick_paste(&event(name)), "{name} was not forwarded");
+        }
+        // A restarted sidecar re-announces its session with a resync frame.
+        assert!(forward_to_quick_paste(
+            &json!({"type":"resync","session_id":"fresh"})
+        ));
+        for name in [
+            "chat.message",
+            "device.connected",
+            "update.state",
+            "discovery.changed",
+            "transfer.request",
+            "history.changed.other",
+        ] {
+            assert!(!forward_to_quick_paste(&event(name)), "{name} leaked to the overlay");
+        }
+        assert!(!forward_to_quick_paste(
+            &json!({"type":"response","name":"history.changed"})
+        ));
+        assert!(!forward_to_quick_paste(&json!({"type":"event"})));
+    }
+
+    #[test]
+    fn the_transfer_progress_panel_gets_in_flight_file_events_only() {
+        let event = |name: &str| json!({"type":"event","name":name});
+
+        // Everything the panel draws, in one list: the file-transfer progress
+        // and completion events, the chat manager's own file sends, and the
+        // folder-unpacking phase of an on-demand paste.
+        for name in [
+            "transfer.progress",
+            "transfer.complete",
+            "transfers.changed",
+            "chat.file.progress",
+            "chat.file.done",
+            "clip_files.paste_progress",
+        ] {
+            assert!(
+                forward_to_transfer_progress(&event(name)),
+                "{name} was not forwarded to the progress panel"
+            );
+        }
+
+        // Only live-progress events may create/show the panel.  Completion,
+        // transfers.changed (a finished phone upload) and chat.file.done only
+        // update a panel that is already up — they must not flash an empty one.
+        for name in ["transfer.progress", "chat.file.progress", "clip_files.paste_progress"] {
+            assert!(
+                shows_transfer_progress(&event(name)),
+                "{name} did not ask for the progress panel to show"
+            );
+        }
+        for name in ["transfer.complete", "transfers.changed", "chat.file.done"] {
+            assert!(
+                !shows_transfer_progress(&event(name)),
+                "{name} must not create the progress panel"
+            );
+        }
+
+        // The two paste outcomes end an extracting row: a panel already up
+        // needs them, but a failure on its own must not summon one.
+        for name in ["clip_files.paste_ready", "clip_files.paste_failed"] {
+            assert!(
+                forward_to_transfer_progress(&event(name)),
+                "{name} did not reach the progress panel"
+            );
+            assert!(
+                !shows_transfer_progress(&event(name)),
+                "{name} must not create the progress panel"
+            );
+        }
+
+        // Everything else — chat text, device state, updates, offers, hidden
+        // clipboard content — stays off this channel.  The panel is a transfer
+        // surface, not a second main window.
+        for name in [
+            "chat.message",
+            "device.connected",
+            "update.state",
+            "discovery.changed",
+            "transfer.request",
+            "clip_files.paste_ready.other",
+            "history.changed",
+            "settings.changed",
+        ] {
+            assert!(
+                !forward_to_transfer_progress(&event(name)),
+                "{name} leaked to the progress panel"
+            );
+        }
+        // A restarted sidecar's resync is not a transfer event, and a response
+        // is never an event however it is named.
+        assert!(!forward_to_transfer_progress(
+            &json!({"type":"resync","session_id":"fresh"})
+        ));
+        assert!(!forward_to_transfer_progress(
+            &json!({"type":"response","name":"transfer.progress"})
+        ));
+        assert!(!forward_to_transfer_progress(&json!({"type":"event"})));
+        assert!(!shows_transfer_progress(&json!({"type":"event"})));
     }
 
     #[test]

@@ -286,6 +286,25 @@
   color: var(--danger-text);
 }
 
+/* A failed background refresh keeps the last good rows; this thin band above
+ * them says they may be stale and carries its own retry. */
+.quick-paste-refresh-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--danger-text);
+}
+
+.quick-paste-refresh-error button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
 /* The states that are not a list: loading, no history, no match, or a failed
  * read.  They share one centred composition instead of leaving a blank window. */
 .quick-paste-empty,

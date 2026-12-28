@@ -1,0 +1,195 @@
+/* The transfer progress panel's own layout.
+ *
+ * One compact column in a window the host sizes (400 x 260 px, frameless,
+ * always on top and outside the taskbar): a title line, the live rows that
+ * scroll if there are more than fit, and the retention note pinned at the
+ * bottom.  Colours are tokens from `../styles.css` and nothing here paints a
+ * colour of its own, so the panel follows the same light/dark/sepia themes as
+ * the main window.
+ */
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--page);
+}
+
+body {
+  overflow: hidden;
+}
+
+#app {
+  height: 100vh;
+}
+
+.transfer-progress {
+  box-sizing: border-box;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px 10px;
+  background: var(--page);
+  color: inherit;
+  font: 500 12px/1.4 var(--font-ui);
+  overflow: hidden;
+}
+
+.tp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* A quiet pulse is the only motion that says "live": the bars carry the
+ * progress itself.  It stops under `prefers-reduced-motion`. */
+.tp-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: tp-pulse 1.4s ease-in-out infinite;
+}
+
+.tp-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.tp-rows {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+}
+
+.tp-rows:empty {
+  display: none;
+}
+
+.tp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tp-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tp-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.tp-status {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tp-percent {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.tp-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.tp-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
+/* The folder-preparation row has no percentage to show; a short travelling
+ * segment says "working on it" without inventing a number. */
+.tp-bar--indeterminate .tp-bar-fill {
+  width: 34%;
+  animation: tp-slide 1.1s ease-in-out infinite;
+}
+
+.tp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tp-direction {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.tp-note {
+  flex-shrink: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+@keyframes tp-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes tp-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-dot,
+  .tp-bar--indeterminate .tp-bar-fill {
+    animation: none;
+  }
+  .tp-bar-fill {
+    transition: none;
+  }
+  .tp-bar--indeterminate .tp-bar-fill {
+    width: 100%;
+  }
+}

@@ -599,10 +599,28 @@ const MAX_MAX_CLIPBOARD_SYNC_MB = 64;
  *  cap).  The 65536 upper bound is the sidecar's typo guard past the protocol's
  *  own ceiling (`FIELD_RULES`), not a limit this form invents.
  */
-const DEFAULT_MAX_FILE_MB = 2048;
+// 15 GiB since 1.4.7 (the config default: `max_file_mb` 15360, migrated from
+// the old 2048 for configs that never changed it).  A batch of several picks is
+// sent as one archive, so the same ceiling bounds one file and one batch.
+const DEFAULT_MAX_FILE_MB = 15360;
 const DEFAULT_CONFIRM_LARGE_FILE_MB = 512;
 const DEFAULT_RELAY_PASTE_MAX_MB = 50;
 const MAX_FILE_MB = 65536;
+/** Downloaded-file retention and LAN auto-fetch (1.4.7).
+ *
+ *  `file_retention_days` is how long ClipSync keeps the files it downloaded
+ *  into its own cache (`0` = never clean up by age) and `file_cache_max_gb` is
+ *  the cache ceiling (`0` = no cap); both bounds are the sidecar's
+ *  (`FIELD_RULES`), not this form's.  `clipboard_auto_fetch` pulls a file
+ *  copied on a paired LAN device automatically, ready for a plain Ctrl+V here;
+ *  internet/relay offers stay on demand.  Only ClipSync's own downloads are
+ *  ever cleaned up — the user's originals are not.
+ */
+const DEFAULT_CLIPBOARD_AUTO_FETCH = true;
+const DEFAULT_FILE_RETENTION_DAYS = 7;
+const MAX_FILE_RETENTION_DAYS = 3650;
+const DEFAULT_FILE_CACHE_MAX_GB = 40;
+const MAX_FILE_CACHE_MAX_GB = 10000;
 // Security: the encryption password keeps the rules the pairing passphrase had
 // (settings_window.password_rule_* in the legacy panel; the sidecar enforces
 // the same rules server-side through netpair_passphrase_error).  The password
@@ -5039,6 +5057,19 @@ function buildSettingsForm(loaded: Record<string, any>): Record<string, any> {
     ),
     // Stored as a path string, empty = the default Downloads folder.
     file_receive_dir: String(loaded.file_receive_dir || ""),
+    // Downloaded-file retention and LAN auto-fetch (1.4.7).  Absent from an
+    // older config, which reads as the shipped defaults — the same values the
+    // sidecar holds — so a first save never writes a policy the user did not
+    // choose.
+    clipboard_auto_fetch: loaded.clipboard_auto_fetch ?? DEFAULT_CLIPBOARD_AUTO_FETCH,
+    file_retention_days: clampNumber(
+      loaded.file_retention_days ?? DEFAULT_FILE_RETENTION_DAYS,
+      DEFAULT_FILE_RETENTION_DAYS, 0, MAX_FILE_RETENTION_DAYS,
+    ),
+    file_cache_max_gb: clampNumber(
+      loaded.file_cache_max_gb ?? DEFAULT_FILE_CACHE_MAX_GB,
+      DEFAULT_FILE_CACHE_MAX_GB, 0, MAX_FILE_CACHE_MAX_GB,
+    ),
   };
 }
 /** Config names the form spells differently.
@@ -5622,6 +5653,12 @@ async function saveSettings() {
       auto_backup_interval_hours: clampNumber(
         settings.value.auto_backup_interval_hours, 24, 1, 168),
       auto_backup_keep: clampNumber(settings.value.auto_backup_keep, 7, 1, 50),
+      // Downloaded-file retention (1.4.7): both clamped to the sidecar's
+      // bounds, 0 has a meaning in each (never auto-clean / no cache cap).
+      file_retention_days: clampNumber(
+        settings.value.file_retention_days, DEFAULT_FILE_RETENTION_DAYS, 0, MAX_FILE_RETENTION_DAYS),
+      file_cache_max_gb: clampNumber(
+        settings.value.file_cache_max_gb, DEFAULT_FILE_CACHE_MAX_GB, 0, MAX_FILE_CACHE_MAX_GB),
     };
     const fileReceiveDir = String(settings.value.file_receive_dir || "").trim();
     const serviceType = String(settings.value.service_type || "").trim() || "_clipsync._tcp.local.";
@@ -5688,6 +5725,12 @@ async function saveSettings() {
         max_file_mb: storedNumbers.max_file_mb,
         confirm_large_file_mb: storedNumbers.confirm_large_file_mb,
         relay_paste_max_mb: storedNumbers.relay_paste_max_mb,
+        // 1.4.7: fetched-file cache policy and automatic LAN fetch.  The
+        // retention service and the LAN runtime read these live, so the next
+        // file (or next cleanup tick) uses the saved value without a restart.
+        clipboard_auto_fetch: !!settings.value.clipboard_auto_fetch,
+        file_retention_days: storedNumbers.file_retention_days,
+        file_cache_max_gb: storedNumbers.file_cache_max_gb,
         file_receive_dir: fileReceiveDir,
       },
       internet_sync_enabled: settings.value.internet_sync_enabled,
@@ -6892,7 +6935,7 @@ async function translateText() {
                     <span class="setting-control">
                       <input v-model.number="settings.max_file_mb" :aria-label="t('单个文件大小上限')"
                         type="number" min="0" :max="MAX_FILE_MB" step="1" />
-                      <span class="note">{{ t("单位 MB；0 表示只受协议上限约束，默认 2048。超过这个大小的文件发送和接收都会被拒绝。") }}</span>
+                      <span class="note">{{ t("单位 MB；0 表示只受协议上限约束，默认 15360（15 GiB）。单文件与单次批量总量（多文件会打包成一个传输）超过这个上限时，发送和接收都会被拒绝。") }}</span>
                     </span>
                   </label>
                   <label class="setting">
@@ -6921,6 +6964,38 @@ async function translateText() {
                       <button type="button" class="icon-button icon-button--inline" :aria-label="t('选择接收目录')"
                         :title="t('选择接收目录')" @click="browseReceiveDir"><FolderOpen :size="15" /></button>
                       <span class="note">{{ t("收到的文件保存在这里；留空使用默认的下载目录。") }}</span>
+                    </span>
+                  </label>
+                </fieldset>
+                <!-- Downloaded-file retention and LAN auto-fetch (1.4.7).  The
+                     same card as the limits and the receive folder because all
+                     three answer "what happens to the files ClipSync moves":
+                     these two say how long it keeps its own copies and whether
+                     a LAN file clipboard arrives without a click. -->
+                <fieldset>
+                  <legend>{{ t("保留与自动取回") }}</legend>
+                  <label class="setting setting--check">
+                    <span class="setting-control">
+                      <input v-model="settings.clipboard_auto_fetch" type="checkbox"
+                        :aria-label="t('局域网复制文件时自动取回（完成后直接 Ctrl+V 粘贴）')" />
+                      <span>{{ t("局域网复制文件时自动取回（完成后直接 Ctrl+V 粘贴）") }}</span>
+                    </span>
+                  </label>
+                  <p class="note setting-note">{{ t("仅在局域网直连且已配对时自动取回，单文件与单次批量总量上限均为 15 GiB；通过互联网中继时仍需按需手动取回。") }}</p>
+                  <label class="setting">
+                    <span class="setting-name">{{ t("下载文件保留天数") }}</span>
+                    <span class="setting-control">
+                      <input v-model.number="settings.file_retention_days" :aria-label="t('下载文件保留天数')"
+                        type="number" min="0" :max="MAX_FILE_RETENTION_DAYS" step="1" />
+                      <span class="note">{{ t("0–3650 天，默认 7；0 表示不自动清理。只清理 ClipSync 自己下载的文件，不会动你的原文件。") }}</span>
+                    </span>
+                  </label>
+                  <label class="setting">
+                    <span class="setting-name">{{ t("文件缓存上限（GB）") }}</span>
+                    <span class="setting-control">
+                      <input v-model.number="settings.file_cache_max_gb" :aria-label="t('文件缓存上限（GB）')"
+                        type="number" min="0" :max="MAX_FILE_CACHE_MAX_GB" step="1" />
+                      <span class="note">{{ t("0–10000 GB，默认 40；超出上限时按最旧优先清理 ClipSync 自己下载的文件，0 表示不限制。") }}</span>
                     </span>
                   </label>
                 </fieldset>

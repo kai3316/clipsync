@@ -987,7 +987,7 @@ function onNewChatKeydown(event: KeyboardEvent) {
  */
 function attachmentFailure(reason: any): string {
   if (reason?.code === "CHAT_FILE_TOO_LARGE") {
-    return t("文件超过 2 GB：聊天一次只能发这么大的单个文件，更大的内容请拆开或压缩后再发。");
+    return t("文件超过 15 GiB：聊天一次只能发这么大的单个文件，更大的内容请拆开或压缩后再发。");
   }
   return reason?.message || t("附件发送失败");
 }

@@ -37,8 +37,16 @@ from stat import S_ISREG
 # clipboard.  These are the bounds that keep a hostile or corrupt archive from
 # turning one paste into a disk-filling operation: the sender builds the zip, but
 # the receiver is the side that has to survive it.
+#
+# The byte ceiling matches the 15 GiB single-file transfer default (1.4.7): a
+# folder travels as one zip, so a folder within the file limit must also unpack
+# within this one.  Python's ``zipfile`` writes and reads ZIP64 by default
+# (``allowZip64=True``), so an archive past 4 GiB -- and past the 65,535-entry
+# classic limit -- is handled without a flag; ``MAX_FOLDER_FILES`` stays far
+# below the entry-count limit.  Both the declared sizes (checked before writing
+# anything) and the bytes actually written are bounded here.
 MAX_FOLDER_FILES = 20_000
-MAX_FOLDER_BYTES = 8 * 1024**3
+MAX_FOLDER_BYTES = 15 * 1024**3
 
 # What an archiving run reports: ``(files_done, files_total, bytes_done,
 # bytes_total)``.  Four numbers rather than a fraction, because the front ends
@@ -273,5 +281,4 @@ def extract_folder_archive(
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     return final
-
 

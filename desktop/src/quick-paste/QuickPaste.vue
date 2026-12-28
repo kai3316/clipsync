@@ -6,7 +6,9 @@ import {
   Minimize2, Pin, RefreshCw, Search, SearchX, Star, X,
 } from "@lucide/vue";
 import { bridge } from "../api/bridge";
-import type { FavoriteSummary, HistoryItem, HistoryPreview, QuickPasteChooseResult } from "../api/types";
+import type {
+  FavoriteSummary, HistoryItem, HistoryPreview, QuickPasteChooseResult, SidecarEvent,
+} from "../api/types";
 import { setLocale, t } from "../i18n";
 import { shortTime, size } from "../i18n/format";
 import { previewLabel, typeLabel } from "../lib/history-label";
@@ -62,6 +64,11 @@ const FILTER_LIMIT = 100;
  *  surface a reader opens *while typing somewhere else* — the gesture is one
  *  word and a Return, and the list it asks for is the local sidecar's. */
 const DEBOUNCE_MS = 120;
+/** How long a forwarded `history.changed` / `favorites.changed` burst waits
+ *  before the list is re-read.  One clipboard action can produce several
+ *  history rows (Office's late rich formats) and a transfer writes progress
+ *  rows; 140 ms coalesces them into one read without feeling stale. */
+const EVENT_REFRESH_MS = 140;
 
 /** A clipboard row on one line: whitespace collapsed and cut at a column count
  *  rather than a byte count, so a Chinese preview is not sliced mid-character. */
@@ -114,6 +121,10 @@ const loadingMore = ref(false);
 const moreFailed = ref("");
 /** Why the list could not be read, in the host's words when it has any. */
 const failed = ref("");
+/** A silent background refresh failed while rows from the last good read are
+ *  still on screen.  Non-destructive: the rows stay, this line says they may
+ *  be out of date and offers a retry. */
+const refreshFailed = ref("");
 /** Image rows carry the same downscaled picture the history page shows: in the
  *  list as a thumbnail, and on the pointer as a larger hover card.  Keyed by
  *  entry id and fetched only for loaded rows; a failed read leaves the kind
@@ -277,6 +288,20 @@ let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** The delayed action of a row click, cleared by a keyboard choice or a close. */
 let rowClickTimer: ReturnType<typeof setTimeout> | undefined;
+/** Re-read timer for forwarded sidecar events (history/favorites/data/…). */
+let eventRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+/** An event arrived while the panel was busy/typing/transferring; the list is
+ *  re-read as soon as that settles.  A coalesced boolean, not a queue: one read
+ *  covers every change that happened before it. */
+let pendingEventRefresh = false;
+/** The listeners owned by this overlay: sidecar events, host re-open signal and
+ *  sidecar lifecycle (the transfer watchers register their own listeners). */
+let unlistenEvents: Array<() => void> = [];
+let disposed = false;
+/** One in-place background reload at a time; events arriving meanwhile coalesce. */
+let eventReloadInFlight = false;
+/** Suppress the selected-row scrollIntoView while a scroll anchor is restored. */
+let suppressSelectionScroll = false;
 
 /** The five kinds, in the history page's chip order and with its ids: the host
  *  filters `quick_paste_list` by the same words `list_history` takes, and a
@@ -297,10 +322,10 @@ const term = computed(() => query.value.trim());
  *  picture the library already downscaled — so the cursor, Enter, the hover card
  *  and the empty state all keep working without a second list. */
 const favoritesMode = ref(false);
-const favoriteIds = new Map<string, string>();
-function favoriteToRow(favorite: FavoriteSummary): HistoryItem {
+let favoriteIds = new Map<string, string>();
+function favoriteToRow(favorite: FavoriteSummary, ids: Map<string, string> = favoriteIds): HistoryItem {
   const id = `fav:${favorite.id}`;
-  favoriteIds.set(id, favorite.id);
+  ids.set(id, favorite.id);
   if (favorite.image) {
     rowPreviews.value = {
       ...rowPreviews.value,
@@ -493,59 +518,189 @@ const transferFailed = computed(() => job.value?.phase === "failed");
 
 /* ── The reads ────────────────────────────────────────────────────────── */
 
+interface SearchOptions {
+  /** Keep the highlighted clip (by id) when it is still in the answer. */
+  preserveSelection?: boolean;
+  /** Do not let a background read wipe a paste-failure sentence. */
+  preservePasteError?: boolean;
+  /** Keep the current rows visible while reading (no spinner, no blank list). */
+  silent?: boolean;
+  /** Re-read at least the rows already loaded instead of collapsing to page 1. */
+  preserveLoadedRows?: boolean;
+  /** Restore the first visible row and its offset after the read. */
+  preserveScroll?: boolean;
+  /** On failure leave the current rows/selection alone and show a small retry
+   *  notice; only a read with nothing to show replaces the list with an error. */
+  keepRowsOnError?: boolean;
+}
+
+/** The first visible row and its pixel offset from the top of the scroller.
+ *  Re-reads keep the reader looking at the same clip instead of jumping to the
+ *  top just because a new row arrived above it. */
+interface RowAnchor {
+  id: string;
+  offset: number;
+}
+
+function captureScrollAnchor(): RowAnchor | null {
+  const list = listEl.value;
+  if (!list || !list.children.length) return null;
+  const top = list.scrollTop;
+  const children = Array.from(list.children) as HTMLElement[];
+  for (let index = 0; index < children.length; index += 1) {
+    const element = children[index];
+    if (element.offsetTop + element.offsetHeight > top) {
+      const row = visibleRows.value[index];
+      if (row) return { id: row.id, offset: element.offsetTop - top };
+      break;
+    }
+  }
+  return null;
+}
+
+function restoreScrollAnchor(anchor: RowAnchor | null) {
+  if (!anchor) return;
+  const list = listEl.value;
+  if (!list) return;
+  const index = visibleRows.value.findIndex(row => row.id === anchor.id);
+  if (index < 0) return;
+  const element = list.children[index] as HTMLElement | undefined;
+  if (element) list.scrollTop = Math.max(0, element.offsetTop - anchor.offset);
+}
+
+/** A silent in-place reload reads up to this many rows so a long "load more"
+ *  history does not shrink to one page (or turn into an unbounded walk) when a
+ *  new clip arrives. */
+const MAX_RELOAD_ROWS = 500;
+
+/** Read the rows for the current query/sort/mode.  A normal search asks for one
+ *  page; an in-place reload keeps asking until it has the rows that were on
+ *  screen (and has seen the selected/anchored row if it still exists). */
+async function fetchCurrentRows(
+  targetCount: number,
+  anchorId?: string,
+): Promise<{
+  items: HistoryItem[];
+  nextOffset: number;
+  hasMore: boolean;
+  favoriteMap: Map<string, string> | null;
+}> {
+  if (favoritesMode.value) {
+    const page = await bridge.quickPasteFavorites(term.value, fetchLimit.value);
+    // Build the id mapping beside the rows and swap it in only on success: a
+    // failed reload must not empty the map while the old favorite rows are
+    // still on screen and clickable.
+    const nextFavoriteIds = new Map<string, string>();
+    const items = page.items.map(favorite => favoriteToRow(favorite, nextFavoriteIds));
+    return { items, nextOffset: items.length, hasMore: false, favoriteMap: nextFavoriteIds };
+  }
+  const limit = fetchLimit.value;
+  const reloading = targetCount > 0;
+  const wanted = Math.max(1, Math.min(targetCount || limit, MAX_RELOAD_ROWS));
+  // A normal search is exactly one page; only an in-place reload continues
+  // until it has re-read the rows that were already on screen.
+  const pageCount = reloading ? Math.ceil(wanted / limit) + 2 : 1;
+  const items: HistoryItem[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  let total = 0;
+  for (let pages = 0; pages < pageCount; pages += 1) {
+    // Keep the first-page call shape (`quickPasteList(query, kind, limit,
+    // sort)`) used by existing callers/tests; the offset is only added for
+    // continuation pages.
+    const page = offset > 0
+      ? await bridge.quickPasteList(term.value, kind.value, limit, sort.value, offset)
+      : await bridge.quickPasteList(term.value, kind.value, limit, sort.value);
+    total = page.total;
+    for (const item of page.items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+    }
+    offset += page.items.length;
+    const anchorSeen = !anchorId || seen.has(anchorId);
+    if (!page.items.length || offset >= total) break;
+    if (!reloading) break;
+    if (items.length >= wanted && anchorSeen) break;
+  }
+  return {
+    items,
+    nextOffset: offset,
+    hasMore: offset < total && items.length > 0,
+    favoriteMap: null,
+  };
+}
+
 /** Read the list for the current query and filter.  Every answer carries its
  *  generation: a word typed while the previous read was in flight must win, and
  *  an empty box is a read too (the newest rows), not "no query". */
-async function searchNow() {
+async function searchNow(options: SearchOptions = {}) {
   clearTimeout(timer);
   timer = undefined;
   // A pending single-click pick belongs to the list that was on screen when
   // the click landed; a re-read replaces that list, so the pick goes with it.
   clearTimeout(rowClickTimer);
   rowClickTimer = undefined;
+  const silent = options.silent === true;
+  const previousSelectedId = options.preserveSelection
+    ? visibleRows.value[selected.value]?.id
+    : undefined;
+  const keptPasteError = options.preservePasteError ? pasteError.value : "";
+  const anchor = options.preserveScroll ? captureScrollAnchor() : null;
+  const wanted = options.preserveLoadedRows ? rows.value.length : 0;
   const mine = ++generation;
-  loading.value = true;
-  loadingMore.value = false;
-  nextOffset.value = 0;
-  hasMore.value = false;
-  moreFailed.value = "";
-  failed.value = "";
-  pasteError.value = "";
+  if (!silent) {
+    loading.value = true;
+    loadingMore.value = false;
+    nextOffset.value = 0;
+    hasMore.value = false;
+    moreFailed.value = "";
+    failed.value = "";
+    refreshFailed.value = "";
+  }
+  if (!options.preservePasteError) pasteError.value = "";
   try {
-    let items: HistoryItem[];
-    let total = 0;
-    if (favoritesMode.value) {
-      const page = await bridge.quickPasteFavorites(term.value, fetchLimit.value);
-      if (mine !== generation) return;
-      favoriteIds.clear();
-      items = page.items.map(favoriteToRow);
-      total = page.total;
-    } else {
-      const page = await bridge.quickPasteList(term.value, kind.value, fetchLimit.value, sort.value);
-      if (mine !== generation) return;
-      items = page.items;
-      total = page.total;
-      loadRowThumbs(items);
+    const result = await fetchCurrentRows(wanted, previousSelectedId);
+    if (mine !== generation) return;
+    if (result.favoriteMap) favoriteIds = result.favoriteMap;
+    suppressSelectionScroll = !!(options.preserveSelection || options.preserveScroll);
+    rows.value = result.items;
+    nextOffset.value = result.nextOffset;
+    hasMore.value = result.hasMore;
+    loadRowThumbs(result.items);
+    mergeDeviceChoices(result.items);
+    if (previousSelectedId) {
+      const at = visibleRows.value.findIndex(row => row.id === previousSelectedId);
+      selected.value = at >= 0 ? at : 0;
+    } else if (!options.preserveSelection) {
+      selected.value = 0;
     }
-    rows.value = items;
-    nextOffset.value = items.length;
-    hasMore.value = !favoritesMode.value && items.length > 0 && nextOffset.value < total;
-    mergeDeviceChoices(items);
-    selected.value = 0;
+    if (options.preservePasteError) pasteError.value = keptPasteError;
+    refreshFailed.value = "";
+    failed.value = "";
+    if (anchor) {
+      await nextTick();
+      restoreScrollAnchor(anchor);
+    }
   } catch (error) {
     if (mine !== generation) return;
+    if (options.keepRowsOnError && rows.value.length) {
+      refreshFailed.value = errorMessage(error) || t("读取剪贴板历史失败");
+      return;
+    }
     rows.value = [];
     nextOffset.value = 0;
     hasMore.value = false;
     failed.value = errorMessage(error) || t("读取剪贴板历史失败");
   } finally {
-    if (mine === generation) loading.value = false;
+    suppressSelectionScroll = false;
+    if (mine === generation && !silent) loading.value = false;
   }
 }
 
 /** Append the next history page without letting an older search paint over it. */
 async function loadMore() {
-  if (favoritesMode.value || loading.value || loadingMore.value || !hasMore.value || busy.value || job.value) return;
+  if (favoritesMode.value || loading.value || loadingMore.value || !hasMore.value || busy.value || job.value || eventReloadInFlight) return;
   if (timer) {
     void searchNow();
     return;
@@ -592,6 +747,205 @@ function scheduleSearch() {
     timer = undefined;
     void searchNow();
   }, DEBOUNCE_MS);
+}
+
+/* ── Forwarded sidecar events ─────────────────────────────────────────── */
+
+/** Forget row-derived caches after a data reset/restore or a sidecar restart.
+ *  `favoriteIds` is deliberately not cleared here: rows using it stay on screen
+ *  until the re-read succeeds, so clearing it first made Enter/click in
+ *  favorites mode call the history command with a `fav:` id.  A successful
+ *  favorites read swaps in a fresh map; `resetForOpen` clears it only when the
+ *  panel resets to history mode (and input is blocked while that read runs). */
+function resetListCaches() {
+  cancelHover();
+  deviceChoices.value = [{ id: "all", name: "", local: false }];
+  rowPreviews.value = {};
+  thumbPending.clear();
+  thumbFailed.clear();
+}
+
+/** Re-read the language/theme the main window may have changed since this
+ *  page was first built.  The overlay is a separate document and never
+ *  inherits settings changes from the main window. */
+async function reloadOverlaySettings() {
+  try {
+    const settings = await bridge.quickPasteSettings();
+    if (disposed) return;
+    setLocale(settings?.language);
+    applyAppearanceTheme(settings?.appearance_mode);
+  } catch { /* keep the language and theme already on screen */ }
+}
+
+/** Run a pending event refresh once the panel is free to redraw. */
+function flushPendingEventRefresh() {
+  if (!pendingEventRefresh || disposed || !initialised) return;
+  if (
+    busy.value || job.value || confirmRow.value || loading.value || timer
+    || eventRefreshTimer || eventReloadInFlight
+  ) return;
+  pendingEventRefresh = false;
+  scheduleEventRefresh("active");
+}
+
+/** Coalesce forwarded sidecar events into one in-place list read.
+ *
+ * The host forwards only a few event names to this window; the overlay used to
+ * ignore even those and only re-read on an unpinned focus, so a pinned panel (or
+ * a copy arriving while the panel was already open) showed a stale list.  A
+ * change to history/favorites/data or a sidecar restart now re-reads the list
+ * the panel is actually showing, preserving the query, filters, sort, selected
+ * row and any paste-error sentence. */
+function scheduleEventRefresh(reason: "history" | "favorites" | "all" | "active") {
+  if (disposed) return;
+  if (!initialised) {
+    pendingEventRefresh = true;
+    return;
+  }
+  if (reason === "history" && favoritesMode.value) return;
+  if (reason === "favorites" && !favoritesMode.value) return;
+  // A search being typed, a pick in flight, a transfer being watched or the
+  // large-file confirmation must not have the list swapped underneath it.
+  if (
+    busy.value || job.value || confirmRow.value || loading.value || timer
+    || eventRefreshTimer || eventReloadInFlight
+  ) {
+    pendingEventRefresh = true;
+    return;
+  }
+  eventRefreshTimer = setTimeout(() => {
+    eventRefreshTimer = undefined;
+    void runEventRefresh();
+  }, EVENT_REFRESH_MS);
+}
+
+async function runEventRefresh() {
+  if (disposed || !initialised) return;
+  if (busy.value || job.value || confirmRow.value || loading.value || timer || eventReloadInFlight) {
+    pendingEventRefresh = true;
+    return;
+  }
+  pendingEventRefresh = false;
+  eventReloadInFlight = true;
+  // Reload in place: the search box, filters, sort, loaded pages, highlighted
+  // row, scroll position and a paste failure sentence all stay; a background
+  // failure keeps the rows and only adds a retry notice.
+  try {
+    await searchNow({
+      preserveSelection: true,
+      preservePasteError: true,
+      silent: true,
+      preserveLoadedRows: true,
+      preserveScroll: true,
+      keepRowsOnError: true,
+    });
+  } finally {
+    eventReloadInFlight = false;
+    flushPendingEventRefresh();
+  }
+}
+
+function onOverlayEvent(event: SidecarEvent | null | undefined) {
+  if (disposed || !event) return;
+  if (event.type === "resync") {
+    // A restarted sidecar has a fresh session and fresh data: previews, device
+    // choices and favorite ids from the previous process must not outlive it.
+    resetListCaches();
+    void reloadOverlaySettings();
+    scheduleEventRefresh("all");
+    return;
+  }
+  if (event.type !== "event") return;
+  switch (event.name) {
+    case "history.changed":
+      scheduleEventRefresh("history");
+      break;
+    case "favorites.changed":
+      scheduleEventRefresh("favorites");
+      break;
+    case "data.changed":
+      resetListCaches();
+      // A restore can change language/appearance too; that event carries no
+      // settings.changed of its own.
+      void reloadOverlaySettings();
+      scheduleEventRefresh("all");
+      break;
+    case "settings.changed":
+    case "settings.live_applied":
+      void reloadOverlaySettings();
+      break;
+    default:
+      break;
+  }
+}
+
+/** The sidecar lifecycle (the main window gets the same channel).  `resync`
+ *  only covers an event-journal gap; an ordinary restart reports `ready` here
+ *  and does not emit resync, so this is the reliable refresh trigger. */
+function onOverlayState(state: { state?: string; attempt?: number } | null | undefined) {
+  if (disposed || !state) return;
+  if (state.state === "ready") {
+    failed.value = "";
+    refreshFailed.value = "";
+    resetListCaches();
+    void reloadOverlaySettings();
+    scheduleEventRefresh("active");
+    return;
+  }
+  if (state.state === "restarting") {
+    // Keep the rows on screen; say they may be out of date and let the
+    // upcoming `ready` replace them.
+    refreshFailed.value = t("后台进程已退出，正在重新启动（第 {attempt} 次）…", {
+      attempt: state.attempt || 1,
+    });
+    return;
+  }
+  if (state.state === "failed") {
+    refreshFailed.value = t("后台进程不可用，请重试");
+  }
+}
+
+/** The host says this is a new opening of the overlay, even if the window was
+ *  already focused or pinned (in which case no DOM `focus` event arrives).
+ *  Cancel a fetch left over from the previous opening and reset fully, so the
+ *  pin icon, query and filters match the host's own pin reset. */
+function onQuickPasteOpened() {
+  if (disposed) return;
+  void (async () => {
+    const running = fetchRun;
+    fetchRun = undefined;
+    if (running) { try { await running.cancel(); } catch { /* already stopped */ } }
+    clearTimeout(eventRefreshTimer);
+    eventRefreshTimer = undefined;
+    pendingEventRefresh = false;
+    suppressSelectionScroll = false;
+    eventReloadInFlight = false;
+    await resetForOpen();
+  })();
+}
+
+function retryEventRefresh() {
+  if (busy.value || job.value || confirmRow.value || loading.value || eventReloadInFlight) return;
+  refreshFailed.value = "";
+  scheduleEventRefresh("active");
+}
+
+async function subscribeOverlayEvents() {
+  const register = async (pending: Promise<() => void>) => {
+    try {
+      const off = await pending;
+      if (disposed) { off?.(); return; }
+      if (typeof off === "function") unlistenEvents.push(off);
+    } catch {
+      // One unavailable channel must not stop the others; focus re-reads and
+      // the transfer watchers still keep the panel usable.
+    }
+  };
+  await Promise.all([
+    register(bridge.onSidecarEvent((event) => onOverlayEvent(event))),
+    register(bridge.onQuickPasteOpen(() => onQuickPasteOpened())),
+    register(bridge.onSidecarState((state) => onOverlayState(state))),
+  ]);
 }
 
 function pickKind(id: string) {
@@ -648,7 +1002,7 @@ function move(delta: number) {
  *  pays the same short pause, and both gestures end as exactly one paste.
  */
 function pickOnClick(index: number, event?: MouseEvent) {
-  if (busy.value || job.value || confirmRow.value) return;
+  if (busy.value || job.value || confirmRow.value || loading.value) return;
   const clicked = visibleRows.value[index];
   if (!clicked) return;
   selected.value = index;
@@ -670,7 +1024,7 @@ function pickOnClick(index: number, event?: MouseEvent) {
  *  the list becomes that fetch's progress panel.  A remote *folder* is fetched
  *  as an archive and unpacked unless `asArchive` asks for the zip itself. */
 function pick(index: number, plain: boolean, asArchive = false) {
-  if (busy.value || job.value || confirmRow.value) return;
+  if (busy.value || job.value || confirmRow.value || loading.value) return;
   const item = visibleRows.value[index];
   if (!item) return;
   if (plain || !isRemoteFileRow(item)) {
@@ -875,6 +1229,9 @@ function cancelConfirm() {
 async function close(restoreMain = false) {
   pinned.value = false;
   clearTimeout(timer);
+  clearTimeout(eventRefreshTimer);
+  eventRefreshTimer = undefined;
+  pendingEventRefresh = false;
   clearTimeout(rowClickTimer);
   cancelHover();
   const running = fetchRun;
@@ -908,6 +1265,10 @@ function onKeydown(event: KeyboardEvent) {
     if (event.key === "Enter") { event.preventDefault(); void confirmLarge(); }
     return;
   }
+  // A list read is replacing the rows (a fresh open, a chip, a typed word):
+  // Enter/arrows aimed at the old rows would pick a clip that is no longer the
+  // one under the cursor (and in favorites mode before the id map is rebuilt).
+  if (loading.value) return;
   // A fetch owns the keyboard: every key but Esc is ignored, and holding Enter
   // must not start a second paste over the panel.
   if (job.value || busy.value) return;
@@ -950,6 +1311,9 @@ function onWindowBlur() {
  */
 async function resetForOpen() {
   pinned.value = false;
+  clearTimeout(eventRefreshTimer);
+  eventRefreshTimer = undefined;
+  pendingEventRefresh = false;
   clearTimeout(rowClickTimer);
   cancelHover();
   favoritesMode.value = false;
@@ -960,9 +1324,13 @@ async function resetForOpen() {
   timeFilter.value = "all";
   deviceFilter.value = "all";
   pasteError.value = "";
+  refreshFailed.value = "";
   job.value = null;
   confirmRow.value = null;
   clearTimeout(timer);
+  // A pinned panel may have been sitting open across a language/theme change;
+  // re-read the host settings for every fresh opening too.
+  await reloadOverlaySettings();
   await searchNow();
   await nextTick();
   searchInput.value?.focus();
@@ -980,8 +1348,15 @@ async function resetForOpen() {
 function onWindowFocus() {
   if (!initialised || busy.value || job.value || confirmRow.value) return;
   // Coming back to a pinned panel is not a new opening: the reader clicked back
-  // into the list they kept, and wiping the search would defeat the pin.
-  if (pinned.value) return;
+  // into the list they kept, and wiping the search would defeat the pin.  It is
+  // still a good moment to re-read in place: a forwarded event may have been
+  // missed while the panel sat open, and a copy made in another window must be
+  // visible when the reader clicks back into a pinned panel.
+  if (pinned.value) {
+    void reloadOverlaySettings();
+    scheduleEventRefresh("active");
+    return;
+  }
   if (Date.now() - pasteFailedAt < 1500) return;
   void resetForOpen();
 }
@@ -1020,6 +1395,7 @@ async function initialise() {
   await nextTick();
   searchInput.value?.focus();
   initialised = true;
+  if (pendingEventRefresh) flushPendingEventRefresh();
 }
 
 watch(query, scheduleSearch);
@@ -1037,26 +1413,41 @@ watch(deviceChoices, (choices) => {
   if (!choices.some((choice) => choice.id === deviceFilter.value)) deviceFilter.value = "all";
 });
 watch(selected, () => {
+  if (suppressSelectionScroll) return;
   void nextTick(() => {
     const row = listEl.value?.children?.[selected.value] as HTMLElement | undefined;
     // jsdom has no scrollIntoView; the browser the window really runs in does.
     row?.scrollIntoView?.({ block: "nearest" });
   });
 });
+// A refresh that was deferred (typing, pick, transfer, confirmation) runs as
+// soon as the panel is free again.  `loading` is included so an event that
+// arrived while a query read was in flight is not dropped.
+watch([busy, job, confirmRow, loading], () => { flushPendingEventRefresh(); });
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);
-  void initialise();
+  // Subscribe before the first read: a change landing between the first list
+  // answer and a listener registered afterwards would otherwise be lost until
+  // the next event/focus.  This is the same order watchPasteFetch uses.
+  await subscribeOverlayEvents();
+  if (!disposed) await initialise();
 });
 onUnmounted(() => {
+  disposed = true;
+  clearTimeout(eventRefreshTimer);
+  eventRefreshTimer = undefined;
+  pendingEventRefresh = false;
   clearTimeout(timer);
   clearTimeout(rowClickTimer);
   // The hover preview is a 160 ms timer too.  Leaving it armed lets it fire
   // after unmount and repopulate hoverItem on a component that is gone.
   clearTimeout(hoverTimer);
   fetchRun?.stop();
+  for (const off of unlistenEvents) { try { off(); } catch { /* already gone */ } }
+  unlistenEvents = [];
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("blur", onWindowBlur);
   window.removeEventListener("focus", onWindowFocus);
@@ -1204,9 +1595,19 @@ onUnmounted(() => {
         <span class="quick-paste-empty-icon" aria-hidden="true"><AlertCircle :size="27" /></span>
         <p class="quick-paste-empty-title">{{ t("读取剪贴板历史失败") }}</p>
         <p class="quick-paste-note quick-paste-error">{{ failed }}</p>
-        <button type="button" @click="searchNow"><RefreshCw :size="14" aria-hidden="true" />{{ t("重试") }}</button>
+          <button type="button" @click="searchNow()"><RefreshCw :size="14" aria-hidden="true" />{{ t("重试") }}</button>
       </div>
-      <p v-else-if="pasteError" class="quick-paste-note quick-paste-error" role="alert">{{ pasteError }}</p>
+      <!-- A background read failed while the last good rows are still shown:
+           never blank the list for that.  The rows stay, this line says they
+           may be stale and offers a retry; a paste error stays visible too. -->
+      <div v-if="!failed && refreshFailed" class="quick-paste-note quick-paste-refresh-error"
+        role="alert" data-refresh-error>
+        <span>{{ refreshFailed }}</span>
+        <button type="button" @click="retryEventRefresh">
+          <RefreshCw :size="13" aria-hidden="true" />{{ t("重试") }}
+        </button>
+      </div>
+      <p v-if="!failed && pasteError" class="quick-paste-note quick-paste-error" role="alert">{{ pasteError }}</p>
       <p v-if="busy" class="quick-paste-note quick-paste-pasting" role="status">
         <LoaderCircle class="spinning" :size="15" aria-hidden="true" />{{ t("正在粘贴…") }}
       </p>

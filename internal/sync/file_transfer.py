@@ -68,7 +68,11 @@ _CLIPSYNC_NAME = re.compile(r"^clipsync(?:_\d|\.app\.tar\.gz$)", re.IGNORECASE)
 # from carrying an unbounded string into the transfer record and the state.  The
 # host checks the signature itself before anything runs -- this is only a bound.
 MAX_UPDATE_SIGNATURE_CHARS = 8192
-TRANSFER_TIMEOUT = 120.0  # seconds -- overall transfer deadline
+# Seconds without progress before an abandoned transfer is swept.  This is an
+# *idle* timeout, not a total deadline: ``_last_activity`` moves on every chunk
+# sent or received, so a long (15 GiB) transfer that keeps making progress is
+# never killed mid-flight; only one that has been silent this long is.
+TRANSFER_TIMEOUT = 120.0  # seconds -- idle (no progress) timeout
 COMPLETION_WAIT_TIMEOUT = 60.0  # seconds -- wait for FILE_COMPLETE after last chunk
 RETRANSMIT_TIMEOUT = 30.0  # seconds -- receiver waits this long per retransmit round
 # The sender's first pass is not announced, so a receiver left with gaps has to
@@ -108,6 +112,8 @@ UI_HIDDEN_KINDS = ("update", "log")
 #   into a volume that cannot hold it (and would take the rest of the app with
 #   it).  The guard asks for 10% headroom so a transfer that lands at the very
 #   edge of free space still has room for the temp file and the final rename.
+#   A 15 GiB file therefore needs ~16.5 GiB free: that is the point of the guard,
+#   not a bug; the receiver refuses up front instead of failing at 99%.
 MAX_INCOMING_PER_PEER = 16
 DISK_HEADROOM_RATIO = 0.10
 # How many chunks one incoming transfer may be cut into.
@@ -126,7 +132,17 @@ DISK_HEADROOM_RATIO = 0.10
 # message; see ``ChatManager.relay_chunk_for`` and the frame limit), and the
 # protocol's own size ceiling is derived from this number below rather than
 # written down as a second magic value.
-MAX_TOTAL_CHUNKS = 262_144
+#
+# 1,048,576 chunks (1.4.7) leaves room for the 15 GiB single-file default under
+# every cut this build makes:
+#   * LAN (CHUNK_SIZE 256 KiB): 15 GiB = 61,440 chunks;
+#   * narrowest relay chunk (~24 KiB): 15 GiB ~ 720,000 chunks;
+#   * the derived protocol ceiling (~23.4 GB) at that narrowest chunk is exactly
+#     this many chunks, and a LAN cut of that size is still only ~92k chunks.
+# The bookkeeping is a bitmap (``_MissingChunks``): 1M chunks is 128 KiB, not the
+# ~60 MB a set of a million ints would take, so the cap cannot be turned into a
+# memory-exhaustion lever by an offer before consent.
+MAX_TOTAL_CHUNKS = 1_048_576
 # The narrowest relay this build accepts, from
 # ``config.FIELD_RULES["relay_max_message_bytes"]``'s floor.  One definition,
 # because the derivation below and the config schema both describe the same
@@ -158,6 +174,38 @@ def protocol_max_file_size() -> int:
         frame_limit_for(MIN_RELAY_MESSAGE_BYTES) - BINARY_HEADER_SIZE,
     )
     return MAX_TOTAL_CHUNKS * max(1, chunk)
+
+
+def record_download_ledger(
+    path: str,
+    *,
+    kind: str,
+    size: int | None = None,
+    source: str = "",
+) -> None:
+    """Tell the retention ledger about a file this app just downloaded.
+
+    Best-effort by design: the ledger (``internal.data.file_retention``) decides
+    what may be cleaned later and is imported lazily so this module keeps working
+    while that one is absent; a missing module or a failed write is logged at
+    debug level and never turns a completed transfer into a failed one.  Only
+    the kinds that are *downloads the app owns* are recorded.  ``file``
+    recordings are made here; ``chat`` comes from the chat manager, and a
+    clipboard ``clip_file`` is recorded by the LAN runtime once the whole paste
+    has arrived (or when it is a plain download) -- recording it here as well
+    would write the ledger twice per file of a multi-file paste, and once for
+    a file a failed paste immediately deletes.  An update asset or a peer log
+    keeps its own lifecycle and is never touched by retention.
+    """
+    try:
+        from internal.data.file_retention import record_download
+    except Exception:
+        logger.debug("file retention ledger unavailable; not recording %s", kind, exc_info=True)
+        return
+    try:
+        record_download(path, kind=kind, size=size, source=source)
+    except Exception:
+        logger.debug("file retention ledger refused %s download", kind, exc_info=True)
 
 
 class _IncomingDiskReservations:
@@ -212,8 +260,9 @@ class _MissingChunks:
 
     Behaves like the ``set`` it replaces for the five things the receive path
     asks of it (``in``, ``discard``, ``len``, iteration, truthiness) while
-    costing one bit per chunk instead of ~60 bytes.  A 2 GiB file cut at 8 KiB
-    is a quarter of a million chunks: 32 KB here, 15 MB as a set.
+    costing one bit per chunk instead of ~60 bytes.  The 1,048,576-chunk
+    protocol cap (1.4.7) is 128 KiB here where a set would be ~60 MB; a 15 GiB
+    file cut at 24 KiB is ~720k chunks, still 90 KiB as a bitmap.
     """
 
     __slots__ = ("_bits", "_count", "_total")
@@ -953,6 +1002,17 @@ class FileTransferManager:
         # would land every later frame at the wrong offset.
         chunk_size = int(chunk_size) if int(chunk_size) > 0 else self.CHUNK_SIZE
         total_chunks = max((file_size + chunk_size - 1) // chunk_size, 1)
+        # The size check above is against the protocol ceiling derived from the
+        # *narrowest* cut this build advertises.  A caller that passes a smaller
+        # chunk size than that (a test, a malformed route) could still cut an
+        # accepted file into more chunks than a receiver will track; refuse it
+        # here, before an offer goes out, instead of letting the receiver reject
+        # it after the user accepted.
+        if total_chunks > MAX_TOTAL_CHUNKS:
+            raise FileTooLargeError(
+                f"{file_name}: {total_chunks} chunks of {chunk_size} bytes exceeds "
+                f"the {MAX_TOTAL_CHUNKS}-chunk transfer limit"
+            )
 
         now = time.time()
         with self._lock:
@@ -2228,6 +2288,21 @@ class FileTransferManager:
                 _mask_file_name(file_name),
                 _mask_path(saved),
             )
+            # A download the app owns (not an update blob or a peer log) goes
+            # into the retention ledger so the default 7-day / 40 GB policy can
+            # clean it later.  Runs after the file has landed and the ending is
+            # claimed; failure is swallowed by the helper and cannot fail the
+            # transfer.  Clipboard ``clip_file`` downloads are recorded by the
+            # LAN runtime at paste completion (one batch, one ledger write) or
+            # for a plain download, never here: one batch must be one write,
+            # and a file from a failed paste is deleted and must not be tracked.
+            if transfer.get("kind") == "file":
+                record_download_ledger(
+                    saved,
+                    kind=str(transfer.get("kind")),
+                    size=expected_size,
+                    source=str(transfer.get("peer_id") or ""),
+                )
             self._add_to_history(transfer, True, saved_path=saved, status="success")
 
             # An update blob replaces rather than accumulates.  It is an installer this machine did
@@ -2927,6 +3002,11 @@ class FileTransferManager:
         panel. This records it as an incoming, completed transfer and returns
         the transfer_id so the caller can broadcast a refresh to web clients.
         """
+        # It is also a download ClipSync wrote into its own receive folder, so
+        # the retention ledger owns it like any other received file (same
+        # best-effort, lazy hook; the ledger requires it to sit in a managed
+        # root and silently declines otherwise).
+        record_download_ledger(saved_path, kind="file", size=file_size, source="web")
         transfer_id = uuid.uuid4().hex
         self._add_to_history(
             {

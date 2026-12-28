@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { Search } from "@lucide/vue";
 import { bridge } from "../api/bridge";
-import type { FavoriteSummary, HistoryItem } from "../api/types";
+import type { FavoriteSummary, HistoryItem, SidecarEvent } from "../api/types";
 import { t } from "../i18n";
 import { previewLabel } from "../lib/history-label";
 
@@ -36,6 +36,14 @@ type Scope = "history" | "favorites";
  *  being the page. */
 const ROWS = 6;
 const DEBOUNCE_MS = 200;
+/** How long a burst of list-change events waits before the palette re-runs the
+ *  current query.  Short enough that the answer under the reader updates while
+ *  they are still looking at it, long enough that a bulk operation is one
+ *  re-read rather than one per clipboard row. */
+const REFRESH_DEBOUNCE_MS = 240;
+/** Events that can change what either list answers.  `resync` is a type rather
+ *  than a name and covers everything after a reconnect. */
+const LIST_EVENTS = new Set(["history.changed", "favorites.changed", "data.changed"]);
 
 const emit = defineEmits<{ open: [scope: Scope, query: string]; close: [] }>();
 
@@ -45,11 +53,18 @@ const rows = ref<Array<{ id: string; text: string; detail: string }>>([]);
 const total = ref(0);
 const loading = ref(false);
 const failed = ref("");
+/** The palette's root, for asking whether the dialog it lives in is open.  The
+ *  dialog keeps this component mounted while closed (the window mounts it once
+ *  inside `AppDialog`), so being mounted is not the same as being open. */
+const root = ref<HTMLElement | null>(null);
 /** Which answer is the current one: a slow request that lands after a newer one
  *  must not paint over it, and the same counter drops the answer a reset
  *  invalidated. */
 let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let unlistenEvents: (() => void) | undefined;
+let disposed = false;
 
 const term = computed(() => query.value.trim());
 /** The two scopes, named the way the two pages are named: the switch says where
@@ -69,8 +84,9 @@ function oneLine(raw: string): string {
   return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat;
 }
 
-async function run() {
+async function run(quiet = false) {
   clearTimeout(timer);
+  clearTimeout(refreshTimer);
   const mine = ++generation;
   const text = term.value;
   if (!text) {
@@ -80,7 +96,10 @@ async function run() {
     loading.value = false;
     return;
   }
-  loading.value = true;
+  // A refresh of the rows already on screen is silent: the list updates in
+  // place instead of blinking to 正在搜索… under the reader, so whatever they
+  // had focused (and the caret in the box) stays where it is.
+  if (!quiet) loading.value = true;
   failed.value = "";
   try {
     if (scope.value === "history") {
@@ -122,6 +141,7 @@ async function run() {
  *  each composition event is not a query anyone asked for. */
 function schedule() {
   clearTimeout(timer);
+  clearTimeout(refreshTimer);
   if (!term.value) {
     // Emptying the box is not a query with no results, it is no query: the
     // hint comes back rather than "nothing found".
@@ -155,13 +175,79 @@ function handOverKeydown(event: KeyboardEvent) {
   }
 }
 
+/** Whether the palette is on screen: the dialog it was rendered into is open
+ *  and the window is visible.  A standalone use (no dialog ancestor) is the
+ *  palette itself, so it counts as showing. */
+function paletteShowing(): boolean {
+  if (disposed || document.hidden) return false;
+  const host = root.value?.closest("dialog") as HTMLDialogElement | null;
+  if (!host) return true;
+  return host.hasAttribute("open") || host.open === true;
+}
+
+/** Re-run the query the reader is looking at after the lists change under it.
+ *
+ *  Nothing here touches the input: the query, the caret/selection and an IME
+ *  composition stay exactly where the reader put them.  `run()` keeps its
+ *  generation guard, so an older in-flight answer cannot paint over this one,
+ *  and a refresh is dropped when the dialog has closed or the box is empty.
+ *  The timer is debounced per event, so a bulk change is one read. */
+function refreshCurrent() {
+  clearTimeout(refreshTimer);
+  refreshTimer = undefined;
+  if (!term.value || !paletteShowing()) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    if (!term.value || !paletteShowing()) return;
+    void run(true);
+  }, REFRESH_DEBOUNCE_MS);
+}
+
+function onSidecarEvent(event: SidecarEvent) {
+  if (disposed) return;
+  if (event.type !== "resync" && !LIST_EVENTS.has(String(event.name || ""))) return;
+  // A closed palette asks nothing, and an event that lands while it is closed
+  // is covered by the next query the reader types.
+  refreshCurrent();
+}
+
+/** An event that arrived while the window was hidden was not acted on (no read
+ *  behind a hidden window); coming back to it is the moment the palette is
+ *  looked at again, so the query catches up then. */
+function onVisibilityChange() {
+  if (!document.hidden) refreshCurrent();
+}
+
+async function subscribe() {
+  try {
+    const pending = bridge.onSidecarEvent(onSidecarEvent);
+    const off = await pending;
+    if (disposed) { off?.(); return; }
+    unlistenEvents = off;
+  } catch {
+    /* A window without the event channel keeps the query it already ran. */
+  }
+}
+
 watch(query, schedule);
-onUnmounted(() => clearTimeout(timer));
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  void subscribe();
+});
+onUnmounted(() => {
+  disposed = true;
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  clearTimeout(timer);
+  clearTimeout(refreshTimer);
+  try { unlistenEvents?.(); } catch { /* already gone */ }
+  unlistenEvents = undefined;
+});
 
 /** Called when the dialog closes: a palette that reopens holding last time's
  *  word and last time's rows is one the reader has to clear before using. */
 function reset() {
   clearTimeout(timer);
+  clearTimeout(refreshTimer);
   ++generation;
   query.value = "";
   scope.value = "history";
@@ -175,7 +261,7 @@ defineExpose({ reset });
 </script>
 
 <template>
-  <div class="quick-search">
+  <div ref="root" class="quick-search">
     <label class="search quick-search-box">
       <Search :size="17" />
       <input

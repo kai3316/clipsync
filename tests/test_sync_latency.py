@@ -108,7 +108,7 @@ def _remote_msg(text="remote hello", msg_id="m1"):
 def test_the_shipped_capture_defaults_are_fast():
     """Fresh config: 50 ms quiet window and a 100 ms Mac poll, schema v8."""
     cfg = Config()
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
     assert cfg.sync_debounce == 0.05
     assert cfg.clipboard_poll_interval == 0.1
 

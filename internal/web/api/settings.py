@@ -73,6 +73,13 @@ _SAFE_FIELDS = {
     "chat_open_to_all",
     # File transfer's, the same shape (see `internal/sync/file_transfer.py`).
     "file_open_to_all",
+    # Downloaded-file cache (1.4.7): whether a LAN file clipboard is fetched
+    # automatically, how many days ClipSync keeps files it downloaded (0 =
+    # never auto-clean) and the GB ceiling on that cache (0 = no cap).  Only
+    # ClipSync's own downloads are covered; the user's original files are not.
+    "clipboard_auto_fetch",
+    "file_retention_days",
+    "file_cache_max_gb",
     # Whether other devices may pull this machine's log (see `internal/data/logs.py`).
     "log_sharing",
     "web_enabled",
@@ -251,6 +258,12 @@ _MUTABLE_FIELDS = {
     "chat_open_to_all",
     # File transfer's, the same shape (see `internal/sync/file_transfer.py`).
     "file_open_to_all",
+    # Downloaded-file cache (1.4.7): writable for the same reason as the rest —
+    # the desktop settings page and the web panel both save the whole form, and
+    # the retention service reads these Config fields live.
+    "clipboard_auto_fetch",
+    "file_retention_days",
+    "file_cache_max_gb",
     # Whether other devices may pull this machine's log (see `internal/data/logs.py`).
     "log_sharing",
     "web_enabled",

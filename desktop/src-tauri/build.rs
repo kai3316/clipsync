@@ -156,6 +156,9 @@ fn main() {
             "quick_paste_settings",
             "prepare_paste_entry",
             "cancel_paste_entry",
+            "transfer_progress_state",
+            "transfer_progress_settings",
+            "transfer_progress_hide",
         ]),
     ))
     .expect("Tauri build configuration");

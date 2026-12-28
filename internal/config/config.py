@@ -173,6 +173,13 @@ _V6_DEFAULT_COMPANION_REMOTE_BROKERS = (
 _V7_DEFAULT_SYNC_DEBOUNCE = 0.3
 _V7_DEFAULT_CLIPBOARD_POLL_INTERVAL = 1.0
 
+# The single-file policy default v8-and-earlier builds shipped, kept only for the
+# one-way v9 migration.  A stored value still equal to it was never edited by the
+# user, so v9 may move it to the 15 GiB default; any other value is a choice and
+# is left alone.  A v9 config is never touched again, even if it spells out the
+# old 2048 on purpose.
+_V8_DEFAULT_MAX_FILE_MB = 2048
+
 
 @dataclass
 class Config:
@@ -190,8 +197,11 @@ class Config:
     # v8 shortens the capture defaults to sync_debounce=0.05 and
     # clipboard_poll_interval=0.1 so a copy reaches the other machine without
     # the old ~0.3 s quiet window / ~1 s poll wait, migrating only configs that
-    # still carry the old defaults (see load()).
-    config_version: int = 8
+    # still carry the old defaults (see load()); v9 raises the file-transfer
+    # default from the old 2 GiB cap to 15 GiB and adds the file-retention /
+    # LAN auto-fetch preferences below, again migrating only the untouched old
+    # default (see load()).
+    config_version: int = 9
     device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     device_name: str = field(default_factory=platform.node)
     port: int = 19990
@@ -330,10 +340,14 @@ class Config:
     # receiving (and to files pulled on demand for a paste).  0 means "the
     # protocol ceiling" — the largest file the chunk protocol can carry at all,
     # derived from MAX_TOTAL_CHUNKS and the smallest chunk this build
-    # advertises (see ``file_transfer.protocol_max_file_size``).  The default
-    # stays at 2 GiB: past that no transfer survives a restart, so the
-    # conservative figure is the one a user can rely on today.
-    max_file_mb: int = 2048
+    # advertises (see ``file_transfer.protocol_max_file_size``).  The default is
+    # 15 GiB (15360 MB) since 1.4.7: a 15 GiB file is 61,440 LAN chunks at
+    # 256 KiB and fits both the chunk budget and the derived protocol ceiling
+    # (~23.4 GB at the narrowest relay chunk).  A transfer still does not survive
+    # an app restart (no cross-restart resume), and a mid-transfer interruption
+    # starts over; the one-way v9 migration moves only a stored 2048 to this
+    # new default (see ``_V8_DEFAULT_MAX_FILE_MB``).
+    max_file_mb: int = 15360
     # Ask before pulling a paste payload larger than this (MB).  0 = never ask;
     # the host reads this threshold and confirms with the reader.
     confirm_large_file_mb: int = 512
@@ -341,6 +355,25 @@ class Config:
     # (MB), where every chunk pays the broker's rate.  0 = no extra cap beyond
     # ``max_file_mb``.
     relay_paste_max_mb: int = 50
+
+    # ---- file retention and LAN auto-fetch (1.4.7) ----
+    #
+    # How many days ClipSync keeps the files it downloaded into its own receive /
+    # cache folders (clipboard file pulls, received files and chat attachments).
+    # 0 = never clean up by age.  Only files this app downloaded are ever
+    # touched; the user's own originals are not.  The policy lives in
+    # ``internal/data/file_retention.py``; these are the preferences it reads.
+    file_retention_days: int = 7
+    # Total size ceiling for that download cache, in GB.  0 = no size ceiling
+    # (age-based retention still applies).  The cleanup evicts the oldest
+    # unkept downloads first once the cache is over this limit.
+    file_cache_max_gb: int = 40
+    # When a paired device copies a file locally and is directly connected over
+    # the LAN, fetch the newest batch automatically and put the local paths on
+    # this machine's clipboard (so a plain Ctrl+V pastes it).  True = fetch;
+    # internet/relay offers stay on demand either way.  Only direct, paired LAN
+    # peers are eligible, and the fetch is still bounded by ``max_file_mb``.
+    clipboard_auto_fetch: bool = True
 
     # ---- per-type sync switches (next 1.3.0 iteration) ----
     #
@@ -953,11 +986,21 @@ FIELD_RULES: dict[str, tuple] = {
     # protocol ceiling (a value above it is simply clamped by the effective
     # limit instead of being refused, so a user may keep a number that means
     # "as large as you can").
+    # (default 15360 = 15 GiB since 1.4.7; 0 = the protocol ceiling.)
     "max_file_mb": ("int", 0, 65536),
     # The same shape: a threshold and a 0 that turns the ask off.
     "confirm_large_file_mb": ("int", 0, 65536),
     # A relay-specific ceiling, 0 = no extra cap.
     "relay_paste_max_mb": ("int", 0, 65536),
+    # -- file retention and LAN auto-fetch (1.4.7) --
+    # Days a downloaded file is kept in the app's cache; 0 disables age-based
+    # cleanup.  Ten years is a typo guard, not a number anyone needs.
+    "file_retention_days": ("int", 0, 3650),
+    # Cache size ceiling in GB; 0 = no ceiling.  10000 GB is a typo guard.
+    "file_cache_max_gb": ("int", 0, 10000),
+    # Whether a directly connected paired LAN peer's copied file is fetched
+    # automatically; relay/online offers stay on demand either way.
+    "clipboard_auto_fetch": ("bool",),
     # -- per-type sync switches (next 1.3.0 iteration) --
     # Which content types are sent to peers; local history is unaffected.  All
     # default ON, matching the behaviour before the switches existed.
@@ -1319,6 +1362,10 @@ def load() -> Config:
                 "max_file_mb",
                 "confirm_large_file_mb",
                 "relay_paste_max_mb",
+                # 1.4.7 file retention / LAN auto-fetch preferences.
+                "file_retention_days",
+                "file_cache_max_gb",
+                "clipboard_auto_fetch",
                 # Per-type sync switches (next 1.3.0 iteration).
                 "sync_text",
                 "sync_url",
@@ -1504,6 +1551,22 @@ def load() -> Config:
                 if cfg.clipboard_poll_interval == _V7_DEFAULT_CLIPBOARD_POLL_INTERVAL:
                     cfg.clipboard_poll_interval = Config.clipboard_poll_interval
                 cfg.config_version = 8
+            # v9 (1.4.7): the single-file transfer default rises from the old
+            # 2 GiB cap to 15 GiB.  Only a stored value still exactly the old
+            # default is rewritten: it is what a config that never touched the
+            # setting carries, and changing only the dataclass default would
+            # never reach an installed machine (the old 2048 is saved in its
+            # config.json).  A custom value is a choice and is kept; a missing
+            # key keeps the new default.  A v9 config is never touched again, so
+            # an explicit 2048 written later is respected.  The comparison is on
+            # the validated field (see the loader above): a hand-edited value is
+            # clamped/rejected first or compared in its stored type.  The new
+            # retention / auto-fetch fields need no migration: an older file
+            # that lacks them loads the dataclass defaults (7 days, 40 GB, on).
+            if data.get("config_version", 1) < 9:
+                if cfg.max_file_mb == _V8_DEFAULT_MAX_FILE_MB:
+                    cfg.max_file_mb = Config.max_file_mb
+                cfg.config_version = 9
             # Migrate from legacy dict-format peers (pre-list) to list format:
             #   {"device_id": {device_name, public_key_pem, paired, notes}, ...}
             cfg.peers = _parse_peer_list(data, "peers")
@@ -1540,7 +1603,7 @@ def _read_stored_config(config_path: Path) -> dict | None:
 
 def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
     with config_lock:
-        cfg.config_version = 8
+        cfg.config_version = 9
         config_dir = _config_dir()
         config_dir.mkdir(parents=True, exist_ok=True)
         config_path = _config_path()
@@ -1645,6 +1708,9 @@ def save(cfg: Config, enc_mgr: "EncryptionManager | None" = None):
             "max_file_mb": cfg.max_file_mb,
             "confirm_large_file_mb": cfg.confirm_large_file_mb,
             "relay_paste_max_mb": cfg.relay_paste_max_mb,
+            "file_retention_days": cfg.file_retention_days,
+            "file_cache_max_gb": cfg.file_cache_max_gb,
+            "clipboard_auto_fetch": cfg.clipboard_auto_fetch,
             "sync_text": cfg.sync_text,
             "sync_url": cfg.sync_url,
             "sync_html": cfg.sync_html,

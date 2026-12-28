@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-transfer-progress-state"
+description = "Enables the transfer_progress_state command without any pre-configured scope."
+commands.allow = ["transfer_progress_state"]
+
+[[permission]]
+identifier = "deny-transfer-progress-state"
+description = "Denies the transfer_progress_state command without any pre-configured scope."
+commands.deny = ["transfer_progress_state"]

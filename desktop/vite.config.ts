@@ -9,10 +9,14 @@ export default defineConfig({
     strictPort: true,
     watch: { ignored: ["**/src-tauri/**", "**/test-results/**", "**/playwright-report/**"] },
   },
-  // Two pages, because the shell is two windows: the main window (`index.html`)
-  // and the quick-paste overlay (`quick-paste.html`, window label `quick-paste`,
-  // URL `/quick-paste.html`) — the host builds that window once and reuses it
-  // for every press.  The entries are given as paths rather than through
+  // Three pages, because the shell is three windows: the main window
+  // (`index.html`), the quick-paste overlay (`quick-paste.html`, window label
+  // `quick-paste`, URL `/quick-paste.html`) — the host builds that window once
+  // and reuses it for every press — and the always-on-top transfer progress
+  // panel (`transfer-progress.html`, window label `transfer-progress`, URL
+  // `/transfer-progress.html`), which the host builds on the first transfer
+  // event and hides when nothing is in flight.  The entries are given as paths
+  // rather than through
   // `node:path`/`import.meta.url`, because this config is type-checked with no
   // Node typings and Vite resolves each input against the project root, which is
   // this directory for both `vite dev` and `vite build`.
@@ -21,6 +25,7 @@ export default defineConfig({
       input: {
         index: "index.html",
         quickPaste: "quick-paste.html",
+        transferProgress: "transfer-progress.html",
       },
     },
   },

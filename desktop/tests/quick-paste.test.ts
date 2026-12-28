@@ -39,6 +39,8 @@ vi.mock("../src/api/bridge", () => ({
     cancelPasteEntry: vi.fn(),
     transfers: vi.fn(),
     onSidecarEvent: vi.fn(),
+    onQuickPasteOpen: vi.fn(),
+    onSidecarState: vi.fn(),
     previewHistoryEntry: vi.fn(),
   },
 }));
@@ -75,15 +77,51 @@ function transfersPage(rows: Array<Record<string, unknown>> = []): TransfersPage
   return { active: rows as never[], history: [], speed_test: {} };
 }
 
-/** The handler the overlay registered for `sidecar:event`, so a case can deliver
- *  an event the host would forward. */
+/** The handlers the overlay registered for `sidecar:event`, so a case can
+ *  deliver an event the host would forward.  More than one exists while a
+ *  remote-file fetch is running: the overlay's list listener and the fetch's
+ *  own watcher both receive the same event in the real window. */
 let sidecarHandler: ((event: SidecarEvent) => void) | undefined;
+let sidecarHandlers: Array<(event: SidecarEvent) => void> = [];
+let quickPasteOpenHandler: (() => void) | undefined;
+let sidecarStateHandler: ((state: { state: string; attempt?: number; error?: string }) => void) | undefined;
 
 /** Deliver one forwarded sidecar event, the way the host does. */
 async function emitEvent(name: string, data: Record<string, unknown>) {
-  sidecarHandler?.({ type: "event", name, session_id: "s", data });
+  for (const handler of [...sidecarHandlers]) {
+    handler({ type: "event", name, session_id: "s", data });
+  }
   await flushPromises();
   await flushPromises();
+}
+
+function registerSidecarHandlers() {
+  vi.mocked(bridge.onSidecarEvent).mockImplementation(async (handler) => {
+    sidecarHandlers.push(handler);
+    sidecarHandler = handler;
+    return () => {
+      sidecarHandlers = sidecarHandlers.filter(item => item !== handler);
+      if (sidecarHandler === handler) sidecarHandler = sidecarHandlers[sidecarHandlers.length - 1];
+    };
+  });
+  vi.mocked(bridge.onQuickPasteOpen).mockImplementation(async (handler) => {
+    quickPasteOpenHandler = handler;
+    return () => { quickPasteOpenHandler = undefined; };
+  });
+  vi.mocked(bridge.onSidecarState).mockImplementation(async (handler) => {
+    sidecarStateHandler = handler;
+    return () => { sidecarStateHandler = undefined; };
+  });
+}
+
+function resetSidecarHandlerMocks() {
+  vi.mocked(bridge.onSidecarEvent).mockReset();
+  vi.mocked(bridge.onQuickPasteOpen).mockReset();
+  vi.mocked(bridge.onSidecarState).mockReset();
+  sidecarHandler = undefined;
+  sidecarHandlers = [];
+  quickPasteOpenHandler = undefined;
+  sidecarStateHandler = undefined;
 }
 
 /** Mount the overlay and let its two startup reads land: settings, then rows. */
@@ -121,7 +159,7 @@ describe("quick paste overlay", () => {
     vi.useFakeTimers();
     setLocale("zh-CN");
     window.localStorage.clear();
-    sidecarHandler = undefined;
+    resetSidecarHandlerMocks();
     vi.mocked(bridge.quickPasteSetPinned).mockImplementation(async (pinned: boolean) => ({ pinned }));
     vi.mocked(bridge.quickPasteResize).mockImplementation(async (compact: boolean) => ({
       compact, width: compact ? 480 : 760, height: compact ? 340 : 520,
@@ -134,10 +172,7 @@ describe("quick paste overlay", () => {
     vi.mocked(bridge.previewHistoryEntry).mockResolvedValue({
       kind: "files", image: "", width: 0, height: 0, files: [], total: 0,
     });
-    vi.mocked(bridge.onSidecarEvent).mockImplementation(async (handler) => {
-      sidecarHandler = handler;
-      return () => { sidecarHandler = undefined; };
-    });
+    registerSidecarHandlers();
   });
 
   afterEach(() => {
@@ -148,11 +183,13 @@ describe("quick paste overlay", () => {
     vi.mocked(bridge.quickPasteResize).mockReset();
     vi.mocked(bridge.quickPasteList).mockReset();
     vi.mocked(bridge.quickPasteChoose).mockReset();
+    vi.mocked(bridge.quickPasteChooseFavorite).mockReset();
+    vi.mocked(bridge.quickPasteFavorites).mockReset();
     vi.mocked(bridge.quickPasteClose).mockReset();
     vi.mocked(bridge.preparePasteEntry).mockReset();
     vi.mocked(bridge.cancelPasteEntry).mockReset();
     vi.mocked(bridge.transfers).mockReset();
-    vi.mocked(bridge.onSidecarEvent).mockReset();
+    resetSidecarHandlerMocks();
     vi.mocked(bridge.previewHistoryEntry).mockReset();
     setLocale("zh-CN");
     // The overlay writes the theme on the shared jsdom document, like the main
@@ -869,6 +906,436 @@ describe("quick paste overlay", () => {
       legacy.unmount();
     }
   });
+
+  it("re-reads a pinned panel in place when history.changed arrives", async () => {
+    // The reported bug: the host reuses this window and a pinned panel never
+    // refocused/reset, so a clip copied after pinning was not listed until the
+    // reader closed and reopened the panel.  history.changed was forwarded but
+    // nobody listened to it.
+    const wrapper = await mountOverlay([hit({ id: "old", preview: "旧内容" })]);
+    try {
+      await wrapper.get('[aria-label="固定面板（点击其他位置不关闭）"]').trigger("click");
+      await flushPromises();
+      expect(bridge.quickPasteSetPinned).toHaveBeenCalledWith(true);
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "fresh", preview: "刚复制的内容" }),
+        hit({ id: "old", preview: "旧内容" }),
+      ]));
+      await emitEvent("history.changed", { id: "fresh" });
+      // Coalesced: not one read per event, and not read before the short delay.
+      expect(bridge.quickPasteList).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenCalledTimes(2);
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest");
+      expect(wrapper.text()).toContain("刚复制的内容");
+      // Refreshing in place does not unpin or reset the panel.
+      expect(wrapper.get('[aria-label="取消固定面板"]')).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps the query, highlighted row and paste error across an event refresh", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "a", preview: "第一条" }),
+      hit({ id: "b", preview: "第二条" }),
+      hit({ id: "c", preview: "第三条" }),
+    ]);
+    try {
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("会议");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      await press("ArrowDown");
+      expect(selectedIndex(wrapper)).toBe(1);
+      // A paste failure is the news the reader is looking at; a history update
+      // arriving at the same moment must not wipe it.
+      vi.mocked(bridge.quickPasteChoose).mockResolvedValue({
+        ok: false, copied: true, code: "PASTE_FAILED", message: "系统拒绝了粘贴",
+      });
+      await press("Enter");
+      expect(wrapper.get('[role="alert"]').text()).toBe("系统拒绝了粘贴");
+      const reads = vi.mocked(bridge.quickPasteList).mock.calls.length;
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "new", preview: "新的一条" }),
+        hit({ id: "b", preview: "第二条" }),
+      ]));
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(vi.mocked(bridge.quickPasteList).mock.calls.length).toBe(reads + 1);
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("会议", "all", 50, "newest");
+      expect((wrapper.get('[aria-label="搜索剪贴板历史"]').element as HTMLInputElement).value).toBe("会议");
+      expect(wrapper.get('[role="alert"]').text()).toBe("系统拒绝了粘贴");
+      // "b" is still the highlighted clip, now at row 1 after the new row.
+      expect(selectedIndex(wrapper)).toBe(1);
+      expect(wrapper.findAll(".quick-paste-row")[1].text()).toContain("第二条");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("coalesces a burst of history events and ignores unrelated ones", async () => {
+    const wrapper = await mountOverlay([hit()]);
+    try {
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([hit({ id: "n", preview: "新的" })]));
+      await emitEvent("history.changed", {});
+      await emitEvent("history.changed", { id: "again" });
+      await emitEvent("favorites.changed", {});
+      await emitEvent("device.connected", { name: "X" });
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      // Initial read + one coalesced read; favorites/device events in history
+      // mode did not cause extra history reads.
+      expect(bridge.quickPasteList).toHaveBeenCalledTimes(2);
+      expect(bridge.quickPasteFavorites).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads the favorites library when favorites.changed arrives, not on history events", async () => {
+    const favorite = (id: string, title: string) => ({
+      id, title, preview: title, group: "工作", position: 0, created: 1, updated: 2,
+    });
+    vi.mocked(bridge.quickPasteFavorites).mockResolvedValue({
+      items: [favorite("f1", "旧收藏")], total: 1, offset: 0, groups: ["工作"], session_id: "s", seq: 0,
+    } as any);
+    const wrapper = await mountOverlay([hit()]);
+    try {
+      const favoriteChip = wrapper.findAll("button").find(node => (node.text() || "").includes("收藏"))!;
+      await favoriteChip.trigger("click");
+      await flushPromises();
+      expect(wrapper.get(".quick-paste-text").text()).toBe("旧收藏");
+      vi.mocked(bridge.quickPasteFavorites).mockResolvedValue({
+        items: [favorite("f2", "新收藏"), favorite("f1", "旧收藏")], total: 2, offset: 0,
+        groups: ["工作"], session_id: "s", seq: 0,
+      } as any);
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      expect(bridge.quickPasteFavorites).toHaveBeenCalledTimes(1);
+      await emitEvent("favorites.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.quickPasteFavorites).toHaveBeenCalledTimes(2);
+      expect(wrapper.text()).toContain("新收藏");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("drops cached device choices and previews after data.changed", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "l1", source_device: "laptop", source_name: "Laptop", preview: "旧电脑的剪贴" }),
+    ]);
+    try {
+      expect(wrapper.findAll("option").map(node => node.text())).toContain("Laptop");
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "n1", preview: "恢复后的内容" }),
+      ]));
+      await emitEvent("data.changed", { restored: true });
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.text()).toContain("恢复后的内容");
+      expect(wrapper.findAll("option").map(node => node.text())).not.toContain("Laptop");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads settings and the list when a restarted sidecar sends resync", async () => {
+    const wrapper = await mountOverlay([hit()], { language: "zh-CN", auto_paste_enabled: true });
+    try {
+      expect(wrapper.get('input[type="search"]').attributes("placeholder")).toBe("搜索剪贴板历史…");
+      vi.mocked(bridge.quickPasteSettings).mockResolvedValue({
+        language: "en", auto_paste_enabled: true, appearance_mode: "midnight",
+      } as any);
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([hit({ id: "after", preview: "After restart" })]));
+      sidecarHandler?.({ type: "resync", session_id: "fresh" });
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.quickPasteSettings).toHaveBeenCalledTimes(2);
+      expect(wrapper.get('input[type="search"]').attributes("placeholder")).toBe("Search clipboard history…");
+      expect(document.documentElement.dataset.theme).toBe("midnight");
+      expect(wrapper.text()).toContain("After restart");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads a pinned panel on focus as a fallback for a missed event", async () => {
+    const wrapper = await mountOverlay([hit({ id: "old", preview: "旧内容" })]);
+    try {
+      await wrapper.get('[aria-label="固定面板（点击其他位置不关闭）"]').trigger("click");
+      await flushPromises();
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("会议");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "new", preview: "失去事件时的新内容" }),
+      ]));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.text()).toContain("失去事件时的新内容");
+      // In-place: the query survives and the panel stays pinned.
+      expect((wrapper.get('[aria-label="搜索剪贴板历史"]').element as HTMLInputElement).value).toBe("会议");
+      expect(wrapper.get('[aria-label="取消固定面板"]')).toBeTruthy();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("resets a pinned panel when the host signals a new opening", async () => {
+    // A pinned panel already has focus, so a second shortcut press produces no
+    // DOM focus event.  The host's open signal is what distinguishes "new
+    // opening" (reset query, unpin, re-read) from "clicked back into the pin".
+    const wrapper = await mountOverlay([hit({ id: "a", preview: "第一次打开" })]);
+    try {
+      await wrapper.get('[aria-label="固定面板（点击其他位置不关闭）"]').trigger("click");
+      await flushPromises();
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("会议");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      expect(wrapper.get('[aria-label="取消固定面板"]')).toBeTruthy();
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "fresh", preview: "新打开的内容" }),
+      ]));
+      quickPasteOpenHandler?.();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      expect((wrapper.get('[aria-label="搜索剪贴板历史"]').element as HTMLInputElement).value).toBe("");
+      expect(wrapper.get('[aria-label="固定面板（点击其他位置不关闭）"]')).toBeTruthy();
+      expect(wrapper.text()).toContain("新打开的内容");
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("", "all", 50, "newest");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("re-reads when the sidecar is ready again, without a resync frame", async () => {
+    // Ordinary restarts do not emit resync (that only fills a journal gap);
+    // sidecar:state ready is the reliable signal a pinned overlay listens to.
+    const wrapper = await mountOverlay([hit({ id: "old", preview: "重启前的内容" })]);
+    try {
+      sidecarStateHandler?.({ state: "restarting", attempt: 2 });
+      await flushPromises();
+      expect(wrapper.text()).toContain("重新启动");
+      // The last good rows stay on screen while the sidecar restarts.
+      expect(wrapper.text()).toContain("重启前的内容");
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "new", preview: "重启后的内容" }),
+      ]));
+      sidecarStateHandler?.({ state: "ready" });
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.text()).toContain("重启后的内容");
+      expect(wrapper.find("[data-refresh-error]").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps loaded pages, the selected row and the scroll anchor across an event refresh", async () => {
+    const wrapper = await mountOverlay([hit({ id: "a", preview: "A" }), hit({ id: "b", preview: "B" })]);
+    try {
+      vi.mocked(bridge.quickPasteList).mockImplementation(async (_query, _kind, _limit, _sort, offset = 0) => (
+        offset === 0
+          ? listPage([hit({ id: "a", preview: "A" }), hit({ id: "b", preview: "B" })], 3, 0)
+          : listPage([hit({ id: "c", preview: "C" })], 3, 2)
+      ));
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("分页");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      await wrapper.get(".quick-paste-more button").trigger("click");
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(3);
+      // Simulate a scrolled list anchored on the third row ("C").
+      const list = wrapper.get("#quick-paste-list").element as HTMLElement;
+      const children = Array.from(list.children) as HTMLElement[];
+      children.forEach((element, index) => {
+        Object.defineProperty(element, "offsetTop", { configurable: true, value: index * 40 });
+        Object.defineProperty(element, "offsetHeight", { configurable: true, value: 40 });
+      });
+      list.scrollTop = 90;
+      await press("ArrowDown");
+      await press("ArrowDown");
+      expect(selectedIndex(wrapper)).toBe(2);
+      // A new clip arrives above; the reload must still read the second page
+      // (to keep "C" on screen) and keep the rows, selection and scroll.
+      vi.mocked(bridge.quickPasteList).mockImplementation(async (_query, _kind, _limit, _sort, offset = 0) => (
+        offset === 0
+          ? listPage([
+            hit({ id: "new", preview: "新到的" }),
+            hit({ id: "a", preview: "A" }),
+            hit({ id: "b", preview: "B" }),
+          ], 4, 0)
+          : listPage([hit({ id: "c", preview: "C" })], 4, 3)
+      ));
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(4);
+      expect(wrapper.text()).toContain("新到的");
+      expect(selectedIndex(wrapper)).toBe(3);
+      expect(wrapper.findAll(".quick-paste-row")[3].text()).toContain("C");
+      // The last call is the continuation page (offset 3), not a collapsed page 1.
+      expect(bridge.quickPasteList).toHaveBeenLastCalledWith("分页", "all", 50, "newest", 3);
+      expect(list.scrollTop).toBeGreaterThan(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("keeps the rows and offers retry when a background refresh fails", async () => {
+    const wrapper = await mountOverlay([hit({ id: "old", preview: "仍然可用" })]);
+    try {
+      vi.mocked(bridge.quickPasteList).mockRejectedValueOnce(new Error("连接已断开"));
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      // No full-page error: the last good row stays.
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(1);
+      expect(wrapper.find(".quick-paste-empty--error").exists()).toBe(false);
+      expect(wrapper.get("[data-refresh-error]").text()).toContain("连接已断开");
+      expect(wrapper.text()).toContain("仍然可用");
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([hit({ id: "new", preview: "恢复了" })]));
+      await wrapper.get("[data-refresh-error] button").trigger("click");
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.text()).toContain("恢复了");
+      expect(wrapper.find("[data-refresh-error]").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("pastes a favorite correctly after data.changed even before the re-read lands", async () => {
+    vi.mocked(bridge.quickPasteFavorites).mockResolvedValue({
+      items: [{
+        id: "f1", title: "常用地址", preview: "北京市朝阳区", group: "工作",
+        position: 0, created: 1, updated: 2,
+      }],
+      total: 1, offset: 0, groups: ["工作"], session_id: "s", seq: 0,
+    } as any);
+    vi.mocked(bridge.quickPasteChooseFavorite).mockResolvedValue({ ok: true });
+    const wrapper = await mountOverlay([hit()]);
+    try {
+      const favoriteChip = wrapper.findAll("button").find(node => (node.text() || "").includes("收藏"))!;
+      await favoriteChip.trigger("click");
+      await flushPromises();
+      expect(wrapper.get(".quick-paste-text").text()).toBe("常用地址");
+      // The cache reset used to clear favoriteIds synchronously before the
+      // re-read; Enter during that gap called the history command with "fav:f1".
+      await emitEvent("data.changed", { restored: true });
+      await press("Enter");
+      expect(bridge.quickPasteChooseFavorite).toHaveBeenCalledWith("f1");
+      expect(bridge.quickPasteChoose).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("defers a history refresh while a remote-file fetch owns the panel, then runs it", async () => {
+    vi.mocked(bridge.transfers).mockResolvedValue(transfersPage([{
+      id: "t1", filename: "report.pdf", size: 2048, direction: "down",
+      status: "running", progress: 42, speed: 1024, eta: "1 分钟", paste_entry: "file-1",
+    }]));
+    const wrapper = await mountOverlay([remoteFile()]);
+    try {
+      const initialReads = vi.mocked(bridge.quickPasteList).mock.calls.length;
+      await press("Enter");
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.find(".quick-paste-transfer").exists()).toBe(true);
+      // The transfer watcher registered its own sidecar listener; the global
+      // list listener must still see history.changed (handlers run in parallel).
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      expect(wrapper.find(".quick-paste-transfer").exists()).toBe(true);
+      expect(bridge.quickPasteList).toHaveBeenCalledTimes(initialReads);
+      vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([
+        hit({ id: "after", preview: "取回结束后的更新" }),
+      ]));
+      await wrapper.findAll("button").find(node => node.text() === "取消取回")!.trigger("click");
+      await flushPromises();
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.quickPasteList).toHaveBeenCalledTimes(initialReads + 1);
+      expect(wrapper.text()).toContain("取回结束后的更新");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("reloads language and theme on settings.changed without disturbing the list", async () => {
+    const wrapper = await mountOverlay([hit({ id: "a", preview: "保留的行" })]);
+    try {
+      expect(wrapper.get('input[type="search"]').attributes("placeholder")).toBe("搜索剪贴板历史…");
+      vi.mocked(bridge.quickPasteSettings).mockResolvedValue({
+        language: "en", auto_paste_enabled: true, appearance_mode: "midnight",
+      } as any);
+      await emitEvent("settings.changed", { fields: ["appearance_mode"] });
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.get('input[type="search"]').attributes("placeholder")).toBe("Search clipboard history…");
+      expect(document.documentElement.dataset.theme).toBe("midnight");
+      expect(wrapper.text()).toContain("保留的行");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("registers its event listeners before the first list read", async () => {
+    let releaseListeners: () => void = () => {};
+    const listenersGate = new Promise<void>(resolve => { releaseListeners = resolve; });
+    vi.mocked(bridge.quickPasteSettings).mockResolvedValue({ language: "zh-CN", auto_paste_enabled: true });
+    vi.mocked(bridge.quickPasteList).mockResolvedValue(listPage([hit({ id: "a", preview: "第一页" })]));
+    const onEvent = vi.fn(async (handler: (event: SidecarEvent) => void) => {
+      await listenersGate;
+      sidecarHandlers.push(handler);
+      sidecarHandler = handler;
+      return () => {};
+    });
+    vi.mocked(bridge.onSidecarEvent).mockImplementation(onEvent);
+    vi.mocked(bridge.onQuickPasteOpen).mockImplementation(async () => { await listenersGate; return () => {}; });
+    vi.mocked(bridge.onSidecarState).mockImplementation(async () => { await listenersGate; return () => {}; });
+    const wrapper = mount(QuickPaste);
+    try {
+      await flushPromises();
+      await flushPromises();
+      expect((bridge.quickPasteList as any).mock.calls.length).toBe(0);
+      releaseListeners();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      expect((bridge.quickPasteList as any).mock.calls.length).toBe(1);
+      expect(wrapper.text()).toContain("第一页");
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });
 
 /** The remote-file paste: choose the row, fetch it, watch it, paste it.
@@ -880,7 +1347,7 @@ describe("on-demand paste of a remote file", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     setLocale("zh-CN");
-    sidecarHandler = undefined;
+    resetSidecarHandlerMocks();
     vi.mocked(bridge.quickPasteChoose).mockResolvedValue({ ok: true });
     vi.mocked(bridge.quickPasteClose).mockResolvedValue({ ok: true });
     vi.mocked(bridge.preparePasteEntry).mockResolvedValue({ requested: true });
@@ -889,10 +1356,7 @@ describe("on-demand paste of a remote file", () => {
     vi.mocked(bridge.previewHistoryEntry).mockResolvedValue({
       kind: "files", image: "", width: 0, height: 0, files: [], total: 0,
     });
-    vi.mocked(bridge.onSidecarEvent).mockImplementation(async (handler) => {
-      sidecarHandler = handler;
-      return () => { sidecarHandler = undefined; };
-    });
+    registerSidecarHandlers();
   });
 
   afterEach(() => {
@@ -904,7 +1368,7 @@ describe("on-demand paste of a remote file", () => {
     vi.mocked(bridge.preparePasteEntry).mockReset();
     vi.mocked(bridge.cancelPasteEntry).mockReset();
     vi.mocked(bridge.transfers).mockReset();
-    vi.mocked(bridge.onSidecarEvent).mockReset();
+    resetSidecarHandlerMocks();
     vi.mocked(bridge.previewHistoryEntry).mockReset();
     setLocale("zh-CN");
   });

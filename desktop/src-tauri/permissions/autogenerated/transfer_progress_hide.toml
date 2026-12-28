@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-transfer-progress-hide"
+description = "Enables the transfer_progress_hide command without any pre-configured scope."
+commands.allow = ["transfer_progress_hide"]
+
+[[permission]]
+identifier = "deny-transfer-progress-hide"
+description = "Denies the transfer_progress_hide command without any pre-configured scope."
+commands.deny = ["transfer_progress_hide"]

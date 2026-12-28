@@ -6194,6 +6194,10 @@ def paste_rig(rig, tmp_path, monkeypatch):
     # directory; a test must never write there.
     monkeypatch.setattr(runtime.file_transfer, "_output_dir", receive_dir)
     store = HistoryDB(storage_path=str(tmp_path / "paste-history.db"))
+    # The receive path records offers in the same store the paste callbacks
+    # read, so an automatic LAN prefetch (1.4.7) resolves the row the offer
+    # just became.  The plain rig's in-memory History is not that store.
+    runtime.sync._history = lan._History(runtime, store)
     runtime.set_paste_history(store.remote_file_offer, store.replace_file_remote_with_local)
     yield {
         "runtime": runtime,
@@ -6207,12 +6211,17 @@ def paste_rig(rig, tmp_path, monkeypatch):
     store.close()
 
 
-def test_an_arriving_file_offer_is_not_fetched(paste_rig):
-    """The offer is recorded and nothing else: no request, no disk, no transfer."""
+def test_an_arriving_file_offer_is_not_fetched_when_auto_fetch_is_off(paste_rig):
+    """With the automatic prefetch switch off, the offer is only recorded.
+
+    The default-on LAN prefetch is covered in test_auto_prefetch.py; this pins
+    the switch: no request, no pending paste, no disk, no transfer.
+    """
     from internal.protocol.codec import encode_message
 
     state = paste_rig
     runtime, transport = state["runtime"], state["transport"]
+    runtime.config.clipboard_auto_fetch = False
     from internal.clipboard import file_ref
 
     offer = file_ref.offer("h-1", _offer_files("a.txt"))

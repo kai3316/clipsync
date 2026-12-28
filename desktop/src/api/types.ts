@@ -66,6 +66,47 @@ export interface QuickPasteSettings {
 }
 
 /**
+ * What the always-on-top transfer progress panel reads about the window it
+ * belongs to.
+ *
+ * Like the overlay, the panel is its own document and never inherits the main
+ * window's locale, theme or policy, so it reads them itself: `language` and
+ * `appearance_mode` are for its own i18n/theme, `file_retention_days` is the
+ * number its footer note promises (0 = never auto-clean), and
+ * `clipboard_auto_fetch` says whether a LAN file clipboard arrives on its own.
+ * All optional: an older host simply gets the defaults the panel already shows.
+ */
+export interface TransferProgressSettings {
+  language?: string;
+  appearance_mode?: string;
+  file_retention_days?: number;
+  clipboard_auto_fetch?: boolean;
+}
+
+/**
+ * The chat/prep half of a `transfer_progress_state` answer.
+ *
+ * `transfers.list` carries every file transfer, but not the chat manager's own
+ * file sends (`chat` = the latest `chat.file.progress` / `chat.file.done`,
+ * stamped with `at` so the panel can age it) nor a folder being unpacked for a
+ * paste (`paste` = the latest extracting `clip_files.paste_progress`).  The
+ * host buffers those so a first event whose emit beat the page load is not
+ * lost.
+ */
+export interface TransferProgressFeed {
+  chat?: Record<string, unknown> | null;
+  paste?: Record<string, unknown> | null;
+}
+
+/** What one `transfer_progress_state` poll answers. */
+export interface TransferProgressSnapshot {
+  transfers?: { active?: Transfer[] | null } | null;
+  feed?: TransferProgressFeed | null;
+  /** Host wall-clock milliseconds when it answered the poll. */
+  now?: number;
+}
+
+/**
  * What choosing a row in the overlay answered.
  *
  * `ok: false` is not "nothing happened": the clipboard write already landed and

@@ -214,6 +214,7 @@ class SidecarApplication:
         companion_factory=None,
         update_checks=True,
         auto_backups=False,
+        file_retention=None,
     ):
         self.events = EventJournal()
         # Owns the update lifecycle (check / download / stage / reveal). It needs
@@ -237,6 +238,15 @@ class SidecarApplication:
         # writing archives into a data directory they did not choose.
         self._auto_backups_enabled = auto_backups
         self._auto_backup_service = None
+        # Download-cache retention is gated the same way as scheduled backups:
+        # both are background disk services that the isolated verification mode
+        # (``--history-only``) and the test suite must not start.  The desktop
+        # entrypoint already passes ``auto_backups=True``; a caller that wants
+        # the two apart can override with ``file_retention=...``.
+        self._file_retention_enabled = (
+            bool(auto_backups) if file_retention is None else bool(file_retention)
+        )
+        self._file_retention_service = None
         # Timers from _defer, cancelled on the stop path.
         self._defer_lock = threading.Lock()
         self._defer_timers: list[threading.Timer] = []
@@ -312,6 +322,19 @@ class SidecarApplication:
                 lambda: self.config, lambda: self._repository
             )
             self._auto_backup_service.start()
+        if self._file_retention_enabled:
+            # Background only: the first pass waits ten seconds, so an
+            # unreachable cache or a slow disk cannot hold up startup.  A
+            # failure to start is logged, never fatal -- retention is upkeep,
+            # not a reason the application refuses to run.
+            try:
+                from internal.data.file_retention import FileRetentionService
+
+                self._file_retention_service = FileRetentionService(lambda: self.config)
+                self._file_retention_service.start()
+            except Exception:
+                self._file_retention_service = None
+                logger.warning("File retention service could not start", exc_info=True)
 
     def _open_history(self, password: str = "") -> None:
         cfg = self.config
@@ -1965,6 +1988,14 @@ class SidecarApplication:
             # A saved switch or cadence should take effect now, not at the next
             # scheduled tick (which may be hours away).
             auto_backup_service.wake()
+        retention_service = getattr(self, "_file_retention_service", None)
+        if retention_service is not None and (
+            {"file_retention_days", "file_cache_max_gb", "file_receive_dir"} & set(updated)
+        ):
+            # Same reasoning as backups: a shorter retention window or a moved
+            # receive directory should be applied by the next pass, not hours
+            # later.  The service rereads the live config itself.
+            retention_service.wake()
         return applied
 
     def _on_companion_settings_change(self, updated, special):
@@ -2394,6 +2425,13 @@ class SidecarApplication:
         if service is not None:
             # Before the repository closes: an in-flight backup reads it.
             service.stop()
+        retention = getattr(self, "_file_retention_service", None)
+        self._file_retention_service = None
+        if retention is not None:
+            try:
+                retention.stop()
+            except Exception:
+                logger.debug("File retention service stop failed", exc_info=True)
         set_favorites_encryption(None)
         if self._repository is not None:
             self._repository.close()

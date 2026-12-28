@@ -477,7 +477,9 @@ class SyncManager:
         logger.info("SyncManager stopped")
 
     @staticmethod
-    def _outcome(accepted, *, reason="", retryable=False, clipboard=False, history=False):
+    def _outcome(
+        accepted, *, reason="", retryable=False, clipboard=False, history=False, entry_id=""
+    ):
         """One receive decision, in the shape both callers need.
 
         *accepted* is the contract the runtime already uses: True means this
@@ -487,6 +489,12 @@ class SyncManager:
         republish it rather than mark it 未送达.  *clipboard* and *history* say
         which of the two landed, which is what "recorded but not applied"
         reads from.
+
+        *entry_id* is the local history row this receive created, when it
+        created one.  The runtime needs it to know which row a newly arrived
+        ``FILE_REMOTE`` offer became, so it can pull that batch on the LAN
+        without a click.  Duplicate deliveries, redeliveries of a row that was
+        already recorded and writes that failed to persist a row carry "".
         """
         return {
             "accepted": bool(accepted),
@@ -494,6 +502,7 @@ class SyncManager:
             "retryable": bool(retryable),
             "clipboard": bool(clipboard),
             "history": bool(history),
+            "entry_id": str(entry_id or ""),
         }
 
     def handle_remote_message(self, msg: SyncMessage, via_relay: bool = False) -> bool:
@@ -708,12 +717,13 @@ class SyncManager:
         # refused row must not earn a receipt that tells the sender to forget
         # the only copy it still has.  Check and record under one lock so two
         # message ids carrying the same content cannot both pass the check.
+        entry_id = ""
         with self._lock:
             recorded = self._history is not None and self._history_recorded(content_hash)
             if not recorded and self._history is not None:
                 try:
-                    entry_id = self._history.add(content)
-                    if entry_id is None:
+                    added = self._history.add(content)
+                    if added is None:
                         logger.debug("History store did not persist remote content")
                         return self._outcome(
                             False,
@@ -722,6 +732,7 @@ class SyncManager:
                             clipboard=True,
                             history=False,
                         )
+                    entry_id = str(added)
                     recorded = True
                 except Exception:
                     logger.debug("Failed to add remote content to history", exc_info=True)
@@ -743,7 +754,9 @@ class SyncManager:
 
         if recorded:
             self._notify_history_change()
-        return self._outcome(True, reason="applied", clipboard=True, history=recorded)
+        return self._outcome(
+            True, reason="applied", clipboard=True, history=recorded, entry_id=entry_id
+        )
 
     def _record_history_only(self, msg, reason, via_relay, retryable=False):
         """Record a remote clip in history without touching the clipboard.
@@ -760,6 +773,7 @@ class SyncManager:
         content_hash = content.hash_key()
         recorded = False
         failed = False
+        entry_id = ""
         # One critical section for the whole check-then-record.  These two
         # used to run outside the lock while the transport threads deliver —
         # LAN and relay both, and a redelivery crossing a first arrival is
@@ -771,11 +785,12 @@ class SyncManager:
             already = self._history is not None and self._history_recorded(content_hash)
             if not already and self._history is not None:
                 try:
-                    entry_id = self._history.add(content)
-                    if entry_id is None:
+                    added = self._history.add(content)
+                    if added is None:
                         failed = True
                         logger.debug("History store did not persist remote content")
                     else:
+                        entry_id = str(added)
                         recorded = True
                 except Exception:
                     failed = True
@@ -803,6 +818,7 @@ class SyncManager:
             retryable=retryable or failed,
             clipboard=False,
             history=recorded,
+            entry_id=entry_id,
         )
 
     def _history_recorded(self, content_hash: str) -> bool:

@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "transfer-progress",
+  "description": "The always-on-top file transfer progress panel: read live transfers, read the few settings it draws, hide itself. Nothing else.",
+  "windows": ["transfer-progress"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-transfer-progress-state",
+    "allow-transfer-progress-settings",
+    "allow-transfer-progress-hide"
+  ]
+}

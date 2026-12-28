@@ -463,7 +463,7 @@ def test_the_shipped_relay_defaults_are_secure_first():
     from internal.config.config import DEFAULT_RELAY_PRIVATE_BROKERS
 
     cfg = config_module.Config()
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
     assert cfg.relay_private_brokers == list(DEFAULT_RELAY_PRIVATE_BROKERS)
     assert cfg.relay_private_brokers == [
         "mqtts://mqttyyc.top:8883",
@@ -516,7 +516,7 @@ def test_a_v6_config_with_the_old_default_lists_is_upgraded(tmp_path, monkeypatc
         "wss://broker.hivemq.com:8884/mqtt",
         "wss://test.mosquitto.org:8081/mqtt",
     ]
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
 
 
 def test_the_v7_broker_migration_is_one_way_and_idempotent(tmp_path, monkeypatch):
@@ -537,10 +537,10 @@ def test_the_v7_broker_migration_is_one_way_and_idempotent(tmp_path, monkeypatch
     cfg = config_module.load()
     config_module.save(cfg)
     raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
-    assert raw["config_version"] == 8
+    assert raw["config_version"] == 9
 
     reloaded = config_module.load()
-    assert reloaded.config_version == 8
+    assert reloaded.config_version == 9
     assert reloaded.relay_private_brokers == [
         "mqtts://mqttyyc.top:8883",
         "wss://mqttyyc.top:8084/mqtt",
@@ -644,7 +644,7 @@ def test_an_absent_broker_key_keeps_the_new_default(tmp_path, monkeypatch, field
 def test_the_capture_defaults_are_fast():
     """A fresh install (and a config without these keys) is fast out of the box."""
     cfg = config_module.Config()
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
     assert cfg.sync_debounce == 0.05
     assert cfg.clipboard_poll_interval == 0.1
 
@@ -678,7 +678,7 @@ def test_a_v7_config_only_moves_the_untouched_old_capture_defaults(
     )
     cfg = config_module.load()
     assert (cfg.sync_debounce, cfg.clipboard_poll_interval) == expected
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
 
 
 def test_an_older_config_with_the_old_capture_defaults_also_moves(tmp_path, monkeypatch):
@@ -690,7 +690,7 @@ def test_an_older_config_with_the_old_capture_defaults_also_moves(tmp_path, monk
     )
     cfg = config_module.load()
     assert (cfg.sync_debounce, cfg.clipboard_poll_interval) == (0.05, 0.1)
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
 
 
 def test_the_v8_capture_migration_is_one_way_and_saves_v8(tmp_path, monkeypatch):
@@ -705,12 +705,12 @@ def test_the_v8_capture_migration_is_one_way_and_saves_v8(tmp_path, monkeypatch)
 
     config_module.save(cfg)
     raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
-    assert raw["config_version"] == 8
+    assert raw["config_version"] == 9
     assert raw["sync_debounce"] == 0.05
     assert raw["clipboard_poll_interval"] == 0.1
 
     reloaded = config_module.load()
-    assert reloaded.config_version == 8
+    assert reloaded.config_version == 9
     assert (reloaded.sync_debounce, reloaded.clipboard_poll_interval) == (0.05, 0.1)
 
 
@@ -724,14 +724,181 @@ def test_a_v8_config_keeps_an_explicit_old_default(tmp_path, monkeypatch):
     cfg = config_module.load()
     assert cfg.sync_debounce == 0.3
     assert cfg.clipboard_poll_interval == 1.0
-    assert cfg.config_version == 8
+    assert cfg.config_version == 9
 
     # And a save/load round trip does not "migrate" them either.
     config_module.save(cfg)
     reloaded = config_module.load()
     assert reloaded.sync_debounce == 0.3
     assert reloaded.clipboard_poll_interval == 1.0
-    assert reloaded.config_version == 8
+    assert reloaded.config_version == 9
+
+
+# ── v9: 15 GiB file default + retention / auto-fetch preferences ───────
+
+
+def test_the_v9_defaults_are_the_documented_ones():
+    """A fresh install gets the 15 GiB file default and the 1.4.7 preferences."""
+    cfg = config_module.Config()
+    assert cfg.config_version == 9
+    assert cfg.max_file_mb == 15360
+    assert cfg.max_file_mb * 1024 * 1024 == 15 * 1024**3
+    assert (cfg.file_retention_days, cfg.file_cache_max_gb, cfg.clipboard_auto_fetch) == (
+        7,
+        40,
+        True,
+    )
+    assert config_module.FIELD_RULES["file_retention_days"] == ("int", 0, 3650)
+    assert config_module.FIELD_RULES["file_cache_max_gb"] == ("int", 0, 10000)
+    assert config_module.FIELD_RULES["clipboard_auto_fetch"] == ("bool",)
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        # The untouched old default moves to the new 15 GiB default.
+        ({"max_file_mb": 2048}, 15360),
+        # A custom value is a choice: kept, including 0 ("protocol ceiling").
+        ({"max_file_mb": 100}, 100),
+        ({"max_file_mb": 0}, 0),
+        # A key never written keeps the new default.
+        ({}, 15360),
+        # A value already at the new default is unchanged.
+        ({"max_file_mb": 15360}, 15360),
+    ],
+)
+def test_a_pre_v9_config_only_moves_the_untouched_old_file_default(
+    tmp_path, monkeypatch, stored, expected
+):
+    """Only the exact old default is rewritten; custom values are kept."""
+    config_module = _point_config_at(tmp_path, monkeypatch, {"config_version": 8, **stored})
+    cfg = config_module.load()
+    assert cfg.max_file_mb == expected
+    assert cfg.config_version == 9
+
+
+@pytest.mark.parametrize("version", [1, 4, 7, 8])
+def test_every_pre_v9_schema_gets_the_file_default_migration(tmp_path, monkeypatch, version):
+    """The v9 rule applies to every pre-v9 schema, not only v8."""
+    config_module = _point_config_at(
+        tmp_path, monkeypatch, {"config_version": version, "max_file_mb": 2048}
+    )
+    cfg = config_module.load()
+    assert cfg.max_file_mb == 15360
+    assert cfg.config_version == 9
+
+
+def test_the_v9_file_migration_is_one_way_and_saves_v9(tmp_path, monkeypatch):
+    """After one load+save the file says v9 with the new value; reload is a no-op."""
+    config_module = _point_config_at(
+        tmp_path, monkeypatch, {"config_version": 8, "max_file_mb": 2048}
+    )
+    cfg = config_module.load()
+    assert cfg.max_file_mb == 15360
+
+    config_module.save(cfg)
+    raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+    assert raw["config_version"] == 9
+    assert raw["max_file_mb"] == 15360
+
+    reloaded = config_module.load()
+    assert reloaded.config_version == 9
+    assert reloaded.max_file_mb == 15360
+
+
+def test_a_v9_config_keeps_an_explicit_2048(tmp_path, monkeypatch):
+    """Once the file says v9, an explicit 2048 is a user choice."""
+    config_module = _point_config_at(
+        tmp_path, monkeypatch, {"config_version": 9, "max_file_mb": 2048}
+    )
+    cfg = config_module.load()
+    assert cfg.max_file_mb == 2048
+    assert cfg.config_version == 9
+
+    config_module.save(cfg)
+    reloaded = config_module.load()
+    assert reloaded.max_file_mb == 2048
+    assert reloaded.config_version == 9
+    raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+    assert raw["config_version"] == 9
+
+
+def test_pre_v9_configs_get_the_retention_and_autofetch_defaults(tmp_path, monkeypatch):
+    """Missing keys are defaults: an upgraded machine gets 7 days / 40 GB / on."""
+    config_module = _point_config_at(
+        tmp_path, monkeypatch, {"config_version": 8, "max_file_mb": 2048}
+    )
+    cfg = config_module.load()
+    assert (cfg.file_retention_days, cfg.file_cache_max_gb, cfg.clipboard_auto_fetch) == (
+        7,
+        40,
+        True,
+    )
+
+
+def test_retention_and_autofetch_fields_round_trip(tmp_path, monkeypatch):
+    config_module = _point_config_at(tmp_path, monkeypatch, {})
+    cfg = config_module.load()
+    cfg.file_retention_days = 0
+    cfg.file_cache_max_gb = 120
+    cfg.clipboard_auto_fetch = False
+    config_module.save(cfg)
+
+    raw = json.loads(config_module._config_path().read_text(encoding="utf-8"))
+    assert (
+        raw["file_retention_days"],
+        raw["file_cache_max_gb"],
+        raw["clipboard_auto_fetch"],
+    ) == (0, 120, False)
+    loaded = config_module.load()
+    assert (
+        loaded.file_retention_days,
+        loaded.file_cache_max_gb,
+        loaded.clipboard_auto_fetch,
+    ) == (0, 120, False)
+
+
+@pytest.mark.parametrize(
+    ("field", "stored", "expected"),
+    [
+        # 0 and the upper bound are real values, not "unset".
+        ("file_retention_days", 0, 0),
+        ("file_retention_days", 3650, 3650),
+        ("file_retention_days", 3651, 3650),
+        ("file_retention_days", -1, 0),
+        ("file_cache_max_gb", 0, 0),
+        ("file_cache_max_gb", 10000, 10000),
+        ("file_cache_max_gb", 10001, 10000),
+        ("file_cache_max_gb", -1, 0),
+        ("clipboard_auto_fetch", False, False),
+        ("clipboard_auto_fetch", True, True),
+        # Wrong types fall back to the default instead of being coerced.
+        ("file_retention_days", "7", 7),
+        ("file_cache_max_gb", "40", 40),
+        ("clipboard_auto_fetch", 0, True),
+        ("clipboard_auto_fetch", "false", True),
+    ],
+)
+def test_retention_and_autofetch_values_are_validated(
+    tmp_path, monkeypatch, field, stored, expected
+):
+    config_module = _point_config_at(tmp_path, monkeypatch, {"config_version": 9, field: stored})
+    assert getattr(config_module.load(), field) == expected
+
+
+def test_config_backup_carries_the_retention_and_autofetch_fields():
+    """A backup restore must not reset the new preferences (backup whitelist)."""
+    from internal.data.backup import backup_config_dict
+
+    cfg = config_module.Config()
+    cfg.file_retention_days = 30
+    cfg.file_cache_max_gb = 200
+    cfg.clipboard_auto_fetch = False
+    exported = backup_config_dict(cfg)
+    assert exported["file_retention_days"] == 30
+    assert exported["file_cache_max_gb"] == 200
+    assert exported["clipboard_auto_fetch"] is False
+    assert exported["max_file_mb"] == 15360
 
 
 @pytest.fixture()

@@ -807,11 +807,12 @@ export const EN: Record<string, string> = {
   "无法打开附件": "Could not open the attachment",
   "无法打开附件所在文件夹": "Could not open the folder containing the attachment",
   "附件发送失败": "Could not send the attachment",
-  // The one attachment refusal a reader can act on: the app's own 2 GiB cap.
+// The one attachment refusal a reader can act on: the app's own 15 GiB cap
+// (1.4.7; it was 2 GiB before).
   // It reached the window as "LAN operation failed" until the runtime started
   // raising `CHAT_FILE_TOO_LARGE` for it.
-  "文件超过 2 GB：聊天一次只能发这么大的单个文件，更大的内容请拆开或压缩后再发。":
-    "The file is over 2 GB: that is the most a single chat attachment can be, so split or compress anything larger.",
+  "文件超过 15 GiB：聊天一次只能发这么大的单个文件，更大的内容请拆开或压缩后再发。":
+    "The file is over 15 GiB: that is the most a single chat attachment can be, so split or compress anything larger.",
   "{file} 发送失败：{reason}": "{file} could not be sent: {reason}",
   "附件操作失败": "Attachment action failed",
   "附件操作未完成": "The attachment action did not complete",
@@ -2273,8 +2274,8 @@ export const EN: Record<string, string> = {
   // ── The file card's limits ────────────────────────────────────────────
   "大小上限": "Size limits",
   "单个文件大小上限": "Maximum size per file",
-  "单位 MB；0 表示只受协议上限约束，默认 2048。超过这个大小的文件发送和接收都会被拒绝。":
-    "In MB; 0 means the protocol ceiling applies, and the default is 2048. Files larger than this are refused both when sent and when received.",
+  "单位 MB；0 表示只受协议上限约束，默认 15360（15 GiB）。单文件与单次批量总量（多文件会打包成一个传输）超过这个上限时，发送和接收都会被拒绝。":
+    "In MB; 0 means the protocol ceiling applies, and the default is 15360 (15 GiB). One file, or one batch (several picks are sent as a single archive), over this limit is refused both when sent and when received.",
   "粘贴前确认的文件大小": "Confirm pastes above",
   "单位 MB；粘贴的远程文件超过这个大小时会先确认，0 表示不确认。":
     "In MB; a remote file larger than this asks before the paste transfers, and 0 means never ask.",
@@ -2343,4 +2344,25 @@ export const EN: Record<string, string> = {
     "Timed out waiting for {count} more file(s)",
   "对方离线/休眠中，已排队，上线后自动补发":
     "The device is offline or asleep. Queued; it will be sent automatically when the device is back online.",
+
+  // ── Transfer progress panel and downloaded-file retention (1.4.7) ──────
+  "文件传输进度": "File transfer progress",
+  "文件正在设备间直接传输…": "Transferring files directly between devices…",
+  "局域网直传，完成后可直接在目标位置粘贴；下载文件默认保留 {days} 天，可在设置调整。":
+    "Sent directly over the local network — paste it where you want when it finishes. Downloaded files are kept for {days} days by default; you can change this in Settings.",
+  "局域网直传，完成后可直接在目标位置粘贴；下载文件不会自动清理，可在设置调整。":
+    "Sent directly over the local network — paste it where you want when it finishes. Downloaded files are not cleaned up automatically; you can change this in Settings.",
+  "聊天文件": "Chat file",
+  "正在重传…": "Retransmitting…",
+  "保留与自动取回": "Retention and auto-fetch",
+  "局域网复制文件时自动取回（完成后直接 Ctrl+V 粘贴）":
+    "Fetch copied files automatically on the local network (ready for Ctrl+V when done)",
+  "仅在局域网直连且已配对时自动取回，单文件与单次批量总量上限均为 15 GiB；通过互联网中继时仍需按需手动取回。":
+    "Fetches automatically only over a direct, paired LAN connection, up to 15 GiB per file or batch; files over the internet relay are still fetched on demand.",
+  "下载文件保留天数": "Keep downloaded files for (days)",
+  "0–3650 天，默认 7；0 表示不自动清理。只清理 ClipSync 自己下载的文件，不会动你的原文件。":
+    "0–3650 days, default 7; 0 = never clean up by age. Only files ClipSync itself downloaded are cleaned up — your original files are never touched.",
+  "文件缓存上限（GB）": "File cache limit (GB)",
+  "0–10000 GB，默认 40；超出上限时按最旧优先清理 ClipSync 自己下载的文件，0 表示不限制。":
+    "0–10000 GB, default 40; when over the limit, the oldest files ClipSync downloaded are cleaned up first; 0 = no limit.",
 };

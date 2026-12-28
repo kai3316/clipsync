@@ -30,7 +30,7 @@ jobs:
     # distributable identity: Windows bundles carry no Authenticode signature,
     # and macOS bundles get only an ad-hoc signature (`bundle.macOS.signingIdentity`
     # is "-" in tauri.conf.json) with no Developer ID and no notarization, so
-    # Gatekeeper still warns on first launch (see docs/FINAL-MAINTENANCE.md).
+    # Gatekeeper still warns on first launch.
     # On a tag build the updater payloads are signed with the minisign key; the
     # checks below assert the ad-hoc signature, never a real Apple identity.
     strategy:
@@ -429,10 +429,10 @@ jobs:
     # branches, a tag push does not trigger it, and this workflow runs no
     # Python, Vitest, Playwright, typecheck or Rust tests.  The full suites are
     # run locally before a tag is pushed and recorded in the release report
-    # (`work/RELEASE-1.4.6.md`); what this job does is assemble the artifacts
+    # (`work/RELEASE-1.4.7.md`); what this job does is assemble the artifacts
     # the package matrix built and write the update manifest.  Adding a `needs`
-    # test job here was deliberately left out of the final release: a new CI
-    # gate on the last tag is a risk this release does not need.
+    # test job here is deliberately left out: a new CI gate at release time is
+    # a risk this workflow does not need to take on.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest

@@ -2795,6 +2795,12 @@ body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0
   // refreshing behind it when that copy is older than a poll interval.  A LAN
   // page keeps its old synchronous load.
   var tabWarmAt = {};
+  // Tabs whose data changed while the reader was looking at another one.  The
+  // event is not dropped: it marks the tab dirty, and the next loadTab for it
+  // reads even if the four-second warm window would otherwise skip the read.
+  // The warm timestamp is kept on purpose, so the tap still draws the cached
+  // rows first and refreshes silently behind them.
+  var tabDirty = {};
   // When an event last refreshed a tab, so a burst of events (a transfer's
   // progress, a chat exchange) coalesces into one read instead of one each.
   var relayEventAt = {};
@@ -2810,7 +2816,13 @@ body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0
    */
   function relayEventReload(tab) {
     if (!window.__CLIPSYNC_REMOTE__ || !window.__CLIPSYNC_REMOTE__.online) return;
-    if (activeTabName() !== tab) return;
+    if (activeTabName() !== tab) {
+      // A read now would refresh a panel nobody is looking at.  Remember that
+      // the tab changed instead, so switching to it (inside the warm window
+      // included) re-reads rather than drawing a stale copy until the poll.
+      tabDirty[tab] = true;
+      return;
+    }
     var now = Date.now();
     if (relayEventAt[tab] && now - relayEventAt[tab] < 800) return;
     relayEventAt[tab] = now;
@@ -2859,32 +2871,41 @@ body.chat-conv-open .chat-composer { flex: 0 0 auto; position: sticky; bottom: 0
       // The LAN round trip is local and fast; a page that keeps the old
       // synchronous loads is also a page that cannot regress when the relay
       // code changes.
+      delete tabDirty[name];
       if (name === 'favorites') { reloadFavorites(); return; }
       run(false);
       return;
     }
+    // A change pushed for a tab that was not active is newer evidence than the
+    // warm timestamp, so it forces the read below even inside the 4 s window.
+    // It is consumed only when a read is actually issued; a read skipped for
+    // budget or offline keeps the mark for the next attempt.
+    var dirty = tabDirty[name] === true;
     var warm = tabWarmAt[name] || 0;
     var fresh = warm !== 0 && Date.now() - warm < 4000;
     // A read this recent needs nothing -- except when the computer itself just
     // pushed an event saying this tab changed ("force"): that is newer
     // evidence than the four-second window, and ignoring it is what made an
     // event-pushed change wait for the next poll.
-    if (fresh && !force) return;
+    if (fresh && !force && !dirty) return;
     if (warm === 0 && silent) {
       // A background prefetch of a tab that has never drawn anything: no
       // skeleton is wanted, the read itself delivers the first content.
+      delete tabDirty[name];
       tabWarmAt[name] = Date.now();
       run(true);
       return;
     }
     if (warm !== 0) {
       if (relayBudgetPaused() || !window.__CLIPSYNC_REMOTE__.online) return;
+      delete tabDirty[name];
       tabWarmAt[name] = Date.now();
       run(true);
       return;
     }
     // First visit to this tab: show the ordinary loading state, because there
     // is nothing cached to draw and a blank panel reads as a broken page.
+    delete tabDirty[name];
     tabWarmAt[name] = Date.now();
     run(false);
   }

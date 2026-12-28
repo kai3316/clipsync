@@ -87,6 +87,7 @@ from internal.sync.ai_config import AIConfigManager
 from internal.sync.file_transfer import (
     FileTooLargeError,
     FileTransferManager,
+    record_download_ledger,
 )
 from internal.sync.manager import SyncManager
 from internal.sync.nearby_chat import (
@@ -286,6 +287,13 @@ class _OwnedSyncManager(SyncManager):
         super().__init__(*args, **kwargs)
 
     def _on_clipboard_change(self):
+        # A local copy started: it supersedes any automatic LAN file fetch
+        # still in flight, before the capture even reaches history, so the old
+        # batch can neither keep occupying the link nor overwrite what the
+        # user just copied.  Our own paste writes are suppressed at the
+        # monitor, so this is never triggered by the auto fetch's completion.
+        self._owner._cancel_auto_fetch()
+        self._owner._mark_auto_cache_superseded()
         return self._owner._background(super()._on_clipboard_change)
 
     def _do_read_and_send(self):
@@ -951,6 +959,23 @@ class LanRuntime:
         self._paste_transfers: dict[str, str] = {}
         self._paste_offer_lookup = None
         self._paste_row_replace = None
+        # Automatic LAN prefetch (1.4.7): the local history row whose file
+        # offer was just recorded from a paired peer on the direct link and is
+        # being pulled without a click.  Only one batch is ever fetched at a
+        # time: a newer copy (another offer, a local copy, a non-file remote
+        # clip) or the link dropping supersedes it, and the offer row stays
+        # for a manual retry when that happens.  The generation token makes a
+        # worker that lost the race with a newer copy drop out before it
+        # registers a paste or asks the peer for anything.
+        self._auto_paste_entry = ""
+        self._auto_paste_seq = 0
+        self._auto_paste_workers: set[threading.Thread] = set()
+        # Paths of the latest automatic fetch that completed and put its files
+        # on the clipboard.  They are recorded in the retention ledger as
+        # `auto_clip` (see _record_auto_cache); once a newer copy replaces them
+        # they are marked superseded so the cache is cleaned after 24h rather
+        # than the normal retention window.  Manual fetches are never listed.
+        self._auto_fetched_paths: list[str] = []
         # Peers whose log is currently being read and sent, so one peer cannot
         # start a thread per frame.  See `_on_log_request`.
         self._log_serving: set[str] = set()
@@ -1837,7 +1862,9 @@ class LanRuntime:
             forms.add(peer_id_hash(real))
         return forms
 
-    def request_entry_files(self, device_id: str, entry_id: str) -> dict:
+    def request_entry_files(
+        self, device_id: str, entry_id: str, *, require_lan: bool = False
+    ) -> dict:
         """Ask one paired device to send the files behind a history entry.
 
         This is the only pull in the protocol: every other transfer is started
@@ -1858,6 +1885,13 @@ class LanRuntime:
         rather than watching a button do nothing.  The request still travels over
         the LAN when there is one, because that path is the faster of the two and
         is the one whose certificate is pinned.
+
+        *require_lan* is the automatic prefetch's own rule: an offer this
+        machine chose to pull by itself must never fall back to the relay.  The
+        automatic path passes True, so a link that dropped between the offer
+        and the ask fails this call (and withdraws the ledger row it armed)
+        instead of quietly crawling over the broker; a manual paste keeps the
+        LAN-first-with-relay-fallback behaviour.
         """
         if not entry_id or not isinstance(entry_id, str):
             raise ApplicationError("INVALID_ARGUMENT", "No entry to download")
@@ -1878,6 +1912,8 @@ class LanRuntime:
                 raise ApplicationError("NOT_PAIRED", "That device is not paired")
             local = pid in (self.transport.get_connected_peers() or [])
             if not local and not self._peer_is_internet_reachable(pid):
+                raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+            if require_lan and not local:
                 raise ApplicationError("NOT_CONNECTED", "Device is not connected")
             # The click's own token.  A download is a determined act -- the user
             # pressed 下载 -- so the answer has to be recognisable as *this*
@@ -1910,6 +1946,15 @@ class LanRuntime:
                     request_id,
                 )
             if not self.transport.send_to_peer(pid, frame):
+                if require_lan:
+                    # LAN-only ask: withdraw the ledger row this call armed, so
+                    # a late relay answer cannot be mistaken for the one we
+                    # asked for and start a transfer nobody is waiting on.
+                    with self._archive_lock:
+                        held = self._clip_file_outstanding.get(pid)
+                        if held and held[2] == request_id:
+                            self._clip_file_outstanding.pop(pid, None)
+                    raise ApplicationError("NOT_CONNECTED", "Device is not connected")
                 # No LAN link, so the ask goes over the relay.  The answer
                 # arrives on whichever route works; the ledger above is what
                 # lets it be accepted without a prompt.
@@ -1941,16 +1986,27 @@ class LanRuntime:
         """Abandon an on-demand paste, cleaning up whatever it had started."""
         return self._command(lambda: self._cancel_paste_entry(entry_id))
 
-    def _prepare_paste_entry(self, entry_id, confirmed, as_archive=False):
+    def _prepare_paste_entry(self, entry_id, confirmed, as_archive=False, auto_seq=None):
         entry_key = str(entry_id or "")
         if not entry_key:
             raise ApplicationError("INVALID_ARGUMENT", "No entry to paste")
         with self._lock:
-            if entry_key in self._pending_pastes:
+            existing = self._pending_pastes.get(entry_key)
+            if existing is not None:
                 # The same row pressed twice is one fetch.  A second ask would
                 # put a second transfer for every file on the wire, and the
                 # later one to land would collide with the file the first paste
                 # is about to hand to the clipboard.
+                if auto_seq is None and existing.get("auto"):
+                    # The user asked for this row themselves while its automatic
+                    # fetch was already running: the fetch is theirs now, so a
+                    # later offer must not cancel it and its files follow the
+                    # manual paste's rules (no auto retention, no auto marker).
+                    existing["auto"] = False
+                    existing["auto_seq"] = None
+                    if self._auto_paste_entry == entry_key:
+                        self._auto_paste_entry = ""
+                        self._auto_paste_seq += 1
                 return {"requested": True, "entry_id": entry_key}
         offer = self._paste_offer_lookup(entry_key) if self._paste_offer_lookup else None
         if not offer:
@@ -1978,6 +2034,19 @@ class LanRuntime:
                 "PASTE_TOO_LARGE",
                 f"{oversized.get('name') or 'A file'} exceeds the "
                 f"{max_bytes // (1024**2)} MB file size limit",
+            )
+        if total_bytes > max_bytes:
+            # One batch is bounded by the same ceiling as one file: a folder
+            # travels as a single archive, but a multi-file selection is many
+            # transfers, and a policy that caps a file at N bytes must not let
+            # one paste pull arbitrarily more than N in total (15 GiB by
+            # default).  Applies to the manual click and the automatic LAN
+            # prefetch alike; both come through here.
+            raise ApplicationError(
+                "PASTE_TOO_LARGE",
+                f"These files total {total_bytes // (1024**2)} MB, over the "
+                f"{max_bytes // (1024**2)} MB batch size limit",
+                details={"total_bytes": total_bytes, "limit_bytes": max_bytes},
             )
         try:
             lan_route = (self._resolve(device) or device) in (
@@ -2019,14 +2088,43 @@ class LanRuntime:
             "relay": not lan_route,
             "total_bytes": total_bytes,
             "deadline": time.monotonic() + PASTE_STALL_TIMEOUT,
+            # Set only by the background fetch a LAN file offer starts on its
+            # own (see _start_auto_paste).  The token is the generation this
+            # fetch was started under: a newer copy increments it, and a stale
+            # worker must not register or ask for a batch that was superseded.
+            "auto": auto_seq is not None,
+            "auto_seq": auto_seq,
         }
         # Registered *before* the ask leaves: the answer can arrive on the same
         # connection and be accepted before this method gets another line.
+        if auto_seq is None:
+            # A manual paste is the user's latest intent: an automatic fetch
+            # still running for another row yields instead of racing it for the
+            # clipboard.  (A failure below leaves that fetch cancelled; the
+            # offer rows stay either way.)
+            self._cancel_auto_fetch()
         with self._lock:
+            if auto_seq is not None and auto_seq != self._auto_paste_seq:
+                # A newer clipboard superseded this automatic batch while its
+                # offer was being resolved.  Nothing has left the machine yet.
+                return {"requested": False, "entry_id": entry_key}
+            if entry_key in self._pending_pastes:
+                # A manual paste (or a duplicate ask) registered first: reuse
+                # it and leave its ownership alone.
+                return {"requested": True, "entry_id": entry_key}
+            if auto_seq is not None and any(
+                not other.get("auto") for other in self._pending_pastes.values()
+            ):
+                # A manual paste began while this offer was being resolved.
+                return {"requested": False, "entry_id": entry_key}
             self._pending_pastes[entry_key] = pending
+            if auto_seq is not None:
+                self._auto_paste_entry = entry_key
             self._arm_paste_timer_locked(entry_key)
         try:
-            requested = self.request_entry_files(device, remote_entry)
+            requested = self.request_entry_files(
+                device, remote_entry, require_lan=auto_seq is not None
+            )
         except Exception:
             with self._lock:
                 self._pending_pastes.pop(entry_key, None)
@@ -2034,28 +2132,414 @@ class LanRuntime:
                 pending["timer"] = None
             if timer is not None:
                 timer.cancel()
+            if auto_seq is not None:
+                self._clear_auto_entry(entry_key)
             raise
         return {
             "requested": bool(requested.get("requested", True)),
             "entry_id": entry_key,
         }
 
-    def _cancel_paste_entry(self, entry_id):
+    def _cancel_paste_entry(self, entry_id, reason="cancelled"):
         entry_key = str(entry_id or "")
         with self._lock:
             pending = self._pending_pastes.pop(entry_key, None)
             timer = pending.get("timer") if pending is not None else None
             if pending is not None:
                 pending["timer"] = None
+        self._clear_auto_entry(entry_key)
         if pending is None:
             return {"cancelled": 0, "entry_id": entry_key}
         if timer is not None:
             timer.cancel()
         cancelled = self._cancel_pending_transfers(pending)
         self._discard_pasted_files(pending)
-        logger.info("On-demand paste cancelled: entry %s", entry_key[:8])
-        self._publish("clip_files.paste_failed", {"entry_id": entry_key, "reason": "cancelled"})
+        logger.info("On-demand paste cancelled (%s): entry %s", reason, entry_key[:8])
+        self._publish("clip_files.paste_failed", {"entry_id": entry_key, "reason": reason})
         return {"cancelled": cancelled, "entry_id": entry_key}
+
+    # ── automatic LAN prefetch (1.4.7) ───────────────────────────────────
+    def _consider_auto_file_fetch(self, pid, content, outcome, via_relay) -> None:
+        """React to one accepted remote clipboard: start or cancel auto fetch.
+
+        Only a *new* ``FILE_REMOTE`` offer from a paired peer on a direct LAN
+        link is prefetched, and only when ``clipboard_auto_fetch`` is on.
+        Relay arrivals, unpaired peers and an offer whose clipboard half lost a
+        crossed write stay on-demand.  Any newer accepted clip supersedes the
+        batch in flight so the clipboard never ends up holding older content;
+        a duplicate delivery of the same offer is ignored rather than
+        cancelling the very fetch it describes.
+        """
+        accepted = bool(outcome.get("accepted"))
+        if ContentType.FILE_REMOTE not in content.types:
+            if accepted and (outcome.get("clipboard") or outcome.get("history")):
+                # A remote text/image/URL clip was applied (or recorded after a
+                # crossed write): the user's clipboard now holds newer content,
+                # so an older file batch must not finish over it.
+                self._cancel_auto_fetch()
+                self._mark_auto_cache_superseded()
+            return
+        entry_id = str(outcome.get("entry_id") or "")
+        if not (entry_id and outcome.get("history")):
+            # A duplicate or a redelivery of a row already here: it is the same
+            # batch, so anything already fetching it is still wanted.
+            return
+        # A brand-new offer is the newest batch: anything still fetching for
+        # the previous one is stale, whether or not this one can be fetched on
+        # its own (a relay offer supersedes too, it just stays on-demand).
+        self._cancel_auto_fetch()
+        self._mark_auto_cache_superseded()
+        if not (accepted and outcome.get("clipboard")):
+            # The local copy won this crossed write: the offer is only history
+            # now, and the clipboard belongs to the user's newer copy.
+            return
+        if self._auto_fetch_allowed(pid, via_relay):
+            self._start_auto_paste(entry_id)
+
+    def _auto_fetch_allowed(self, pid, via_relay: bool) -> bool:
+        """Whether an offer from *pid* may be pulled without a click."""
+        if via_relay:
+            # The internet/relay route stays on-demand by the user's rule.
+            return False
+        if not bool(getattr(self.config, "clipboard_auto_fetch", True)):
+            return False
+        if self._paste_offer_lookup is None:
+            # No history store wired: there is nothing to resolve the row with.
+            return False
+        try:
+            if not self.pairing.is_peer_paired(pid):
+                return False
+        except Exception:
+            return False
+        return self._lan_peer_connected(pid)
+
+    def _lan_peer_connected(self, device_id: str) -> bool:
+        """Whether *device_id* is on a direct LAN link right now."""
+        if not device_id:
+            return False
+        try:
+            connected = set(self.transport.get_connected_peers() or ())
+        except Exception:
+            logger.debug("Auto fetch: connected peers unavailable", exc_info=True)
+            return False
+        # Compare across every id form one device answers to, the same way the
+        # request ledger matches a requester across hashed/real ids.
+        return bool(self._clip_file_id_forms(device_id) & connected)
+
+    def _start_auto_paste(self, entry_id: str) -> None:
+        """Start the background pull of *entry_id* for a LAN file offer.
+
+        The receive path runs under ``_pairing_ops`` and the pull takes that
+        same lock inside ``request_entry_files`` (plus does the send), so it
+        runs on a thread of its own instead of holding every other frame
+        behind it.  Nothing here writes the clipboard or injects a paste: the
+        existing paste completion does both, only if the batch is still the
+        latest one when its last file lands.
+        """
+        with self._lock:
+            if any(not other.get("auto") for other in self._pending_pastes.values()):
+                # A paste the user asked for is in flight: starting an
+                # automatic one beside it would race for the clipboard and
+                # could overwrite what they are waiting for.  The offer row
+                # stays, so it is still one click away.
+                logger.debug(
+                    "Automatic LAN file fetch: a manual paste is in flight; "
+                    "leaving entry %s on-demand",
+                    entry_id[:8],
+                )
+                return
+            if entry_id in self._pending_pastes:
+                # A manual paste (or a duplicate ask) is already fetching this
+                # row: reuse it and leave its ownership alone.
+                logger.debug(
+                    "Automatic LAN file fetch: entry %s is already being fetched",
+                    entry_id[:8],
+                )
+                return
+            self._auto_paste_seq += 1
+            seq = self._auto_paste_seq
+            thread = threading.Thread(
+                target=self._auto_paste_thread_main,
+                args=(entry_id, seq),
+                name=f"auto-paste-{entry_id[:8]}",
+                daemon=True,
+            )
+            self._auto_paste_workers.add(thread)
+        thread.start()
+
+    def _auto_paste_thread_main(self, entry_id: str, seq: int) -> None:
+        """Run one automatic fetch as accounted background work.
+
+        Through ``_background`` so teardown waits for it like any other
+        callback; every failure is caught inside and stays off the event bus.
+        """
+        try:
+            self._background(self._auto_paste_fetch, entry_id, seq)
+        finally:
+            with self._lock:
+                self._auto_paste_workers.discard(threading.current_thread())
+
+    def _auto_paste_fetch(self, entry_id: str, seq: int) -> None:
+        """Fetch one offered batch without asking anything or telling anyone.
+
+        ``confirmed=True`` skips only the large-paste question; the size
+        ceiling is still enforced inside ``_prepare_paste_entry``.  A refusal
+        or a failure before the pull starts is logged and leaves the offer row
+        and the clipboard exactly as they were, with no event a UI would show
+        as an error or a toast.
+        """
+        try:
+            result = self._prepare_paste_entry(
+                entry_id, confirmed=True, as_archive=False, auto_seq=seq
+            )
+        except ApplicationError as error:
+            logger.info(
+                "Automatic LAN file fetch for entry %s did not start (%s)",
+                entry_id[:8],
+                error.code,
+            )
+            self._clear_auto_entry(entry_id)
+            return
+        except Exception:
+            logger.warning(
+                "Automatic LAN file fetch for entry %s failed to start",
+                entry_id[:8],
+                exc_info=True,
+            )
+            self._clear_auto_entry(entry_id)
+            return
+        if result.get("requested"):
+            logger.info("Automatic LAN file fetch started for entry %s", entry_id[:8])
+
+    def _auto_fetch_current(self, entry_key: str, seq: int) -> bool:
+        """Whether *entry_key* is still the automatic fetch started at *seq*."""
+        with self._lock:
+            return self._auto_paste_entry == entry_key and self._auto_paste_seq == seq
+
+    def _clear_auto_entry(self, entry_key: str) -> None:
+        """Forget *entry_key* as the automatic fetch once it has ended."""
+        with self._lock:
+            if self._auto_paste_entry == entry_key:
+                self._auto_paste_entry = ""
+                self._auto_paste_seq += 1
+
+    def _cancel_auto_fetch(self, reason: str = "cancelled") -> bool:
+        """Stop the in-flight automatic fetch, if any; True when one was stopped.
+
+        Called when the clipboard's latest content changes hands -- a newer
+        file offer, a local copy, a non-file remote clip -- or when the direct
+        link goes away.  A manual paste is never touched: only a row this
+        machine fetched on its own is marked automatic.  The generation bumps
+        even when no pending exists yet, so a worker still winding up for a
+        superseded batch finds its token stale and stops.
+        """
+        with self._lock:
+            entry_key = self._auto_paste_entry
+            self._auto_paste_entry = ""
+            self._auto_paste_seq += 1
+            pending = self._pending_pastes.get(entry_key) if entry_key else None
+        if pending is None or not pending.get("auto"):
+            return False
+        logger.info("Automatic LAN file fetch for entry %s cancelled (%s)", entry_key[:8], reason)
+        self._cancel_paste_entry(entry_key, reason=reason)
+        return True
+
+    def _auto_paste_lost_lan(self, entry_key: str) -> bool:
+        """Whether the automatic fetch *entry_key* no longer has its LAN link."""
+        if not entry_key:
+            return False
+        with self._lock:
+            pending = self._pending_pastes.get(entry_key)
+            if pending is None or not pending.get("auto"):
+                return False
+            device = str(pending.get("device") or "")
+        return not self._lan_peer_connected(device)
+
+    def _cancel_auto_fetch_if_lan_lost(self) -> None:
+        """Tick hook: drop an automatic fetch whose direct link has gone."""
+        with self._lock:
+            entry_key = self._auto_paste_entry
+            pending = self._pending_pastes.get(entry_key) if entry_key else None
+            device = str(pending.get("device") or "") if pending is not None else ""
+        if entry_key and pending is not None and not self._lan_peer_connected(device):
+            logger.info(
+                "Automatic LAN file fetch for entry %s lost its direct link; cancelling",
+                entry_key[:8],
+            )
+            self._cancel_auto_fetch("lan_lost")
+
+    def _relay_auto_paste_violation(self, kind, payload, pid) -> bool:
+        """Cancel an automatic fetch whose frame just arrived over the relay.
+
+        The automatic prefetch is LAN-only: when the direct link drops
+        mid-transfer the answer must not continue over the broker for hours,
+        and the offer row stays for a manual (LAN-or-relay) retry.  A relay
+        frame belonging to a transfer of an automatic paste is that moment; it
+        is dropped, the transfer is cancelled and its partial files removed.
+        Manual pastes are not marked automatic and keep their relay fallback.
+        """
+        if kind not in ("file_request", "file_chunk", "file_complete"):
+            return False
+        transfer_id = str(payload.get("transfer_id") or "")
+        with self._lock:
+            if kind == "file_request":
+                if str(payload.get("kind") or "") != "clip_file":
+                    return False
+                entry_key = self._paste_pending_for_locked(pid, str(payload.get("entry") or ""))
+            else:
+                entry_key = self._paste_transfers.get(transfer_id) if transfer_id else None
+            pending = self._pending_pastes.get(entry_key) if entry_key else None
+            auto = bool(pending and pending.get("auto"))
+        if not auto:
+            return False
+        logger.info(
+            "Automatic LAN file fetch for entry %s arrived over the relay; cancelling",
+            entry_key[:8],
+        )
+        self._cancel_auto_fetch("lan_lost")
+        if kind == "file_request" and transfer_id:
+            # The request was dropped before the transfer manager ever saw it,
+            # so answer it here: the peer otherwise waits out its ack timeout
+            # for a file nobody is going to accept.
+            try:
+                self._chat_send_fn(pid)(
+                    encode_frame(
+                        {
+                            "msg_type": "file_reject",
+                            "transfer_id": transfer_id,
+                            "reason": "lan_lost",
+                            "ts": time.time(),
+                        },
+                        source_device=self.config.device_id,
+                    )
+                )
+            except Exception:
+                logger.debug("Could not refuse a relayed auto file request", exc_info=True)
+        return True
+
+    # ── retention hooks for auto-fetched copies (1.4.7) ──────────────────
+    def _record_auto_cache(self, paths) -> None:
+        """Remember one completed automatic batch and ledger it as auto-fetched.
+
+        The transfer manager records every received file as an ordinary
+        ``clip_file`` download; a copy this machine pulled by itself is
+        re-marked ``auto_clip`` so retention may clean it 24 hours after a
+        newer copy replaces it (``mark_superseded`` only honours that kind).
+        A folder's files are recorded one by one: the ledger only holds regular
+        files, and the extracted folder is what the user actually pastes.
+
+        Best-effort and lazy-imported: a missing retention module or a refused
+        path is logged and never turns a completed paste into a failure, and
+        the paths are still remembered so a later supersede can mark whichever
+        of them the ledger knows.
+        """
+        clean = [str(path) for path in paths or () if path]
+        with self._lock:
+            self._auto_fetched_paths = clean
+        if not clean:
+            return
+        recorded = self._ledger_paths(clean, kind="auto_clip", source="auto_fetch")
+        logger.info("Automatic LAN file fetch recorded %d file(s) for retention", recorded)
+
+    def _ledger_paths(self, paths, *, kind: str, source: str) -> int:
+        """Record *paths* (and the files of any folder) in the retention ledger.
+
+        The ledger only tracks regular files, so an unpacked folder is walked
+        and each file recorded.  Lazy import and swallowed errors: a missing
+        retention module or a refused path is logged and never turns a
+        completed paste into a failure.  Returns how many files were recorded.
+
+        The files are recorded in one :func:`record_downloads_batch`: a folder
+        or multi-file batch used to rewrite and fsync the whole ledger once per
+        file, which is quadratic in the file count.  The batch opens only after
+        the walk has collected the targets, so the ledger lock is not held
+        while walking a large tree.
+        """
+        try:
+            from internal.data.file_retention import record_download, record_downloads_batch
+        except Exception:
+            logger.debug("File retention ledger unavailable; %s not tracked", kind, exc_info=True)
+            return 0
+        # Collect first (walking a folder can take a while), then record in a
+        # single batch so the ledger is loaded once and written once.
+        targets: list[str] = []
+        for path in paths or ():
+            found = [path]
+            try:
+                if os.path.isdir(path):
+                    found = [
+                        os.path.join(root, name)
+                        for root, _dirs, names in os.walk(path)
+                        for name in names
+                    ]
+            except OSError:
+                logger.debug("Could not list a pasted folder for retention", exc_info=True)
+                found = []
+            targets.extend(found)
+        if not targets:
+            return 0
+        recorded = 0
+        try:
+            with record_downloads_batch():
+                for target in targets:
+                    try:
+                        if record_download(
+                            target,
+                            kind=kind,
+                            source=source,
+                            config=self.config,
+                        ):
+                            recorded += 1
+                    except Exception:
+                        logger.debug("Retention ledger refused a %s file", kind, exc_info=True)
+        except Exception:
+            # A batch crash must not escape into a completed paste; whatever
+            # was recorded before the failure is lost, as any refused record.
+            logger.warning("Could not record %s files for retention", kind, exc_info=True)
+        return recorded
+
+    def _record_extracted_folder(self, paths) -> None:
+        """Ledger the files a *manual* paste put on the clipboard as downloads.
+
+        Covers a plain multi-file paste (each file landed as a ``clip_file``
+        download) and an unpacked folder (the zip recorded by the transfer is
+        removed after extraction).  Recording here, once the whole batch has
+        arrived, lets :func:`_ledger_paths` write the ledger in one batch and
+        keeps a failed/cancelled paste, whose partial files are deleted, out of
+        the ledger.  Automatic batches are recorded as ``auto_clip`` by
+        ``_record_auto_cache`` instead, which is what makes their 24h early
+        cleanup possible; this path never marks anything auto or superseded.
+        """
+        recorded = self._ledger_paths(list(paths or ()), kind="clip_file", source="manual_paste")
+        if recorded:
+            logger.info("On-demand paste recorded %d unpacked file(s) for retention", recorded)
+
+    def _mark_auto_cache_superseded(self) -> None:
+        """Start the 24h clock for the previous automatic batch, now replaced.
+
+        Called when a newer copy takes the clipboard over -- a new file offer, a
+        local copy, a non-file remote clip, or a manual paste of another row.
+        Only automatically fetched paths are recorded here, so manual fetches
+        and chat files are never marked.  Lazy import and swallowed errors: a
+        retention failure must not block the copy that replaced them.
+        """
+        with self._lock:
+            paths = self._auto_fetched_paths
+            self._auto_fetched_paths = []
+        if not paths:
+            return
+        try:
+            from internal.data.file_retention import mark_superseded
+
+            marked = int(mark_superseded(paths) or 0)
+        except Exception:
+            logger.debug("Could not mark the previous auto fetch as superseded", exc_info=True)
+            return
+        if marked:
+            logger.info(
+                "Automatic LAN file fetch cache superseded: %d file(s) marked for 24h cleanup",
+                marked,
+            )
 
     def _arm_paste_timer_locked(self, entry_key: str) -> None:
         """(Re)arm the stall timer for one pending paste.  Caller holds _lock."""
@@ -2129,7 +2613,13 @@ class LanRuntime:
         if pending is None:
             return None
         reason = None
-        if file_size > self.file_transfer.max_file_bytes():
+        if pending.get("auto") and not self._lan_peer_connected(str(pending.get("device") or "")):
+            # An automatic fetch never falls back to the relay: once the direct
+            # link is gone the bytes stop here and the offer row stays for a
+            # manual retry.  A manual paste is not marked automatic and keeps
+            # its LAN-or-relay route.
+            reason = "lan_lost"
+        elif file_size > self.file_transfer.max_file_bytes():
             reason = "too_large"
         else:
             relay_mb = int(getattr(self.config, "relay_paste_max_mb", 0) or 0)
@@ -2193,6 +2683,11 @@ class LanRuntime:
     def _finish_pending_paste(self, pending) -> None:
         """All files are here: put them on the clipboard and make the row local."""
         entry_key = pending["entry_id"]
+        # Only an automatic fetch carries this token.  It is checked once more
+        # just before the clipboard write so a batch that was superseded while
+        # its last file was landing or unpacking cannot overwrite the newer
+        # content that replaced it.
+        auto_seq = pending.get("auto_seq") if pending.get("auto") else None
         paths = list(pending["paths"])
         offered = pending.get("offered") or []
         if (
@@ -2230,6 +2725,18 @@ class LanRuntime:
                     "Could not unpack a pasted folder; falling back to the archive",
                     exc_info=True,
                 )
+        if auto_seq is not None and not self._auto_fetch_current(entry_key, auto_seq):
+            logger.info(
+                "Automatic LAN file fetch for entry %s was superseded before the clipboard write",
+                entry_key[:8],
+            )
+            self._discard_pasted_files(pending)
+            self._clear_auto_entry(entry_key)
+            self._publish(
+                "clip_files.paste_failed",
+                {"entry_id": entry_key, "reason": "cancelled"},
+            )
+            return
         content = ClipboardContent(
             types={ContentType.FILE: encode_paths(paths)},
             timestamp=time.time(),
@@ -2246,11 +2753,26 @@ class LanRuntime:
             wrote = False
         if not wrote:
             self._discard_pasted_files(pending)
+            self._clear_auto_entry(entry_key)
             self._publish(
                 "clip_files.paste_failed",
                 {"entry_id": entry_key, "reason": "clipboard_write_failed"},
             )
             return
+        if auto_seq is not None:
+            # The automatic batch is now on the clipboard and on disk: remember
+            # it (for a later supersede) and ledger it as `auto_clip` so the
+            # 24h early cleanup applies once a newer copy replaces it.
+            self._record_auto_cache(paths)
+        else:
+            # A manual paste of another row replaced whatever automatic batch
+            # the clipboard held; that old batch is no longer the latest copy.
+            self._mark_auto_cache_superseded()
+            # Every file the manual paste landed is a download the user keeps
+            # for the normal retention window.  A folder's zip is gone after
+            # unpacking, and a multi-file paste's files were not recorded at
+            # landing (the whole batch is recorded here, once, in one write).
+            self._record_extracted_folder(paths)
         replaced = False
         if self._paste_row_replace is not None:
             try:
@@ -2270,6 +2792,7 @@ class LanRuntime:
                 "clip_files.paste_failed",
                 {"entry_id": entry_key, "reason": "history_update_failed"},
             )
+            self._clear_auto_entry(entry_key)
             return
         logger.info(
             "On-demand paste ready: %d file(s) for entry %s",
@@ -2278,6 +2801,7 @@ class LanRuntime:
         )
         if replaced:
             self._publish("history.changed", {"id": entry_key})
+        self._clear_auto_entry(entry_key)
         # Last, and after both side effects: the window copies the row and
         # injects the paste when it sees this, and by then the row IS the local
         # file and the clipboard already holds it.
@@ -2304,6 +2828,7 @@ class LanRuntime:
     def _fail_pending_paste(self, pending, reason: str) -> None:
         """Cancel what is left of a paste, remove its residue, report the reason."""
         entry_key = pending.get("entry_id", "")
+        self._clear_auto_entry(entry_key)
         with self._lock:
             for transfer_id in list(pending.get("transfer_ids") or []):
                 self._paste_transfers.pop(transfer_id, None)
@@ -2370,6 +2895,8 @@ class LanRuntime:
             pendings = list(self._pending_pastes.values())
             self._pending_pastes.clear()
             self._paste_transfers.clear()
+            self._auto_paste_entry = ""
+            self._auto_paste_seq += 1
         for pending in pendings:
             timer = pending.get("timer")
             pending["timer"] = None
@@ -3786,6 +4313,10 @@ class LanRuntime:
             # plain download keeps the old behaviour (the sound).
             if self._paste_received(transfer_id, entry, sender, saved_path):
                 return
+            # A paste records the whole batch once it has all arrived (a
+            # failed/cancelled paste deletes its partial files instead); a
+            # plain download is a completed download right now, so record it.
+            record_download_ledger(saved_path, kind="clip_file", source=sender or "")
             self._play_transfer_sound()
             return
         if kind == "log":
@@ -4488,10 +5019,15 @@ class LanRuntime:
 
     def _on_transfer_progress(self, transfer_id, progress):
         """Progress for a row the user can see; silent for a served download."""
-        if not self.file_transfer.was_visible(transfer_id):
-            return
         with self._lock:
             paste_entry = self._paste_transfers.get(transfer_id, "")
+        if paste_entry and self._auto_paste_lost_lan(paste_entry):
+            # An automatic fetch whose direct link dropped: stop here rather
+            # than let the remaining chunks (or a relay fallback) keep coming.
+            self._cancel_auto_fetch("lan_lost")
+            return
+        if not self.file_transfer.was_visible(transfer_id):
+            return
         data = {"transfer_id": transfer_id, "progress": progress}
         if paste_entry:
             # Additive: a progress panel showing an on-demand paste filters on
@@ -5106,6 +5642,10 @@ class LanRuntime:
             with self._lock:
                 if self._deferred or self._connecting:
                     return True
+                if self._auto_paste_entry:
+                    # An automatic file fetch is in flight: its link loss must
+                    # be noticed on the base cadence, not the idle one.
+                    return True
             if self._favorites_sync_outbound or self._favorites_sync_inbound:
                 return True
             # `get_pending_pairings` settles anything that has just expired; a
@@ -5306,6 +5846,11 @@ class LanRuntime:
                 else:
                     self._publish(name, payload)
         self._probe_lan_online()
+        # An automatic LAN prefetch must not outlive its direct link: the tick
+        # is the backstop that notices a peer that has gone (the heartbeat
+        # invalidation above ran first, and the transfer callbacks catch the
+        # rest), so the offer row is left for a manual retry.
+        self._cancel_auto_fetch_if_lan_lost()
         self._probe_relay_online()
         # Fragmented clipboard frames: ask for the gaps in one that has gone
         # quiet, and forget the ones nobody is going to finish.
@@ -8675,6 +9220,11 @@ class LanRuntime:
 
     def _on_local_sync(self, msg):
         """Broadcast one local message; True only when it actually went out."""
+        # A local copy being broadcast is the user's newest clipboard content:
+        # any automatic LAN fetch still in flight is stale, and the previous
+        # automatic batch it would have replaced is now superseded.
+        self._cancel_auto_fetch()
+        self._mark_auto_cache_superseded()
         if self._stop_event.is_set() or not self.config.sync_enabled:
             return False
         content = msg.content
@@ -9618,11 +10168,17 @@ class LanRuntime:
             # below is the chat one, which is LAN-first with a relay fallback, so
             # every reply this manager sends (a chunk ack, a retransmit request,
             # the completion handshake) can reach a peer that has no LAN link.
+            payload = getattr(msg, "_raw_payload", {}) or {}
+            if via_relay and self._relay_auto_paste_violation(kind, payload, pid):
+                # An automatic LAN prefetch that is now arriving over the relay
+                # has lost its direct link: it is cancelled here instead of
+                # crawling over the broker, and the frame is dropped.
+                return
             allowed = trusted or kind in UNPAIRED_FILE_MSG_TYPES
             if allowed:
                 self.file_transfer.handle_message(
                     kind,
-                    getattr(msg, "_raw_payload", {}),
+                    payload,
                     # The route-aware closure, not the LAN-only one: a transfer that arrived over
                     # the relay has to be able to answer over it.  `via_relay` is deliberately not
                     # part of the choice -- an internet-reachable peer is chunk-acked and
@@ -9665,7 +10221,8 @@ class LanRuntime:
         incoming = SyncMessage(content, msg.msg_id, pid)
         # Which router called decides the route the history row reports, so the
         # relay path's own flag is carried into the one place that stamps it.
-        accepted = self.sync.handle_remote_message_ex(incoming, via_relay=via_relay)["accepted"]
+        outcome = self.sync.handle_remote_message_ex(incoming, via_relay=via_relay)
+        accepted = outcome["accepted"]
         if accepted and msg.msg_id and not self._stop_event.is_set() and not via_relay:
             self.transport.send_to_peer(
                 pid,
@@ -9676,6 +10233,11 @@ class LanRuntime:
             )
         if accepted and via_relay:
             self._maybe_send_relay_ack(msg, pid)
+        if accepted:
+            # A file offer from a paired peer on the direct link is pulled
+            # automatically; any newer clipboard content supersedes the batch
+            # in flight (see _consider_auto_file_fetch).
+            self._consider_auto_file_fetch(pid, content, outcome, via_relay)
 
     def _maybe_send_relay_ack(self, msg, pid):
         """Ack a clipboard or chat frame this side accepted, over the relay.

@@ -243,6 +243,11 @@ _NUMERIC_SETTINGS_TYPES: dict[str, object] = {
     # whatever had been changed.
     "auto_backup_interval_hours": int,
     "auto_backup_keep": int,
+    # Downloaded-file retention (1.4.7): days before ClipSync removes a file it
+    # fetched (0 = never auto-clean) and the GB ceiling on that cache
+    # (0 = no cap).  Integers, bounded by the config schema like the rest.
+    "file_retention_days": int,
+    "file_cache_max_gb": int,
 }
 
 
@@ -808,6 +813,10 @@ class Dispatcher:
                 # leaving it out of this table did not mean "ignore it", it
                 # meant every save from that page was refused whole.
                 "file_open_to_all": (bool, lambda _: True),
+                # 1.4.7: pull a file clipboard over a direct LAN link without
+                # asking, ready for a plain Ctrl+V on this machine.  Internet
+                # (relay) fetches stay on demand; the runtime reads this flag.
+                "clipboard_auto_fetch": (bool, lambda _: True),
                 # Whether other devices may pull this machine's log.  Read at
                 # the moment a request arrives (see `_on_log_request`), so the
                 # switch is live without anything to re-apply.

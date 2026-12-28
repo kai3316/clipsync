@@ -518,6 +518,75 @@ describe("the overview", () => {
     }
   });
 
+  it("reads the counters and the health chip as soon as the window comes back", async () => {
+    // The five-second and two-minute timers only fire on their own cadence, so
+    // a window that came back from being minimized showed old numbers and an old
+    // verdict until the next turn of each clock.  Coming back is a wake.
+    vi.useFakeTimers();
+    vi.mocked(bridge.overview).mockClear();
+    vi.mocked(bridge.diagnosticsReport).mockClear();
+    const view = mountView();
+    try {
+      await flushPromises();
+      expect(bridge.overview).toHaveBeenCalledTimes(1);
+      expect(bridge.diagnosticsReport).toHaveBeenCalledTimes(1);
+      const show = async (hidden: boolean) => {
+        Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        await flushPromises();
+      };
+      // Going away reads nothing, and neither timer runs while hidden.
+      await show(true);
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(bridge.overview).toHaveBeenCalledTimes(1);
+      expect(bridge.diagnosticsReport).toHaveBeenCalledTimes(1);
+      // Back on screen: both reads at once, without waiting out 5 s / 120 s.
+      await show(false);
+      expect(bridge.overview).toHaveBeenCalledTimes(2);
+      expect(bridge.diagnosticsReport).toHaveBeenCalledTimes(2);
+      // Regaining focus (a window uncovered by another) is a wake too.
+      await vi.advanceTimersByTimeAsync(1000);
+      window.dispatchEvent(new Event("focus"));
+      await flushPromises();
+      expect(bridge.overview).toHaveBeenCalledTimes(3);
+      expect(bridge.diagnosticsReport).toHaveBeenCalledTimes(3);
+      // A focus event on a hidden window is not a reason to probe for a
+      // verdict nobody can see.
+      await show(true);
+      window.dispatchEvent(new Event("focus"));
+      await flushPromises();
+      expect(bridge.overview).toHaveBeenCalledTimes(3);
+      expect(bridge.diagnosticsReport).toHaveBeenCalledTimes(3);
+    } finally {
+      view.unmount();
+      Object.defineProperty(document, "hidden", { value: false, configurable: true });
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the newer health verdict when an older report lands after it", async () => {
+    let settleSlow: (report: any) => void = () => {};
+    vi.mocked(bridge.diagnosticsReport)
+      .mockReset()
+      .mockReturnValueOnce(new Promise(resolve => { settleSlow = resolve; }) as any)
+      .mockResolvedValueOnce({ summary: "fail" } as any);
+    const view = mountView();
+    try {
+      await flushPromises();
+      // The first report is held open; a focus wake reads again and answers
+      // 网络异常 first.
+      window.dispatchEvent(new Event("focus"));
+      await flushPromises();
+      expect(view.get(".overview-health").text()).toContain("网络异常");
+      // The old report lands late and must not put the chip back to ok.
+      settleSlow({ summary: "ok" });
+      await flushPromises();
+      expect(view.get(".overview-health").text()).toContain("网络异常");
+    } finally {
+      view.unmount();
+    }
+  });
+
   it("says the page is unavailable rather than pretending it read something", async () => {
     vi.mocked(bridge.overview).mockClear();
     const off = mountView(storeStub(), { enabled: false });

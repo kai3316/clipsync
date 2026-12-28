@@ -38,13 +38,21 @@ from internal.web.api import settings as settings_api
 
 def test_the_file_limit_defaults_are_the_documented_ones():
     cfg = Config()
-    assert cfg.max_file_mb == 2048
+    assert cfg.max_file_mb == 15360
     assert cfg.confirm_large_file_mb == 512
     assert cfg.relay_paste_max_mb == 50
     # 0 is a real value for each, so the schema must say where it stops.
     assert FIELD_RULES["max_file_mb"] == ("int", 0, 65536)
     assert FIELD_RULES["confirm_large_file_mb"] == ("int", 0, 65536)
     assert FIELD_RULES["relay_paste_max_mb"] == ("int", 0, 65536)
+    # The 1.4.7 retention / LAN auto-fetch preferences, defaulted here so the
+    # feature agents can read them before the settings UI catches up.
+    assert cfg.file_retention_days == 7
+    assert cfg.file_cache_max_gb == 40
+    assert cfg.clipboard_auto_fetch is True
+    assert FIELD_RULES["file_retention_days"] == ("int", 0, 3650)
+    assert FIELD_RULES["file_cache_max_gb"] == ("int", 0, 10000)
+    assert FIELD_RULES["clipboard_auto_fetch"] == ("bool",)
 
 
 @pytest.fixture
@@ -90,7 +98,7 @@ def test_settings_api_exposes_and_writes_the_file_limits(monkeypatch):
     cfg = Config()
     data, status = settings_api.get_settings(cfg)
     assert status == 200
-    assert data["settings"]["max_file_mb"] == 2048
+    assert data["settings"]["max_file_mb"] == 15360
     assert data["settings"]["confirm_large_file_mb"] == 512
     assert data["settings"]["relay_paste_max_mb"] == 50
 
@@ -116,9 +124,10 @@ def test_the_protocol_ceiling_is_derived_from_the_chunk_count():
         frame_limit_for(32 * 1024) - 46,  # BINARY_HEADER_SIZE
     )
     assert protocol_max_file_size() == MAX_TOTAL_CHUNKS * smallest_chunk
-    # It is above the old hard-written 2 GiB, which is what lets max_file_mb=0
-    # mean "as large as the protocol carries" rather than "the old number".
-    assert protocol_max_file_size() > 2 * 1024**3
+    # It is above the 15 GiB single-file default, which is what lets
+    # max_file_mb=0 mean "as large as the protocol carries" and still leaves
+    # 15 GiB inside both the size and the chunk-count limit.
+    assert protocol_max_file_size() > 15 * 1024**3
     # A LAN transfer still cuts at this build's own chunk size, so the number of
     # chunks for any accepted file stays inside the receiver's bound.
     assert protocol_max_file_size() // ChatManager.CHUNK_SIZE <= MAX_TOTAL_CHUNKS
@@ -137,7 +146,7 @@ def test_the_effective_ceiling_is_the_policy_inside_the_protocol(tmp_path):
 
 def test_the_chat_attachment_ceiling_is_its_own_constant():
     """The file-transfer policy must not silently move what a chat can carry."""
-    assert CHAT_MAX_FILE_SIZE == 2 * 1024**3
+    assert CHAT_MAX_FILE_SIZE == 15 * 1024**3
 
 
 # ── the manager's two directions ──────────────────────────────────────

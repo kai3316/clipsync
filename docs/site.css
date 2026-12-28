@@ -1501,45 +1501,6 @@ tbody th {
   overflow-wrap: anywhere;
 }
 
-/* The end-of-maintenance notice.  At the top of the landing page on purpose:
-   a visitor should know the project is finished before reading what it does. */
-.maintenance {
-  margin-top: 22px;
-  padding: 14px 18px;
-  border: 1px solid var(--accent-line);
-  border-left: 4px solid var(--accent);
-  border-radius: var(--radius-lg);
-  background: var(--accent-soft);
-  color: var(--ink);
-  font-size: 14px;
-  line-height: 1.65;
-}
-
-.maintenance p {
-  margin: 0;
-}
-
-.maintenance p + p {
-  margin-top: 6px;
-}
-
-.maintenance strong {
-  font-family: var(--font-display);
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.maintenance a {
-  color: var(--accent-deep);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.maintenance code {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-}
-
 @media (max-width: 860px) {
   .download-panel {
     grid-template-columns: 1fr;

@@ -94,7 +94,7 @@ def capture_with_retry(reader, max_rounds: int = 7):
     Readers without a revision probe keep the full 1.4.5 read+compare
     behaviour (and the 40 ms wait for text), with identical results.
 
-    Known behaviour kept in the final 1.4.6 release (audit S7): when an
+    Known behaviour (audit S7): when an
     application writes plain TEXT first and its rich format (e.g. Office's
     HTML/RTF) a moment later, the fast return above can send the TEXT as its
     own frame and the rich format on the next capture, so the peer/ledger may

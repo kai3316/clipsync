@@ -49,11 +49,6 @@
 
 <main class="wrap">
 
-  <aside class="maintenance" role="note">
-    <p><strong>1.4.6 最终版 · 已停止维护（2026-12-21）</strong></p>
-    <p>这是 ClipSync 的最后一个版本，此后不再提供新功能、兼容性更新或安全更新；漏洞报告在 2026-12-21 之后不再承诺响应或修复。现有 1.4.6 安装包、更新清单与源码按现状保留，GitHub Releases 与 R2 镜像均为 best-effort、不承诺长期可用；若 <code>kai3316.dpdns.org</code> / <code>dl.kai3316.dpdns.org</code> 或 R2 失效，请以 <a href="https://github.com/kai3316/clipsync/releases">GitHub Releases</a> 为准。更新清单先查 GitHub、再回退 R2；不会在后台自动安装，安装只在你点击后发生，来自对端设备的更新也只提示、需点「立即安装」。赞助入口仅保留为感谢与历史支持，不再对应持续维护。详见 <a href="https://github.com/kai3316/clipsync/blob/master/docs/FINAL-MAINTENANCE.md">最终维护说明</a>。</p>
-  </aside>
-
   <section class="hero">
     <div>
       <p class="eyebrow">跨设备剪贴板 · Windows / macOS / Linux</p>
@@ -252,7 +247,7 @@
       <article class="feature">
         <span class="feature-n">04</span>
         <h3>文件与文件夹传输</h3>
-        <p>文件和文件夹拖进窗口就能发。文件夹自动打包，接收端粘贴时解压；大文件按需取回，不提前占磁盘。</p>
+        <p>文件和文件夹拖进窗口就能发。文件夹自动打包，接收端粘贴时解压；已配对且同一局域网直连时，复制的最新一批文件会自动取回并写入剪贴板，直接粘贴即可，跨网络时按需取回。</p>
       </article>
       <article class="feature">
         <span class="feature-n">05</span>
@@ -414,7 +409,7 @@
     <p class="download-note" data-download-detect>选择适合你的版本，全部由 Cloudflare 提供下载。</p>
     <div class="download-notes">
       <p><b>macOS</b>：最低 macOS 12（Monterey），Apple 芯片与 Intel 请选对应安装包。应用只做 ad-hoc 签名、未经 Apple 公证，首次启动会被 Gatekeeper 拦截：macOS 15 及更新请到「系统设置 → 隐私与安全性 → 安全性」点「仍要打开」；macOS 12–14 可在 Finder 里右键 →「打开」。若仍提示已损坏，在终端执行 <code class="mono">xattr -dr com.apple.quarantine /Applications/ClipSync.app</code>。首次启动请允许「本地网络」权限。</p>
-      <p><b>Windows</b>：安装包没有 Authenticode 签名，SmartScreen 提示「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」。下载后可执行 <code class="mono">Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code>，与 Release 说明公布的 SHA-256 比对。</p>
+      <p><b>Windows</b>：安装包没有 Authenticode 签名，SmartScreen 提示「Windows 已保护你的电脑」时点「更多信息 → 仍要运行」。下载后可执行 <code class="mono">Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256</code>，与 Release 说明公布的 SHA-256 比对。</p>
       <p><b>Linux</b>：<code class="mono">.deb</code> 依赖 <code class="mono">libayatana-appindicator3-1</code>、<code class="mono">libwebkit2gtk-4.1-0</code>、<code class="mono">libgtk-3-0</code>、<code class="mono">xclip</code>，推荐安装 <code class="mono">wl-clipboard</code>（Wayland 必需；推荐包默认会装，未装请 <code class="mono">sudo apt install wl-clipboard</code>）。AppImage 需按会话自行安装 <code class="mono">xclip</code>（X11）或 <code class="mono">wl-clipboard</code>（Wayland）。ARM64 为尽力构建，缺省时请用 x64 或查看 Releases。</p>
     </div>
   </div>
@@ -463,7 +458,7 @@
       </details>
       <details class="faq-item">
         <summary>Windows 提示「已保护你的电脑」，或者怎么核对安装包？</summary>
-        <p>Windows 安装包没有 Authenticode 代码签名，SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。安装前可在 PowerShell 执行 <code class="mono">Get-FileHash .\ClipSync_1.4.6_x64-setup.exe -Algorithm SHA256</code>（或 <code class="mono">certutil -hashfile ClipSync_1.4.6_x64-setup.exe SHA256</code>），与 Release 说明中的 SHA-256 比对；不一致就不要运行。</p>
+        <p>Windows 安装包没有 Authenticode 代码签名，SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。安装前可在 PowerShell 执行 <code class="mono">Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256</code>（或 <code class="mono">certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256</code>），与 Release 说明中的 SHA-256 比对；不一致就不要运行。</p>
       </details>
       <details class="faq-item">
         <summary>Linux 上剪贴板不工作？</summary>
@@ -481,7 +476,7 @@
   <div class="wrap">
     <p class="eyebrow">感谢支持</p>
     <h2>如果 ClipSync 帮到了你</h2>
-    <p class="lede">项目已停止维护，1.4.6 是最终版。它不卖广告，也不要求注册；赞助入口仅保留为对作者过往工作的感谢与历史支持，不再对应持续维护或后续更新。</p>
+    <p class="lede">它不卖广告，也不要求注册。如果 ClipSync 曾替你省下一点复制粘贴的时间，欢迎自愿赞助，支持项目继续开发与维护。</p>
     <p class="cta"><a class="btn btn-primary" href="sponsor/">了解赞助方式</a></p>
   </div>
 </section>
@@ -496,7 +491,6 @@
     <a href="https://github.com/kai3316/clipsync">GitHub</a>
     <a href="https://github.com/kai3316/clipsync/releases">Releases</a>
     <a href="https://github.com/kai3316/clipsync/blob/master/README.md">README</a>
-    <a href="https://github.com/kai3316/clipsync/blob/master/docs/FINAL-MAINTENANCE.md">维护说明</a>
     <a href="index_en.html">English</a>
   </div>
 </footer>

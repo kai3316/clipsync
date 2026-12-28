@@ -2,7 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { t } from "../i18n";
-import type { AppStatus, ChatMessagesPage, ChatSessionsPage, Device, DeviceCertificate, DeviceProbeResult, DiagnosticAction, DiagnosticsReport, Favorite, FavoritesPage, HistoryPage, HistoryPreview, InternetPairingStatus, MacosPermissions, Overview, QuickPasteChooseResult, QuickPasteSettings, RelayTestResult, Settings, SidecarEvent, TransfersPage, UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult, UpdateOpenFolderResult, UpdateStatusResult } from "./types";
+import type { AppStatus, ChatMessagesPage, ChatSessionsPage, Device, DeviceCertificate, DeviceProbeResult, DiagnosticAction, DiagnosticsReport, Favorite, FavoritesPage, HistoryPage, HistoryPreview, InternetPairingStatus, MacosPermissions, Overview, QuickPasteChooseResult, QuickPasteSettings, RelayTestResult, Settings, SidecarEvent, TransferProgressSettings, TransferProgressSnapshot, TransfersPage, UpdateCheckResult, UpdateDownloadResult, UpdateInstallResult, UpdateOpenFolderResult, UpdateStatusResult } from "./types";
 
 export function inDesktop(): boolean {
   return isTauri();
@@ -569,9 +569,48 @@ export const bridge = {
     if (!inDesktop()) return () => {};
     return listen<SidecarEvent>("sidecar:event", ({ payload }) => handler(payload));
   },
+  // The host's "this is a new opening of the overlay" signal.  An already
+  // focused (for example pinned) window gets no DOM focus event on a second
+  // shortcut press, so this is what distinguishes "opened again" from "the
+  // reader clicked back into the panel they kept".
+  onQuickPasteOpen: async (handler: () => void): Promise<UnlistenFn> => {
+    if (!inDesktop()) return () => {};
+    return listen<Record<string, never>>("quick-paste:open", () => handler());
+  },
+  // The sidecar lifecycle channel the main window already listens to.  The
+  // overlay needs it too: an ordinary sidecar restart does not emit a
+  // `resync`, so `ready` is the reliable signal to re-read its list.
+  onSidecarState: async (
+    handler: (state: {
+      state: string;
+      error?: string;
+      message?: string;
+      retryable?: boolean;
+      attempt?: number;
+    }) => void,
+  ): Promise<UnlistenFn> => {
+    if (!inDesktop()) return () => {};
+    return listen<{
+      state: string;
+      error?: string;
+      message?: string;
+      retryable?: boolean;
+      attempt?: number;
+    }>("sidecar:state", ({ payload }) => handler(payload));
+  },
   restartApp: () => command("restart_app"),
   // Relaunches only the background process; the window and its state survive.
   restartSidecar: () => command("restart_sidecar"),
+  // The always-on-top transfer progress panel's own commands (1.4.7).  A third
+  // window (`transfer-progress`) reads the live transfers it draws, reads the
+  // few settings it shows, and hides itself once nothing is in flight.  The
+  // host authorises each by window label and its capability file grants only
+  // these three; the main window's pages never call them.
+  transferProgressState: () => command<TransferProgressSnapshot>("transfer_progress_state"),
+  transferProgressSettings: () => command<TransferProgressSettings>("transfer_progress_settings"),
+  // `since` is the panel's last observed activity: the host refuses the hide
+  // (hidden: false) when a newer transfer event re-showed the panel meanwhile.
+  transferProgressHide: (since = 0) => command<{ hidden?: boolean }>("transfer_progress_hide", { since }),
   // Moves damaged configuration, identity or history aside — never deletes —
   // and brings the background process back on the repaired directory. The only
   // way out of a data directory the sidecar itself refuses to start on.

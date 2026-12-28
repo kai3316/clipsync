@@ -1634,7 +1634,7 @@ class AIConfigManager:
 
     # ------------------------------------------------------- RPC readouts
     # (The old unbound ``/api/aiconfig/*`` REST surface was removed in the
-    # 1.4.6 final release; these readouts are served through RPC ``ai.*``.)
+    # 1.4.6; these readouts are served through RPC ``ai.*``.)
 
     def get_peer_inventories(self) -> dict:
         """Snapshot of cached peer inventories for RPC ``ai.inventory``."""
