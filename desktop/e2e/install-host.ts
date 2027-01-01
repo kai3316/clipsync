@@ -13,6 +13,9 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
     id: string;
     timestamp: number;
     preview: string;
+    /** The complete clip text; `history.text` returns this when a text card
+     *  asks for more than the stored 200-character preview. */
+    full_text: string;
     content_type: string;
     content_key: string;
     pinned: boolean;
@@ -80,6 +83,30 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
     // 下载 rather than 复制.
     { text: S("季度总结（终版）.docx · 2.4 MB", "Quarterly summary (final).docx · 2.4 MB"), type: "FILE_REMOTE" },
   ];
+  // A clip far longer than the row preview, added only when a test asks for it
+  // (`preview_long_text`): the hover card must read the whole text and become a
+  // scrollable box instead of showing the 200-character stored preview.  Kept
+  // out of the normal cycle so the other page fixtures and screenshots do not
+  // change shape.
+  const LONG_CLIP: { text: string; type: string; key?: string } = {
+    text: S(
+      [
+        "发布检查清单（长文本）",
+        "",
+        ...Array.from({ length: 60 }, (_, index) => `第 ${index + 1} 项：核对 Windows、macOS、Linux 的安装包、更新清单与自动取回说明。`),
+        "",
+        "尾部标记：长文本预览结束",
+      ].join("\n"),
+      [
+        "Release checklist (long text)",
+        "",
+        ...Array.from({ length: 60 }, (_, index) => `Item ${index + 1}: verify the Windows, macOS and Linux installers, update manifest and automatic-fetch notes.`),
+        "",
+        "Tail marker: end of the long preview",
+      ].join("\n"),
+    ),
+    type: "TEXT",
+  };
 
   /** Rows are generated rather than listed so the fixture can be long enough to
    * page and short enough to read.  Anchored to the wall clock rather than to a
@@ -95,8 +122,9 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
     const now = Math.floor(Date.now() / 1000);
     const rows: Row[] = [];
     const count = Number(fixtures.preview_history_count || 47);
+    const clips = fixtures.preview_long_text ? [...CLIPS, LONG_CLIP] : CLIPS;
     for (let i = 0; i < count; i += 1) {
-      const clip = CLIPS[i % CLIPS.length];
+      const clip = clips[i % clips.length];
       // A file that lives on another device necessarily came from one, so those
       // rows take a peer rather than whatever the generic cycle lands on: the
       // cycle would hand some of them 本机, and a row captured on this machine
@@ -106,8 +134,9 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
         id: `h-${i + 1}`,
         timestamp: now - i * 137 - (i % 7) * 900,
         preview: clip.text.length > 160 ? `${clip.text.slice(0, 157)}…` : clip.text,
+        full_text: clip.text,
         content_type: clip.type,
-        content_key: clip.key || `${clip.type}:${CLIPS.indexOf(clip)}`,
+        content_key: clip.key || `${clip.type}:${clips.indexOf(clip)}`,
         pinned: i % 13 === 5,
         source_name: SOURCES[source],
         source_device: SOURCE_IDS[source],
@@ -309,6 +338,14 @@ export function installPreviewHost(fixtures: Record<string, unknown>): void {
   const dynamic: Record<string, (args: Record<string, unknown>) => unknown> = {
     list_history: historyPage,
     quick_paste_list: historyPage,
+    read_history_text: (args: Record<string, unknown>) => {
+      const row = rows.find((item) => item.id === String(args.entryId || ""));
+      return {
+        id: row?.id || String(args.entryId || ""),
+        text: row?.full_text || "",
+        truncated: false,
+      };
+    },
     list_favorites: favoritesPage,
     quick_paste_favorites: favoritesPage,
     get_overview: overview,

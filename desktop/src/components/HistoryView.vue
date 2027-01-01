@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import {
-  Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, ExternalLink, Globe,
+  BookOpenText, Check, ChevronLeft, ChevronRight, ClipboardPaste, Copy, ExternalLink, Globe,
   History, Pin, PinOff, Plug, RefreshCw, Search, SendHorizontal, Smartphone, Star,
   Trash2, X,
 } from "@lucide/vue";
@@ -15,6 +15,8 @@ import { highlightSegments } from "../lib/highlight";
 import { previewLabel, typeLabel } from "../lib/history-label";
 import { SEARCH_DEBOUNCE_MS } from "../lib/search-box";
 import { announce } from "../lib/status";
+import { useDialog } from "../lib/use-dialog";
+import AppDialog from "./AppDialog.vue";
 
 /**
  * The history page: the list, its toolbar, its pager, and the card under a row.
@@ -198,31 +200,23 @@ function kindCount(id: string) {
 function kindUnavailable(id: string) {
   return state.kind !== id && kindCount(id) === 0;
 }
-/** The row whose clip is being read in full, if any.
+/** The row whose hover card is open, if any.
  *
  * The row clamps its preview to three lines — the right size for scanning a
- * list, the wrong size for the one clip the user is looking for. A pasted log or
- * a long article arrives cut off, and the only ways to the rest of it were to
- * copy it somewhere or hand it to the translator. The panel answered this with a
- * card under the cursor; this is the same card, and it differs from the panel's
- * in two deliberate ways:
+ * list, the wrong size for the one clip the user is looking for. A clipped text
+ * row therefore opens a compact summary with a 查看全文 action; the whole clip is
+ * read in the reader dialog (the action, a double click or Space), which is a
+ * large, calm reading surface instead of a small hover box that has to be
+ * scrolled. Pinned cards remain for image and file rows, whose preview is worth
+ * holding still for.
  *
- * - anchored to the row rather than the pointer, because a native window has no
- *   reason to chase the mouse, and scrollable rather than inert, so a clip
- *   taller than the card can still be read to the end (the panel's card was
- *   `pointer-events: none` and flipped itself above the cursor instead);
- * - no longer text only.  For a long time it was, because an image and a file
- *   row have no words to show — their "preview" is the kind's own label and a
- *   file name, both of which the row already says — so the card stayed empty
- *   for exactly the two kinds a glance is worth most for.  What it shows for
- *   those comes from the sidecar (`history.preview`), which is where the
- *   picture is downscaled and the files are stat'd: the window never reads a
- *   file or holds a full-size image, so hovering across a list costs a few
- *   kilobytes a row.
+ * Image and file rows come from the sidecar (`history.preview`), which is where
+ * the picture is downscaled and the files are stat'd: the window never reads a
+ * file or holds a full-size image, so hovering across a list costs a few
+ * kilobytes a row.
  *
- * `aria-hidden` on the card, because what it adds is purely visual: the row's
- * own paragraph carries the whole text preview in the DOM, and a picture is
- * read by looking at it.
+ * The text card carries a real button, so it is not `aria-hidden`; the image
+ * and file cards keep the old visual-only treatment.
  */
 const previewCard = ref<{
   id: string;
@@ -236,16 +230,31 @@ const previewCard = ref<{
   total: number;
 } | null>(null);
 
-/** The row whose card is held open rather than hovered.
+/** The image/file row whose card is held open rather than hovered.
  *
- * A hover card leaves with the pointer, so a long clip — the only kind worth a
- * card — could be read only as long as the hand stayed still.  A double click
- * (or Space on the row under the cursor) pins it: the card stays while the
- * reader scrolls, selects and copies, and Esc or a second double click lets it
- * go.  Pinning is not a second kind of preview, it is the same card with its
- * timer taken off.
+ * A hover card leaves with the pointer.  Double-click (or Space on the row
+ * under the cursor) pins an image or file card so its picture or file list can
+ * be inspected; Esc or a second double click lets it go.  Text cards do not
+ * pin: double-click and Space open the full-text reader instead.
  */
 const previewPinned = ref("");
+
+/** Full-text reader: a roomy dialog with its own scroll area.  The hover card
+ *  is only a summary now; reading, scrolling and selecting long text happen
+ *  here, where the pointer can leave the row without closing the text. */
+const readerItem = ref<HistoryItem | null>(null);
+const readerText = ref("");
+const readerTruncated = ref(false);
+const readerBusy = ref(false);
+const readerCountLabel = computed(() => readerText.value.length.toLocaleString());
+const readerDialog = useDialog(readerItem, () => {
+  readerText.value = "";
+  readerTruncated.value = false;
+  readerBusy.value = false;
+});
+
+/** Whether the hover card is flipped above its row (near the list's bottom). */
+const previewAbove = ref(false);
 
 /** How long the pointer must rest on a row before the sidecar is asked about it.
  *
@@ -401,7 +410,8 @@ function previewable(item: HistoryItem) {
  * An image's "preview" is the label `[Image]` and a file's is a name, so for
  * those the placeholder test says nothing useful — the branch above has already
  * claimed them.  What is left is the case the card was built for: a clip whose
- * text was clamped to three lines and has more of itself to show.
+ * text was clamped to three lines and has more of itself to show.  The card is
+ * the summary; the reader dialog carries the rest.
  */
 function textCard(item: HistoryItem) {
   const text = item.preview && !isPlaceholderPreview(item.preview) ? item.preview : "";
@@ -427,12 +437,42 @@ function textIsClipped(row: Element | null): boolean {
 }
 
 /** The row a gesture is about, when the caller has no event: the keyboard
- *  cursor is the one path that pins without a pointer, and its row says which
- *  one it is. */
+ *  cursor is the one path without a pointer, and its row says which one it is. */
 function rowElementFrom(event?: Event): Element | null {
   const target = event?.currentTarget;
   if (target instanceof Element) return target;
   return document.querySelector(".history-row[aria-current='true']");
+}
+
+/** Open the card above the row when the list has no room for it below.  The
+ *  card is anchored to its row; on the last rows of the page the default
+ *  downward box would be cut off by the scroller, taking the 查看全文 button
+ *  with it.  Measured after render; in a test without layout both spaces are
+ *  zero and the default (below) is kept. */
+async function positionPreview() {
+  await nextTick();
+  const list = historyListEl.value;
+  const card = list?.querySelector<HTMLElement>(".history-preview") ?? null;
+  const row = card?.closest<HTMLElement>(".history-row") ?? null;
+  if (!list || !card || !row) {
+    previewAbove.value = false;
+    return;
+  }
+  const listBox = list.getBoundingClientRect();
+  const rowBox = row.getBoundingClientRect();
+  const below = listBox.bottom - rowBox.bottom;
+  const above = rowBox.top - listBox.top;
+  previewAbove.value = below < card.offsetHeight + 12 && above > below;
+}
+
+/** Close every part of the hover-card state: the card, a pin, an in-flight
+ *  preview read and the now-stale flip decision. */
+function dismissPreview() {
+  previewPinned.value = "";
+  previewCard.value = null;
+  previewWanted = "";
+  previewAbove.value = false;
+  clearTimeout(previewTimer);
 }
 
 function showPreview(item: HistoryItem, event?: Event) {
@@ -442,7 +482,18 @@ function showPreview(item: HistoryItem, event?: Event) {
   if (!previewable(item)) {
     // Only a row that hides part of its text earns a card; a paragraph that
     // already shows in full leaves the space to the rows underneath it.
-    previewCard.value = textIsClipped(rowElementFrom(event)) ? textCard(item) : null;
+    clearTimeout(previewTimer);
+    previewWanted = "";
+    if (!textIsClipped(rowElementFrom(event))) {
+      previewCard.value = null;
+      previewAbove.value = false;
+      return;
+    }
+    // The card is a compact summary; the full text is one button away in the
+    // reader dialog, so this box never needs its own scroll area.
+    previewCard.value = textCard(item);
+    previewAbove.value = false;
+    if (previewCard.value) void positionPreview();
     return;
   }
   // The row's own text is held back rather than shown while the read is in
@@ -454,6 +505,36 @@ function showPreview(item: HistoryItem, event?: Event) {
   const cached = recallPreview(previewKey(item));
   if (cached) { applyPreview(item, cached); return; }
   previewTimer = setTimeout(() => void fetchPreview(item), PREVIEW_DELAY_MS);
+}
+
+/** Read the full clip for the reader dialog.  A list row carries only the
+ *  sidecar's 200-character `text_preview`; `history.text` is the same read the
+ *  translator and merge-push use and returns the whole text (up to 100,000
+ *  characters, flagged when longer).  On failure the hover card stays and the
+ *  window says why through its status line. */
+async function openReader(item: HistoryItem) {
+  if (readerBusy.value) return;
+  readerBusy.value = true;
+  try {
+    const read = await bridge.readHistoryText(item.id);
+    const text = String(read?.text || "");
+    if (!text) {
+      announce(t("这条记录没有可读取的文本"));
+      return;
+    }
+    dismissPreview();
+    readerText.value = text;
+    readerTruncated.value = !!read?.truncated;
+    readerItem.value = item;
+  } catch {
+    announce(t("读取全文失败"));
+  } finally {
+    readerBusy.value = false;
+  }
+}
+
+async function copyReader() {
+  if (readerItem.value) await store.copy(readerItem.value, false);
 }
 
 async function fetchPreview(item: HistoryItem) {
@@ -478,6 +559,7 @@ function applyPreview(item: HistoryItem, card: HistoryPreview) {
   // text is the card after all.
   if (!card.kind) {
     previewCard.value = textCard(item);
+    if (previewCard.value) void positionPreview();
     return;
   }
   previewCard.value = {
@@ -490,6 +572,7 @@ function applyPreview(item: HistoryItem, card: HistoryPreview) {
     files: card.files,
     total: card.total,
   };
+  void positionPreview();
 }
 
 function hidePreview(item: HistoryItem) {
@@ -500,7 +583,10 @@ function hidePreview(item: HistoryItem) {
   // The pinned card is not following a pointer, so leaving the row is not a
   // reason to close it.
   if (previewPinned.value === item.id) return;
-  if (previewCard.value?.id === item.id) previewCard.value = null;
+  if (previewCard.value?.id === item.id) {
+    previewCard.value = null;
+    previewAbove.value = false;
+  }
 }
 
 /** A pin belongs to a row, so it goes when that row does — a page turn, a new
@@ -509,8 +595,7 @@ function hidePreview(item: HistoryItem) {
 watch(() => store.visibleHistory.value.map(item => item.id).join("|"), () => {
   if (!previewPinned.value) return;
   if (store.visibleHistory.value.some(item => item.id === previewPinned.value)) return;
-  previewPinned.value = "";
-  previewCard.value = null;
+  dismissPreview();
 }, { flush: "post" });
 
 /** Hold a row's card open, or let it go.
@@ -520,8 +605,13 @@ watch(() => store.visibleHistory.value.map(item => item.id).join("|"), () => {
  * nothing either: the gesture has to mean one thing.
  */
 function togglePreviewPin(item: HistoryItem, event?: Event) {
-  if (previewPinned.value === item.id) { previewPinned.value = ""; previewCard.value = null; return; }
-  if (!previewable(item) && !(textCard(item) && textIsClipped(rowElementFrom(event)))) return;
+  if (previewPinned.value === item.id) {
+    dismissPreview();
+    return;
+  }
+  // Only image and file cards pin now; a clipped text row's double click and
+  // text-card entry points are the button and a double click (see openReader).
+  if (!previewable(item)) return;
   previewPinned.value = item.id;
   showPreview(item, event);
 }
@@ -788,14 +878,16 @@ function historyRowClick(item: HistoryItem, event: MouseEvent) {
   void store.copy(item, false);
 }
 
-/** The other half of the row's two gestures: a double click pins the card.
- *
- * The row's own controls keep their double clicks — two clicks on the pin
- * button is two pins, not a preview — the same test `historyRowClick` uses.
- */
+/** The row's second gesture: a clipped text row opens the full-text reader; an
+ *  image or file row pins its preview card, as before.  The row's own controls
+ *  keep their double clicks — the same test `historyRowClick` uses. */
 function historyRowPin(item: HistoryItem, event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   if (target?.closest("button, label, input, select, textarea, a, dialog")) return;
+  if (!previewable(item)) {
+    if (textCard(item) && textIsClipped(rowElementFrom(event))) void openReader(item);
+    return;
+  }
   togglePreviewPin(item, event);
 }
 /** Turn a page, then put the reader at the top of the new one.
@@ -841,8 +933,7 @@ function search(term: string) {
 /** Esc pressed with a card held open: true when there was one to let go. */
 function releasePinned(): boolean {
   if (!previewPinned.value) return false;
-  previewPinned.value = "";
-  previewCard.value = null;
+  dismissPreview();
   return true;
 }
 /** Esc pressed inside the box: true when it had something to clear. */
@@ -851,10 +942,12 @@ function clearSearchIfFocused(): boolean {
   clearHistorySearch();
   return true;
 }
-/** Space on the keyboard cursor's row: the keyboard's double click. */
+/** Space on the keyboard cursor's row: the keyboard's double click for an
+ *  image or file preview card.  Text rows open the reader from a double click
+ *  or the card's 查看全文 button; Space is deliberately not a reader shortcut. */
 function pinKbdRow() {
   const row = store.visibleHistory.value[state.kbdIndex];
-  if (row) togglePreviewPin(row);
+  if (row && previewable(row)) togglePreviewPin(row);
 }
 
 /** Leaving the page takes its timers with it.  The two watches above clear their
@@ -971,9 +1064,9 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
          is text and none of it responded: the only way to copy was one of
          six 17px icons at its right edge, next to the bin.  The click
          ignores the checkbox and the action column — those are their own
-         controls and must not also copy — and the double click keeps
-         opening the preview, so the quick path and the careful one do not
-         fight over the same gesture. -->
+         controls and must not also copy — and the double click opens the
+         reader (or pins an image/file card), so the quick path and the careful
+         one do not fight over the same gesture. -->
     <template v-for="group in historyGroups" :key="group.key">
       <!-- The day the rows under it arrived on.  Sticky, because the
            heading is only useful while its rows are still on screen. -->
@@ -1038,20 +1131,34 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
         <button v-if="isWebLink(item)" class="icon-button" :aria-label="t('在浏览器打开')" :title="t('在浏览器打开')" :disabled="historyWritable" @click="openHistoryLink(item)"><ExternalLink :size="17" /></button>
         <button class="icon-button" :aria-label="t('删除记录')" :title="t('删除记录')" :disabled="historyWritable" @click="emit('delete', item)"><Trash2 :size="17" /></button>
       </div>
-      <!-- Non-interactive, so it never blocks the row's own controls or
-           the row below it — the panel's card was `pointer-events: none`
-           for the same reason. -->
-      <!-- `aria-hidden` even when pinned: the row's own text is only
-           clamped by CSS, so a screen reader already has all of it. -->
-      <div v-if="previewCard?.id === item.id" class="history-preview" aria-hidden="true"
-        :class="{ 'history-preview--pinned': previewPinned === item.id }"
+      <!-- The card is a summary, not a reading surface.  A text card carries a
+           real 查看全文 button and is exposed to assistive tech; an image or file
+           card remains a visual preview, hidden from the accessibility tree
+           because the row already says what it is.  The box stops clicks from
+           falling through to the row's copy gesture. -->
+      <div v-if="previewCard?.id === item.id" class="history-preview"
+        :class="{
+          'history-preview--pinned': previewPinned === item.id,
+          'history-preview--text': previewCard.kind === 'text',
+          'history-preview--above': previewAbove,
+        }"
+        :aria-hidden="previewCard.kind === 'text' ? undefined : 'true'"
         @click.stop @dblclick.stop>
         <!-- A pinned card is a thing the reader is reading, so it takes
              its own clicks rather than letting them fall through to the
              row underneath — that row's body copies.  It says how to
              let go, because nothing on screen else does. -->
         <p v-if="previewPinned === item.id" class="history-preview-pin">{{ t("已固定 · Esc 关闭") }}</p>
-        <template v-if="previewCard.text">{{ previewCard.text }}</template>
+        <template v-if="previewCard.kind === 'text'">
+          <p class="history-preview-excerpt">{{ previewCard.text }}</p>
+          <div class="history-preview-actions">
+            <span class="history-preview-hint">{{ t("双击条目查看全文") }}</span>
+            <button type="button" class="history-preview-open" :disabled="readerBusy"
+              :aria-label="t('查看全文')" @click.stop="openReader(item)">
+              <BookOpenText :size="14" aria-hidden="true" />{{ t("查看全文") }}
+            </button>
+          </div>
+        </template>
         <template v-else-if="previewCard.kind !== ''">
           <img v-if="previewCard.image" class="history-preview-image" :src="previewCard.image"
             :alt="t('预览图')" />
@@ -1086,4 +1193,33 @@ defineExpose({ focusSearch, search, releasePinned, clearSearchIfFocused, pinKbdR
     <button class="icon-button" :aria-label="t('上一页')" :title="t('上一页')" :disabled="state.offset === 0 || historyBusy" @click="turnPage(-1)"><ChevronLeft :size="18" /></button>
     <button class="icon-button" :aria-label="t('下一页')" :title="t('下一页')" :disabled="state.offset + state.limit >= state.total || historyBusy" @click="turnPage(1)"><ChevronRight :size="18" /></button>
   </footer>
+  <!-- The full-text reader.  The list row carries only the sidecar's stored
+       200-character preview, so the text is read back over IPC when the reader
+       opens and shown here in a roomy, scrollable column.  The hover card is
+       the summary; this is where reading, selecting and copying long text
+       happens without a pointer having to stay on a row. -->
+  <AppDialog ref="readerDialog" heading-id="history-reader-title" :title="t('剪贴板全文')" reader
+    @close="readerItem = null" @cancel="readerItem = null">
+    <template v-if="readerItem">
+      <div class="history-reader-meta">
+        <span class="badge">{{ typeLabel(readerItem) }}</span>
+        <span v-if="readerItem.pinned" class="badge history-pinned">{{ t("已置顶") }}</span>
+        <span v-if="readerItem.source_app" class="badge" :title="readerItem.source_app">{{ readerItem.source_app }}</span>
+        <span v-if="readerItem.source_name" class="badge" :title="readerItem.source_name">{{ readerItem.source_name }}</span>
+        <span class="history-reader-count">{{ t("共 {count} 个字符", { count: readerCountLabel }) }}</span>
+        <time :datetime="new Date(readerItem.timestamp * 1000).toISOString()">{{ dateTime(readerItem.timestamp) }}</time>
+      </div>
+      <div class="history-reader-body" tabindex="0" autofocus role="region"
+        :aria-label="t('记录全文')">{{ readerText }}</div>
+      <p v-if="readerTruncated" class="history-reader-note">{{ t("内容过长，仅显示前 100,000 个字符") }}</p>
+    </template>
+    <template #actions>
+      <button type="button" class="history-reader-close" @click="readerItem = null">{{ t("关闭") }}</button>
+      <button type="button" class="primary history-reader-copy" :disabled="!readerText" @click="copyReader">
+        <Check v-if="readerItem && state.copiedId === readerItem.id" :size="16" aria-hidden="true" />
+        <Copy v-else :size="16" aria-hidden="true" />
+        {{ readerItem && state.copiedId === readerItem.id ? t("已复制") : t("复制全文") }}
+      </button>
+    </template>
+  </AppDialog>
 </template>

@@ -3302,47 +3302,130 @@ describe("history rendering", () => {
       })]));
     }
   });
-  it("holds a row's card open on a double click, and lets it go on Esc", async () => {
+  it("opens the full-text reader from a clipped row and copies the whole clip", async () => {
     vi.clearAllMocks();
-    vi.mocked(bridge.history).mockResolvedValue({ session_id: "s", seq: 0, offset: 0, total: 2, items: [
-      historyRow({ id: "long-1", preview: "a note long enough to be worth keeping open" }),
-      historyRow({ id: "long-2", preview: "another note" }),
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    const fullText = "一条很长很长的原文\n第二行\n尾部标记";
+    vi.mocked(bridge.history).mockResolvedValue({ session_id: "s", seq: 0, offset: 0, total: 1, items: [
+      historyRow({ id: "long-1", preview: "一条很长很长的原文…", source_app: "Word" }),
     ] });
+    vi.mocked(bridge.readHistoryText).mockResolvedValue({ id: "long-1", text: fullText, truncated: false });
     const app = mountOn("history", document.body);
     try {
       await flushPromises();
-      const rows = app.findAll(".history-row");
-      // jsdom has no layout: declare the first row's paragraph as cut off by the
-      // three-line clamp, which is the condition a text card exists for.
-      const clipped = rows[0].get(".history-content p").element as HTMLElement;
+      const row = app.get(".history-row");
+      const clipped = row.get(".history-content p").element as HTMLElement;
       Object.defineProperty(clipped, "scrollHeight", { configurable: true, value: 96 });
       Object.defineProperty(clipped, "clientHeight", { configurable: true, value: 48 });
-      // The card follows the pointer until it is asked to stay: leaving the row
-      // closes it.
-      await rows[0].trigger("mouseenter");
-      await rows[0].trigger("mouseleave");
-      expect(app.find(".history-preview").exists()).toBe(false);
-
-      // A double click is the "stay" — and the second half of it must not be
-      // read as a copy of the row.
-      await rows[0].trigger("dblclick");
+      await row.trigger("mouseenter");
       const card = app.get(".history-preview");
-      expect(card.attributes("aria-hidden")).toBe("true");
-      expect(card.text()).toContain("a note long enough to be worth keeping open");
-      // It says it is pinned, and how to let go: nothing else on screen does.
+      // The hover card is only the summary: it says there is more and offers the
+      // reader, and it does not read or render the whole clip behind the pointer.
+      expect(card.text()).toContain("一条很长很长的原文…");
+      expect(card.text()).not.toContain("尾部标记");
+      expect(card.find(".history-preview-open").text()).toContain(t("查看全文"));
+      expect(bridge.readHistoryText).not.toHaveBeenCalled();
+
+      await card.get(".history-preview-open").trigger("click");
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.readHistoryText).toHaveBeenCalledExactlyOnceWith("long-1");
+      expect(app.find(".history-preview").exists()).toBe(false);
+      const dialog = app.get('[aria-labelledby="history-reader-title"]');
+      expect(dialog.get(".history-reader-body").text()).toBe(fullText);
+      expect(dialog.get(".history-reader-meta").text()).toContain(t("共 {count} 个字符", {
+        count: fullText.length.toLocaleString(),
+      }));
+      expect(dialog.get(".history-reader-meta").text()).toContain("Word");
+      expect(HTMLDialogElement.prototype.showModal).toHaveBeenCalled();
+
+      await dialog.get(".history-reader-copy").trigger("click");
+      await flushPromises();
+      expect(bridge.copyHistory).toHaveBeenLastCalledWith("long-1");
+      expect(dialog.get(".history-reader-copy").text()).toContain(t("已复制"));
+
+      // Closing via the footer button clears the reading state; the same row's
+      // double click opens it again without going through the hover card.
+      await dialog.get(".history-reader-close").trigger("click");
+      await flushPromises();
+      expect(app.find(".history-reader-body").exists()).toBe(false);
+      await row.trigger("dblclick");
+      await flushPromises();
+      await flushPromises();
+      expect(bridge.readHistoryText).toHaveBeenCalledTimes(2);
+      expect(app.get(".history-reader-body").text()).toBe(fullText);
+      app.unmount();
+    } finally {
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
+    }
+  });
+
+  it("does not open the reader with Space on a clipped keyboard row", async () => {
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.mocked(bridge.history).mockResolvedValue({ session_id: "s", seq: 0, offset: 0, total: 1, items: [
+      historyRow({ id: "space-1", preview: "键盘选中的一条长文本…" }),
+    ] });
+    vi.mocked(bridge.readHistoryText).mockResolvedValue({
+      id: "space-1", text: "空格不该打开的完整原文", truncated: false,
+    });
+    const app = mountOn("history", document.body);
+    try {
+      await flushPromises();
+      const clipped = app.get(".history-content p").element as HTMLElement;
+      Object.defineProperty(clipped, "scrollHeight", { configurable: true, value: 96 });
+      Object.defineProperty(clipped, "clientHeight", { configurable: true, value: 48 });
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+      await flushPromises();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: " " }));
+      await flushPromises();
+      await flushPromises();
+      // The reader is opened by the card button or a double click; Space is not
+      // a reader shortcut for text rows.
+      expect(bridge.readHistoryText).not.toHaveBeenCalled();
+      expect(app.find(".history-reader-body").exists()).toBe(false);
+      expect(app.find(".history-preview").exists()).toBe(false);
+      app.unmount();
+    } finally {
+      vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
+        preview: '<img src=x onerror="window.injected=true">',
+      })]));
+    }
+  });
+
+  it("still pins an image card on a double click and lets it go on Esc", async () => {
+    vi.clearAllMocks();
+    vi.mocked(bridge.history).mockResolvedValue({ session_id: "s", seq: 0, offset: 0, total: 1, items: [
+      historyRow({ id: "img-pin", content_type: "IMAGE_PNG", preview: "[Image]" }),
+    ] });
+    vi.mocked(bridge.previewHistoryEntry).mockResolvedValue({
+      kind: "image", image: "data:image/png;base64,AAAA", width: 1920, height: 1080,
+      files: [], total: 0,
+    });
+    const app = mountOn("history", document.body);
+    try {
+      await flushPromises();
+      vi.useFakeTimers();
+      const row = app.get(".history-row");
+      await row.trigger("mouseenter");
+      await vi.advanceTimersByTimeAsync(200);
+      await flushPromises();
+      await row.trigger("dblclick");
+      const card = app.get(".history-preview");
+      expect(card.classes()).toContain("history-preview--pinned");
       expect(card.text()).toContain(t("已固定 · Esc 关闭"));
-      await rows[0].trigger("mouseleave");
+      await row.trigger("mouseleave");
       expect(app.find(".history-preview").exists()).toBe(true);
-
-      // A pointer crossing another row does not swap the card the reader pinned.
-      await rows[1].trigger("mouseenter");
-      expect(app.get(".history-preview").text()).toContain("a note long enough to be worth keeping open");
-
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
       await flushPromises();
       expect(app.find(".history-preview").exists()).toBe(false);
       app.unmount();
     } finally {
+      vi.useRealTimers();
       vi.mocked(bridge.history).mockResolvedValue(historyPage([historyRow({
         preview: '<img src=x onerror="window.injected=true">',
       })]));

@@ -1227,6 +1227,97 @@ describe("quick paste overlay", () => {
     }
   });
 
+  it("shows and selects the newest row when a refresh lands while the list is at the top", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "a", preview: "A" }),
+      hit({ id: "b", preview: "B" }),
+    ]);
+    try {
+      const list = wrapper.get("#quick-paste-list").element as HTMLElement;
+      const children = Array.from(list.children) as HTMLElement[];
+      children.forEach((element, index) => {
+        Object.defineProperty(element, "offsetTop", { configurable: true, value: index * 40 });
+        Object.defineProperty(element, "offsetHeight", { configurable: true, value: 40 });
+      });
+      list.scrollTop = 0;
+      expect(selectedIndex(wrapper)).toBe(0);
+      // A new clip arrives above; the reader was at the top and expects to see
+      // it, not to be anchored on the old first row below the viewport.
+      vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage([
+        hit({ id: "new", preview: "新到的" }),
+        hit({ id: "a", preview: "A" }),
+        hit({ id: "b", preview: "B" }),
+      ], 3));
+      await emitEvent("history.changed", {});
+      await vi.advanceTimersByTimeAsync(150);
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")).toHaveLength(3);
+      expect(wrapper.findAll(".quick-paste-row")[0].text()).toContain("新到的");
+      expect(selectedIndex(wrapper)).toBe(0);
+      expect(list.scrollTop).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("resets a scrolled list to the newest row on a fresh opening", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "a", preview: "A" }),
+      hit({ id: "b", preview: "B" }),
+    ]);
+    try {
+      const list = wrapper.get("#quick-paste-list").element as HTMLElement;
+      // The cursor stayed on the first row while the reader wheeled down, then
+      // closed the panel.  A fresh opening must show the newest clipboard, not
+      // leave the list where the last session left it.
+      list.scrollTop = 200;
+      expect(selectedIndex(wrapper)).toBe(0);
+      vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage([
+        hit({ id: "fresh", preview: "新打开的内容" }),
+        hit({ id: "a", preview: "A" }),
+        hit({ id: "b", preview: "B" }),
+      ], 3));
+      quickPasteOpenHandler?.();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")[0].text()).toContain("新打开的内容");
+      expect(selectedIndex(wrapper)).toBe(0);
+      expect(list.scrollTop).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("brings the top result into view when a new search starts from a scrolled list", async () => {
+    const wrapper = await mountOverlay([
+      hit({ id: "a", preview: "A" }),
+      hit({ id: "b", preview: "B" }),
+      hit({ id: "c", preview: "C" }),
+    ]);
+    try {
+      const list = wrapper.get("#quick-paste-list").element as HTMLElement;
+      list.scrollTop = 120;
+      // The cursor was already on the first row, so selecting it again does not
+      // fire the watcher that would scroll it into view.
+      expect(selectedIndex(wrapper)).toBe(0);
+      vi.mocked(bridge.quickPasteList).mockResolvedValueOnce(listPage([
+        hit({ id: "r1", preview: "第一条结果" }),
+        hit({ id: "r2", preview: "第二条结果" }),
+      ], 2));
+      await wrapper.get('[aria-label="搜索剪贴板历史"]').setValue("结果");
+      await vi.advanceTimersByTimeAsync(130);
+      await flushPromises();
+      expect(wrapper.findAll(".quick-paste-row")[0].text()).toContain("第一条结果");
+      expect(selectedIndex(wrapper)).toBe(0);
+      expect(list.scrollTop).toBe(0);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it("pastes a favorite correctly after data.changed even before the re-read lands", async () => {
     vi.mocked(bridge.quickPasteFavorites).mockResolvedValue({
       items: [{

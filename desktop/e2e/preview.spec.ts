@@ -1081,6 +1081,97 @@ test("the hover card opens only for a row that hides part of its text", async ({
   expect(failures).toEqual([]);
 });
 
+/** A long clip is summarised on hover and read in full in the reader dialog.
+ *  The hover box never tries to be a reading surface: it shows the opening
+ *  lines with a 查看全文 action, and the dialog gives the whole clip a wide,
+ *  scrollable column that stays put when the pointer leaves the row. */
+test("a long clip opens the full-text reader from its summary card", async ({ page }) => {
+  const failures = await open(page, 1280, 900, { preview_long_text: true });
+  await page.getByRole("button", { name: T("剪贴板历史", "Clipboard History"), exact: true }).click();
+  await expect(page.locator(".history-row").first()).toBeVisible();
+
+  const tail = T("尾部标记：长文本预览结束", "Tail marker: end of the long preview");
+  const longRow = page.locator(".history-row")
+    .filter({ hasText: T("发布检查清单（长文本）", "Release checklist (long text)") }).first();
+  await expect(longRow).toBeVisible();
+  await longRow.hover();
+  const card = page.locator(".history-preview");
+  await expect(card).toHaveCount(1);
+  const openButton = card.getByRole("button", { name: T("查看全文", "Read in full") });
+  await expect(openButton).toBeVisible();
+  await page.screenshot({ path: "test-results/history-summary-card.png" });
+  // The hover card is the summary: it does not render the far end of the clip,
+  // and hovering does not even read the full text from the sidecar.
+  await expect(card).not.toContainText(tail);
+  const readsBefore = await page.evaluate(() =>
+    ((window as any).__PREVIEW_CALLS__ as Array<{ cmd: string }>)
+      .filter((call) => call.cmd === "read_history_text").length);
+  expect(readsBefore, "hovering read the whole clip").toBe(0);
+
+  await openButton.click();
+  const dialog = page.locator('[aria-labelledby="history-reader-title"]');
+  await expect(dialog).toBeVisible();
+  const body = dialog.locator(".history-reader-body");
+  await expect(body).toContainText(tail, { timeout: 3000 });
+  await page.screenshot({ path: "test-results/history-reader-dialog.png" });
+  await expect(dialog.locator(".history-reader-meta")).toContainText(T("共 ", "characters"));
+  await expect(dialog.getByRole("button", { name: T("复制全文", "Copy all text") })).toBeVisible();
+  const readsAfter = await page.evaluate(() =>
+    ((window as any).__PREVIEW_CALLS__ as Array<{ cmd: string }>)
+      .filter((call) => call.cmd === "read_history_text").length);
+  expect(readsAfter, "opening the reader did not read the full text").toBe(1);
+
+  // The reading column scrolls the way a reader expects: a visible scrollbar and
+  // the wheel moves the text, while the heading and actions stay put.
+  const metrics = await body.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      overflowY: style.overflowY,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: el.scrollTop,
+    };
+  });
+  expect(metrics.overflowY, "the reading column is not a scroll container").toBe("auto");
+  expect(
+    metrics.scrollHeight,
+    "the full clip does not overflow the reading column",
+  ).toBeGreaterThan(metrics.clientHeight);
+  await body.hover();
+  await page.mouse.wheel(0, 700);
+  await expect.poll(async () => body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+  // Copying from the reader uses the clip's own copy path and confirms in place.
+  await dialog.getByRole("button", { name: T("复制全文", "Copy all text") }).click();
+  await expect(dialog.getByRole("button", { name: T("已复制", "Copied") })).toBeVisible();
+
+  // The reader has to fit the window's minimum size without clipping its own
+  // actions: the reading column shrinks with the viewport, the dialog does not
+  // grow past it.
+  await page.setViewportSize({ width: 1024, height: 600 });
+  await page.waitForTimeout(250);
+  const dialogBox = await dialog.boundingBox();
+  expect(dialogBox, "the reader is not laid out").not.toBeNull();
+  expect(dialogBox!.y).toBeGreaterThanOrEqual(0);
+  expect(dialogBox!.y + dialogBox!.height).toBeLessThanOrEqual(600);
+  expect(await dialog.evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+  await page.screenshot({ path: "test-results/history-reader-dialog-1024x600.png" });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.waitForTimeout(150);
+
+  // Esc closes the dialog; double-clicking the row opens it again directly,
+  // without needing the hover card first.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await longRow.hover();
+  await longRow.dblclick();
+  await expect(dialog).toBeVisible();
+  await expect(body).toContainText(tail);
+  await dialog.locator(".history-reader-close").click();
+  await expect(dialog).toBeHidden();
+  expect(failures).toEqual([]);
+});
+
 
 /** The overlay's own strip: pin it open, shrink it to the compact shape, and
  *  the compact shape has to fit the window the host resizes it to. */

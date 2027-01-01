@@ -529,14 +529,24 @@ interface SearchOptions {
   preserveLoadedRows?: boolean;
   /** Restore the first visible row and its offset after the read. */
   preserveScroll?: boolean;
+  /** Keep the newest row at the top of the viewport.  Used when the reader is
+   *  already at the top of a newest-first list (or the panel just opened):
+   *  preserving the old first row as a scroll anchor would push the new rows
+   *  above the viewport and make the reader scroll to see the clip they just
+   *  copied. */
+  revealNewest?: boolean;
+  /** Select the newest row even if a different row was selected before (a
+   *  fresh opening starts at the latest clip, not at the last session's row). */
+  selectNewest?: boolean;
   /** On failure leave the current rows/selection alone and show a small retry
    *  notice; only a read with nothing to show replaces the list with an error. */
   keepRowsOnError?: boolean;
 }
 
 /** The first visible row and its pixel offset from the top of the scroller.
- *  Re-reads keep the reader looking at the same clip instead of jumping to the
- *  top just because a new row arrived above it. */
+ *  A re-read while the reader is scrolled into the list keeps them looking at
+ *  the same clip instead of jumping because a new row arrived above it.  At the
+ *  top, the newest row stays in view instead (see `revealNewest`). */
 interface RowAnchor {
   id: string;
   offset: number;
@@ -642,11 +652,16 @@ async function searchNow(options: SearchOptions = {}) {
   clearTimeout(rowClickTimer);
   rowClickTimer = undefined;
   const silent = options.silent === true;
-  const previousSelectedId = options.preserveSelection
+  const revealNewest = options.revealNewest === true;
+  // At the top with the first row selected, follow the new first row.  If the
+  // reader had deliberately moved the cursor to another row (still visible at
+  // the top), keep that row selected -- only the viewport moves to the newest.
+  const selectNewest = options.selectNewest === true || (revealNewest && selected.value === 0);
+  const previousSelectedId = options.preserveSelection && !selectNewest
     ? visibleRows.value[selected.value]?.id
     : undefined;
   const keptPasteError = options.preservePasteError ? pasteError.value : "";
-  const anchor = options.preserveScroll ? captureScrollAnchor() : null;
+  const anchor = options.preserveScroll && !revealNewest ? captureScrollAnchor() : null;
   const wanted = options.preserveLoadedRows ? rows.value.length : 0;
   const mine = ++generation;
   if (!silent) {
@@ -663,13 +678,18 @@ async function searchNow(options: SearchOptions = {}) {
     const result = await fetchCurrentRows(wanted, previousSelectedId);
     if (mine !== generation) return;
     if (result.favoriteMap) favoriteIds = result.favoriteMap;
-    suppressSelectionScroll = !!(options.preserveSelection || options.preserveScroll);
+    suppressSelectionScroll = !!(options.preserveSelection || options.preserveScroll || revealNewest);
     rows.value = result.items;
     nextOffset.value = result.nextOffset;
     hasMore.value = result.hasMore;
     loadRowThumbs(result.items);
     mergeDeviceChoices(result.items);
-    if (previousSelectedId) {
+    if (selectNewest) {
+      // Put the cursor on the newest row even when it was already at index 0:
+      // setting the same value does not fire the watcher, and the list may
+      // still be scrolled down from a previous opening.
+      selected.value = 0;
+    } else if (previousSelectedId) {
       const at = visibleRows.value.findIndex(row => row.id === previousSelectedId);
       selected.value = at >= 0 ? at : 0;
     } else if (!options.preserveSelection) {
@@ -681,6 +701,10 @@ async function searchNow(options: SearchOptions = {}) {
     if (anchor) {
       await nextTick();
       restoreScrollAnchor(anchor);
+    } else if (revealNewest || !options.preserveSelection) {
+      await nextTick();
+      const list = listEl.value;
+      if (list) list.scrollTop = 0;
     }
   } catch (error) {
     if (mine !== generation) return;
@@ -829,7 +853,14 @@ async function runEventRefresh() {
   eventReloadInFlight = true;
   // Reload in place: the search box, filters, sort, loaded pages, highlighted
   // row, scroll position and a paste failure sentence all stay; a background
-  // failure keeps the rows and only adds a retry notice.
+  // failure keeps the rows and only adds a retry notice.  When the reader was at
+  // the top of a newest-first list, the read puts the new first row there and
+  // selects it instead: a scroll anchor on the old first row would leave the
+  // newly copied clip above the viewport.
+  const list = listEl.value;
+  const followNewest = !favoritesMode.value
+    && sort.value === "newest"
+    && (!list || list.scrollTop <= 1);
   try {
     await searchNow({
       preserveSelection: true,
@@ -837,6 +868,7 @@ async function runEventRefresh() {
       silent: true,
       preserveLoadedRows: true,
       preserveScroll: true,
+      revealNewest: followNewest,
       keepRowsOnError: true,
     });
   } finally {
@@ -1331,7 +1363,9 @@ async function resetForOpen() {
   // A pinned panel may have been sitting open across a language/theme change;
   // re-read the host settings for every fresh opening too.
   await reloadOverlaySettings();
-  await searchNow();
+  // A fresh opening always starts at the newest row, even when the previous
+  // opening left the list scrolled down with the cursor already at index 0.
+  await searchNow({ revealNewest: true, selectNewest: true });
   await nextTick();
   searchInput.value?.focus();
 }
@@ -1391,7 +1425,7 @@ async function initialise() {
   if (compact.value) {
     try { await bridge.quickPasteResize(true); } catch { compact.value = false; }
   }
-  await searchNow();
+  await searchNow({ revealNewest: true, selectNewest: true });
   await nextTick();
   searchInput.value?.focus();
   initialised = true;

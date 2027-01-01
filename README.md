@@ -62,15 +62,15 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 下载
 
-到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.7 对应系统的安装包：
+到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.8 对应系统的安装包：
 
 | 系统 | 安装包 |
 |---|---|
-| Windows 10 / 11（64 位） | `ClipSync_1.4.7_x64-setup.exe` |
-| macOS 12+（Apple 芯片） | `ClipSync_1.4.7_aarch64.dmg` |
-| macOS 12+（Intel 芯片） | `ClipSync_1.4.7_x64.dmg` |
-| Linux（x86_64） | `ClipSync_1.4.7_amd64.deb` 或 `.AppImage` |
-| Linux（ARM64，尽力构建） | `ClipSync_1.4.7_arm64.deb` 或 `ClipSync_1.4.7_aarch64.AppImage` |
+| Windows 10 / 11（64 位） | `ClipSync_1.4.8_x64-setup.exe` |
+| macOS 12+（Apple 芯片） | `ClipSync_1.4.8_aarch64.dmg` |
+| macOS 12+（Intel 芯片） | `ClipSync_1.4.8_x64.dmg` |
+| Linux（x86_64） | `ClipSync_1.4.8_amd64.deb` 或 `.AppImage` |
+| Linux（ARM64，尽力构建） | `ClipSync_1.4.8_arm64.deb` 或 `ClipSync_1.4.8_aarch64.AppImage` |
 
 下载安装后打开就能用。**macOS 最低支持 macOS 12（Monterey）**，Apple 芯片与 Intel 对应上表两个安装包。应用只做了 ad-hoc 签名、未使用 Developer ID，也未经 Apple 公证，所以首次启动会被 Gatekeeper 拦下：
 
@@ -82,14 +82,14 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 **Windows** 安装包没有 Authenticode 代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。下载后建议核对 SHA-256，与 Release 说明中公布的值比对（不一致就不要运行）：
 
 ```powershell
-Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ClipSync_1.4.8_x64-setup.exe -Algorithm SHA256
 # 或
-certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256
+certutil -hashfile ClipSync_1.4.8_x64-setup.exe SHA256
 ```
 
 **Linux**：`.deb` 依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.1-0`、`libgtk-3-0`、`xclip`，并推荐（Recommends）安装 `wl-clipboard`（apt 默认会安装）；使用 AppImage 时请自行确保已安装 `xclip`（X11）或 `wl-clipboard`（Wayland）。
 
-也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.7 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.8 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## 第一次使用
 
@@ -106,6 +106,8 @@ certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256
 复制文字、图片、链接或文件，另一台电脑可以直接粘贴。剪贴板历史可以搜索、按类型筛选，也可以固定、收藏或删除。两台电脑来回复制不会重复同步。
 
 按 `Ctrl+Shift+V` 打开**粘贴面板**：输入即搜，↑↓ 选择，回车直接粘到当前应用，`Shift+Enter` 只粘纯文本，`Esc` 关闭。全局快捷键默认开启；如果还想「按一个键直接粘贴最近第 N 条」，在 设置 → 全局快捷键 里给 `paste_1…9` 绑定按键即可（默认不占用 Ctrl+数字，避免和浏览器、编辑器的标签切换冲突）。只想复制不想粘贴，可以在 设置 → 粘贴与录制 里关掉「自动粘贴」。
+
+历史页里被截断的长文本，悬停可先看一段摘要；双击该行或点「查看全文」会打开独立的大阅读弹窗，正文独立滚动并带明显滚动条，可以选中复制，也可以一键复制全文；按 `Esc` 关闭。单击该行复制，以及图片、文件卡片的预览方式保持不变。
 
 设置 → 粘贴与录制 还可以：密码管理器（1Password、Bitwarden 等）标记为「不记录」的内容不采集、不同步；按来源应用排除（支持包含匹配）；跳过启动前已存在的内容；限制单条非文件内容大小（默认 8 MB）。历史支持导入、导出 JSON/CSV/Markdown。
 
@@ -228,7 +230,7 @@ ClipSync 自己下载到接收目录的文件默认保留 7 天，缓存总量�
 
 <details>
 <summary>Windows 提示「已保护你的电脑」，或者怎么核对安装包？</summary>
-<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.7_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.7_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
+<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.8_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.8_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
 </details>
 
 <details>
@@ -238,7 +240,7 @@ ClipSync 自己下载到接收目录的文件默认保留 7 天，缓存总量�
 
 ## 反馈与支持
 
-- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.7 安装包和更新清单（权威下载源）
+- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.8 安装包和更新清单（权威下载源）
 - [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈与漏洞报告
 - [官网](https://kai3316.dpdns.org/)：功能介绍和界面截图（域名若失效请以 GitHub 为准）
 - [下载](https://kai3316.dpdns.org/#download)：Windows / macOS / Linux 安装包（Cloudflare R2 镜像）

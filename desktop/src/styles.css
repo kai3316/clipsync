@@ -402,9 +402,22 @@ header p { margin-top: 7px; font-size: 12px; }
    the hovered row, so the pointer can move onto it and read to the end, and it
    closes the moment the pointer reaches another row. */
 .history-preview { position: absolute; z-index: 6; left: 36px; top: calc(100% - 8px); max-width: min(620px, calc(100vw - 96px)); max-height: 42vh; overflow: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--raised); box-shadow: var(--shadow); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+/* A row near the end of the scroller opens its card above instead of letting
+   the scroller cut the card — and the 查看全文 button — off.  The flip is
+   measured when the card is drawn (see `positionPreview`). */
+.history-preview--above { top: auto; bottom: calc(100% - 8px); }
 /* A pinned card is read, not glanced at: it takes its own clicks (so the row
    under it does not copy), it is taller, and it says how to let go. */
 .history-preview--pinned { pointer-events: auto; max-height: 56vh; box-shadow: var(--shadow-pop); border-color: var(--accent-line); }
+/* A text card is a compact summary with one real action.  The full clip is
+   read in the reader dialog, so this box deliberately does not scroll: eight
+   clamped lines and the 查看全文 button are always in view. */
+.history-preview--text { min-width: min(340px, calc(100vw - 96px)); max-width: min(560px, calc(100vw - 96px)); max-height: none; overflow: hidden; }
+.history-preview-excerpt { margin: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 8; overflow: hidden; }
+.history-preview-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); user-select: none; }
+.history-preview-hint { color: var(--muted); font-size: 11px; line-height: 1.4; }
+button.history-preview-open { flex: 0 0 auto; gap: 5px; min-height: 28px; padding: 0 11px; border: 1px solid var(--accent-line); border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 12px; font-weight: 600; white-space: nowrap; }
+button.history-preview-open:hover:not(:disabled) { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); }
 .history-preview-pin { position: sticky; top: -12px; margin: -12px -14px 8px; padding: 6px 14px; border-bottom: 1px solid var(--accent-line); background: var(--accent-soft); color: var(--accent-text); font-size: 11px; }
 /* The three things a card can hold besides words.  The picture is capped by
    the card's own width and never upscaled past it: a card shown larger than the
@@ -944,6 +957,30 @@ button.primary { background: var(--accent-solid); color: var(--on-accent); }
    the wide dialogs had been drawn at 420px all along.  Measured, not inferred:
    the palette's own dialog came out 420 wide with the class on it. */
 .modal.modal--wide { width: min(560px, calc(100% - 36px)); }
+/* The full-text reader: wider and calmer again than the wide dialogs, with a
+   reading column that scrolls on its own.  The dialog itself does not scroll:
+   the heading, metadata and action row stay put while the clip moves, and the
+   page's own thin scrollbar sits on the reading column where the eye expects
+   it. */
+.modal.modal--reader { width: min(820px, calc(100% - 48px)); max-height: calc(100vh - 40px); padding: 22px 24px 20px; overflow: hidden; border-radius: 10px; box-shadow: var(--shadow-pop); }
+.modal.modal--reader h2 { margin: 0; font-size: 18px; letter-spacing: .01em; }
+.modal.modal--reader .modal-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); align-items: center; }
+.history-reader-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 14px; color: var(--muted); font-size: 12px; }
+.history-reader-meta time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.history-reader-count { color: var(--muted); white-space: nowrap; }
+.history-reader-body { box-sizing: border-box; min-height: 140px; max-height: min(58vh, 620px); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 18px 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: inherit; font-size: 14px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text; }
+.history-reader-body:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The reading column is the one place a scrollbar is a feature rather than
+   chrome, so its thumb is the stronger muted colour instead of the quiet line
+   colour used by the window's other scrollers. */
+.history-reader-body::-webkit-scrollbar { width: 13px; }
+.history-reader-body::-webkit-scrollbar-thumb { background: var(--muted); border: 3px solid transparent; background-clip: content-box; border-radius: 999px; }
+.history-reader-body::-webkit-scrollbar-thumb:hover { background: var(--accent); background-clip: content-box; }
+.modal.modal--reader .history-reader-note { margin: 10px 2px 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+button.history-reader-copy { min-width: 112px; justify-content: center; border-color: var(--accent-solid); }
+button.history-reader-copy.primary:hover:not(:disabled) { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent); filter: brightness(1.06); }
+button.history-reader-copy.primary:active:not(:disabled) { filter: brightness(.96); }
+button.history-reader-close { min-width: 72px; justify-content: center; }
 .modal::backdrop { background: #0006; }
 .modal h2 { padding-right: 35px; }
 .modal p { margin: 16px 0 24px; line-height: 1.7; }

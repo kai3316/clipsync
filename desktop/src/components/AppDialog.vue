@@ -48,12 +48,15 @@ const props = withDefaults(
     title: string;
     /** The wider variant, for dialogs holding a list or a code block. */
     wide?: boolean;
+    /** The full-text reader: wider again than `wide`, with its own tall scroll
+     *  area and a calmer reading column. */
+    reader?: boolean;
     /** False for a dialog whose two buttons are the answer. */
     closable?: boolean;
     /** Esc is refused: the reader must choose one of the buttons. */
     preventCancel?: boolean;
   }>(),
-  { wide: false, closable: true, preventCancel: false },
+  { wide: false, reader: false, closable: true, preventCancel: false },
 );
 
 const emit = defineEmits<{ close: []; cancel: [] }>();
@@ -85,7 +88,7 @@ defineExpose({ showModal, close });
 <template>
   <dialog
     ref="dialog"
-    :class="['modal', { 'modal--wide': wide }]"
+    :class="['modal', { 'modal--wide': wide, 'modal--reader': reader }]"
     :aria-labelledby="headingId"
     @close="emit('close')"
     @cancel="onCancel"

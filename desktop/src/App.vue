@@ -4446,7 +4446,9 @@ function onShortcut(event: KeyboardEvent) {
       void nextTick(scrollKbdIntoView);
       return;
     }
-    // Space is the keyboard's double click: the same card, held open.
+    // Space is the keyboard's double click for an image or file preview card.
+    // Text rows do not bind Space: their reader opens from a double click or
+    // the 查看全文 button.
     if (event.key === " " && state.kbdIndex >= 0) {
       const onAControl = !!(event.target as HTMLElement | null)?.closest?.('button, a, select, [role="button"]');
       if (!onAControl && store.visibleHistory.value[state.kbdIndex]) {
