@@ -26,13 +26,24 @@ import { t } from "../i18n";
  *  second over a local pipe rather than a busy loop. */
 export const PASTE_POLL_MS = 400;
 
-/** How long a fetch may go without a terminal event before the window gives up.
+/** How long a fetch may go without progress or a terminal event before the
+ * window gives up.
  *
- * The sidecar's own stall timer ends a quiet fetch at 240 s and publishes
- * `clip_files.paste_failed`; this is the window's last line of defence for a
- * stream that stopped delivering events altogether, and sits just past it so
- * the sidecar's reason (which is better) normally wins. */
+ * This is an idle watchdog, not a total-time cap: progress, stage changes and
+ * a paused transfer all restart it, so a 13 GiB fetch that keeps moving is
+ * never cut off by the UI.  The sidecar's own stall timer publishes the better
+ * `clip_files.paste_failed` reason first; this sits just past it as the last
+ * line of defence for a stream that stopped delivering events altogether. */
 export const PASTE_FETCH_TIMEOUT_MS = 250_000;
+
+/** How long unpacking a received folder may take after the bytes landed.
+ *
+ * The transfer rows are finished by then and there is no chunk progress to
+ * observe; the sidecar emits `extracting` once and then only `paste_ready` or
+ * `paste_failed`.  A large archive can legitimately unpack for many minutes, so
+ * this phase gets a much longer, separate window rather than the transfer idle
+ * watchdog. */
+export const PASTE_EXTRACT_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** Whether a history row is a file that lives on another device.
  *
@@ -260,6 +271,11 @@ export function watchPasteFetch(entryId: string): PasteFetchWatch {
   let timer: ReturnType<typeof setInterval> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let polling = false;
+  /** Signature of the last transfer-list progress reading. */
+  let lastProgressKey = "";
+  /** Set by the sidecar's `extracting` stage: the transfer is complete and the
+   *  remaining wait is unpacking, not network progress. */
+  let extracting = false;
   /** Transfer rows already seen carrying `paste_entry === entryId`, by id.  A
    *  row loses that tag the moment the fetch ends, so the ids are remembered
    *  here to read its terminal state on a later poll. */
@@ -304,11 +320,23 @@ export function watchPasteFetch(entryId: string): PasteFetchWatch {
     stop();
     handlers.onFailed(reason);
   };
+  /** Re-arm the idle watchdog.  Every observation of real movement calls this;
+   *  a fetch that is merely slow is not a fetch that has gone silent. */
+  const armTimeout = () => {
+    if (timeout) clearTimeout(timeout);
+    if (stopped) return;
+    timeout = setTimeout(() => {
+      timeout = undefined;
+      if (!stopped) settleFailed("timeout");
+    }, extracting ? PASTE_EXTRACT_TIMEOUT_MS : PASTE_FETCH_TIMEOUT_MS);
+  };
   /** One event, with `handlers` known to be attached. */
   const dispatch = (event: SidecarEvent) => {
     if (stopped) return;
     const stage = pasteStageEvent(event);
     if (stage && stage.entryId === entryId && stage.stage === "extracting") {
+      extracting = true;
+      armTimeout();
       handlers?.onStage?.("extracting");
       return;
     }
@@ -325,7 +353,10 @@ export function watchPasteFetch(entryId: string): PasteFetchWatch {
       const data = event.data as Record<string, unknown> | undefined;
       if (String(data?.paste_entry || "") !== entryId) return;
       const fraction = Number(data?.progress);
-      if (Number.isFinite(fraction)) eventFraction = Math.min(1, Math.max(0, fraction));
+      if (Number.isFinite(fraction)) {
+        eventFraction = Math.min(1, Math.max(0, fraction));
+        armTimeout();
+      }
     }
   };
   const onEvent = (event: SidecarEvent) => {
@@ -357,6 +388,14 @@ export function watchPasteFetch(entryId: string): PasteFetchWatch {
       }
       progress = pasteProgressFrom(page, entryId);
       if (progress) {
+        const paused = rows.some(
+          (row) => row.paste_entry === entryId && row.status === "paused",
+        );
+        const key = `${progress.files}|${progress.filename}|${progress.progress}|${progress.speed}`;
+        if (key !== lastProgressKey || paused) {
+          lastProgressKey = key;
+          armTimeout();
+        }
         eventFraction = null;
         handlers?.onProgress(progress);
       }
@@ -418,10 +457,7 @@ export function watchPasteFetch(entryId: string): PasteFetchWatch {
       if (!stopped) {
         void poll();
         timer = setInterval(() => { void poll(); }, PASTE_POLL_MS);
-        timeout = setTimeout(() => {
-          timeout = undefined;
-          if (!stopped) settleFailed("timeout");
-        }, PASTE_FETCH_TIMEOUT_MS);
+        armTimeout();
       }
       return {
         stop,

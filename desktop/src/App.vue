@@ -1277,11 +1277,6 @@ let pasteFetchRun: PasteFetchRun | undefined;
 /** A prepare that has not answered yet.  The watch for it is already listening
  *  (see `startPasteFetch`), so a second paste must not start a second fetch. */
 let pasteFetchStarting = false;
-/** How long a headless paste shortcut waits before giving up.  The sidecar has
- *  its own stall timer for a fetch nobody is watching; this is the window's
- *  promise to answer the key press eventually even if that never arrives. */
-const PASTE_HOTKEY_TIMEOUT_MS = 5 * 60 * 1000;
-
 /** Copy-and-paste, or fetch-and-paste for a file that still lives elsewhere.
  *
  * The row menu's one action that ends outside the window.  For a local clip the
@@ -1472,7 +1467,6 @@ async function pasteRemoteFileFromHotkey(item: HistoryItem) {
     const finish = (say: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timeout);
       run?.stop();
       run = undefined;
       store.toast("ui.hotkey", say);
@@ -1480,21 +1474,12 @@ async function pasteRemoteFileFromHotkey(item: HistoryItem) {
     };
     let run: PasteFetchRun | undefined;
     let settledRun = false;
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      void run?.cancel();
-      run = undefined;
-      store.toast("ui.hotkey", t("取回文件超时，请到粘贴面板重试"));
-      resolve();
-    }, PASTE_HOTKEY_TIMEOUT_MS);
     const started = watch.follow({
       onProgress: () => { /* nothing to draw: the key was pressed in another app */ },
       onReady: (paths) => {
         settledRun = true;
         if (settled) return;
         settled = true;
-        clearTimeout(timeout);
         run = undefined;
         const count = paths.length;
         void (async () => {

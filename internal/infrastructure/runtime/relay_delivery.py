@@ -66,6 +66,7 @@ class RelayDelivery:
         *,
         clock=time.time,
         ack_window=ACK_WINDOW,
+        relay_rate=0.0,
         ledger_max=LEDGER_MAX,
         max_retries=MAX_RETRIES,
         available=None,
@@ -83,6 +84,11 @@ class RelayDelivery:
         self._notify = notify
         self._clock = clock
         self.ack_window = ack_window
+        try:
+            rate = float(relay_rate)
+        except (TypeError, ValueError, OverflowError):
+            rate = 0.0
+        self.relay_rate = rate if rate > 0.0 and rate != float("inf") else 0.0
         self.ledger_max = ledger_max
         self.max_retries = max_retries
         self._available = available or (lambda _peer_id: True)
@@ -149,6 +155,26 @@ class RelayDelivery:
         if self._lan_connected is not None:
             self._register_atexit()
 
+    def _ack_deadline(self, frame, now):
+        """When an unacked send should be read as lost.
+
+        A fragmented clipboard frame is acknowledged only after the receiver
+        reassembles the whole frame, while ordinary text is acked in one frame.
+        Give a wire-sized frame the time its configured relay pace needs plus a
+        margin for reassembly and the round trip; a tiny frame keeps the
+        historical window.  The rate is the configured ceiling -- a broker that
+        is slower than configured can still time out, which the retry queue is
+        there to recover from.
+        """
+        window = float(self.ack_window)
+        # Ordinary text/URL clips are one frame and ack in well under the base
+        # window.  Only a frame large enough to be cut for the broker needs the
+        # paced allowance.
+        if self.relay_rate > 0.0 and frame and len(frame) > 16 * 1024:
+            paced = len(frame) / self.relay_rate + window * 2.0
+            window = max(window, paced)
+        return now + window
+
     def note_sent(
         self,
         peer_id,
@@ -191,7 +217,7 @@ class RelayDelivery:
                 content_hash,
                 now,
                 "sent" if persisted else "failed",
-                now + self.ack_window if persisted else None,
+                self._ack_deadline(frame, now) if persisted else None,
                 preview,
                 kind,
                 session_id,
@@ -664,7 +690,7 @@ class RelayDelivery:
                 self._emit(peer_id, msg_id, status, content_hash, kind, session_id)
                 return status
             entry["status"] = "sent"
-            entry["deadline"] = now + self.ack_window
+            entry["deadline"] = self._ack_deadline(frame, now)
             if deferred_record is not None:
                 self._arm_deferred_timer_locked(peer_id, msg_id, deferred_record)
         with self._lock:
@@ -684,7 +710,7 @@ class RelayDelivery:
                     status = "failed"
                 elif ok:
                     entry["status"] = "sent"
-                    entry["deadline"] = self._clock() + self.ack_window
+                    entry["deadline"] = self._ack_deadline(frame, self._clock())
                     status = "sent"
                 elif in_deferred:
                     # The publish failed before the grace timer wrote the row:

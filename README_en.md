@@ -62,15 +62,15 @@ The first time two devices connect, both show the same 8-digit number. Check tha
 
 ## Download
 
-Get the 1.4.9 installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest):
+Get the 1.4.10 installer for your system from [Releases](https://github.com/kai3316/clipsync/releases/latest):
 
 | System | Installer |
 |---|---|
-| Windows 10 / 11 (64-bit) | `ClipSync_1.4.9_x64-setup.exe` |
-| macOS 12+ (Apple silicon) | `ClipSync_1.4.9_aarch64.dmg` |
-| macOS 12+ (Intel) | `ClipSync_1.4.9_x64.dmg` |
-| Linux (x86_64) | `ClipSync_1.4.9_amd64.deb` or `.AppImage` |
-| Linux (ARM64, best-effort build) | `ClipSync_1.4.9_arm64.deb` or `ClipSync_1.4.9_aarch64.AppImage` |
+| Windows 10 / 11 (64-bit) | `ClipSync_1.4.10_x64-setup.exe` |
+| macOS 12+ (Apple silicon) | `ClipSync_1.4.10_aarch64.dmg` |
+| macOS 12+ (Intel) | `ClipSync_1.4.10_x64.dmg` |
+| Linux (x86_64) | `ClipSync_1.4.10_amd64.deb` or `.AppImage` |
+| Linux (ARM64, best-effort build) | `ClipSync_1.4.10_arm64.deb` or `ClipSync_1.4.10_aarch64.AppImage` |
 
 Download, install and open. **macOS 12 (Monterey) or later is required**; use the Apple silicon or Intel DMG above for your Mac. The app is only ad-hoc signed, uses no Developer ID and is not notarized by Apple, so Gatekeeper blocks the first launch:
 
@@ -82,14 +82,14 @@ Download, install and open. **macOS 12 (Monterey) or later is required**; use th
 **Windows**: the installer has no Authenticode signature, so SmartScreen may say "Windows protected your PC": click More info → Run anyway. After downloading, check the SHA-256 against the value published in the release notes (do not run it if they differ):
 
 ```powershell
-Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ClipSync_1.4.10_x64-setup.exe -Algorithm SHA256
 # or
-certutil -hashfile ClipSync_1.4.9_x64-setup.exe SHA256
+certutil -hashfile ClipSync_1.4.10_x64-setup.exe SHA256
 ```
 
 **Linux**: the `.deb` depends on `libayatana-appindicator3-1`, `libwebkit2gtk-4.1-0`, `libgtk-3-0` and `xclip`, and recommends `wl-clipboard` (apt installs Recommends by default). With the AppImage, make sure `xclip` (X11) or `wl-clipboard` (Wayland) is installed yourself.
 
-A Cloudflare R2 mirror is also available (the same 1.4.9 bytes as GitHub Releases, checked before publication; use Releases if the mirror is unavailable): [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+A Cloudflare R2 mirror is also available (the same 1.4.10 bytes as GitHub Releases, checked before publication; use Releases if the mirror is unavailable): [Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple silicon](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## First time
 
@@ -230,7 +230,7 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 <details>
 <summary>Windows says "Windows protected your PC" — or how do I check the installer?</summary>
-<p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code>Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256</code> (or <code>certutil -hashfile ClipSync_1.4.9_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
+<p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code>Get-FileHash .\ClipSync_1.4.10_x64-setup.exe -Algorithm SHA256</code> (or <code>certutil -hashfile ClipSync_1.4.10_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
 </details>
 
 <details>
@@ -240,7 +240,7 @@ ClipSync checks for updates in Settings → Software update (it queries GitHub R
 
 ## Links
 
-- [Releases](https://github.com/kai3316/clipsync/releases): the 1.4.9 installers and update manifest (authoritative download source)
+- [Releases](https://github.com/kai3316/clipsync/releases): the 1.4.10 installers and update manifest (authoritative download source)
 - [Issues](https://github.com/kai3316/clipsync/issues): bug reports and security reports
 - [Website](https://kai3316.dpdns.org/index_en.html): screenshots and a fuller introduction (fall back to GitHub if the domain stops working)
 - [Downloads](https://kai3316.dpdns.org/index_en.html#download): Windows / macOS / Linux installers (Cloudflare R2 mirror)

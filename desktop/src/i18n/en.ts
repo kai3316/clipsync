@@ -2260,8 +2260,6 @@ export const EN: Record<string, string> = {
   "已取回 {count} 个文件，已复制到剪贴板|other": "Fetched {count} files and copied them to the clipboard",
   "已取回 {count} 个文件，已复制到剪贴板": "Fetched {count} files and copied them to the clipboard",
   "等待传输超时，请重试": "Timed out waiting for the transfer. Try again.",
-  "取回文件超时，请到粘贴面板重试":
-    "Fetching the file timed out. Retry it from the paste panel.",
   "文件超过当前大小上限，可在设置里调大":
     "The file is over the current size limit; raise it in Settings",
   "经互联网中继取回的文件超过上限":

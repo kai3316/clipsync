@@ -411,7 +411,7 @@
     <p class="download-note" data-download-detect>Pick the build that fits your machine. All downloads are hosted by Cloudflare.</p>
     <div class="download-notes">
       <p><b>macOS</b>: macOS 12 (Monterey) or later; pick the Apple silicon or Intel build. The app is only ad-hoc signed and not notarized by Apple, so Gatekeeper blocks the first launch: on macOS 15 and later use System Settings → Privacy &amp; Security → Security → "Open Anyway"; on macOS 12–14 right-click → Open in Finder. If it still says damaged, run <code class="mono">xattr -dr com.apple.quarantine /Applications/ClipSync.app</code>. Allow Local Network access on first launch.</p>
-      <p><b>Windows</b>: the installer has no Authenticode signature. When SmartScreen says "Windows protected your PC", click More info → Run anyway. After downloading, run <code class="mono">Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256</code> and compare it with the digest in the release notes.</p>
+      <p><b>Windows</b>: the installer has no Authenticode signature. When SmartScreen says "Windows protected your PC", click More info → Run anyway. After downloading, run <code class="mono">Get-FileHash .\ClipSync_1.4.10_x64-setup.exe -Algorithm SHA256</code> and compare it with the digest in the release notes.</p>
       <p><b>Linux</b>: the <code class="mono">.deb</code> depends on <code class="mono">libayatana-appindicator3-1</code>, <code class="mono">libwebkit2gtk-4.1-0</code>, <code class="mono">libgtk-3-0</code> and <code class="mono">xclip</code>, and recommends <code class="mono">wl-clipboard</code> (needed on Wayland; apt installs Recommends by default, otherwise run <code class="mono">sudo apt install wl-clipboard</code>). The AppImage installs neither, so add <code class="mono">xclip</code> (X11) or <code class="mono">wl-clipboard</code> (Wayland) yourself. Linux ARM64 is best-effort; if it is missing, use x64 or check Releases.</p>
     </div>
   </div>
@@ -460,7 +460,7 @@
       </details>
       <details class="faq-item">
         <summary>Windows says "Windows protected your PC" — or how do I check the installer?</summary>
-        <p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code class="mono">Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256</code> (or <code class="mono">certutil -hashfile ClipSync_1.4.9_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
+        <p>The Windows installer has no Authenticode signature, which is why SmartScreen shows "Windows protected your PC": click More info → Run anyway. Before running it, check the SHA-256 in PowerShell with <code class="mono">Get-FileHash .\ClipSync_1.4.10_x64-setup.exe -Algorithm SHA256</code> (or <code class="mono">certutil -hashfile ClipSync_1.4.10_x64-setup.exe SHA256</code>) and compare it with the value in the release notes; do not run the file if they differ.</p>
       </details>
       <details class="faq-item">
         <summary>Clipboard does not work on Linux?</summary>

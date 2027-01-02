@@ -3,7 +3,7 @@ import { bridge } from "../src/api/bridge";
 import type { SidecarEvent, TransfersPage } from "../src/api/types";
 import {
   errorCode, errorMessage, followPasteFetch, isPasteConfirmRequired, isRemoteFileRow,
-  PASTE_FETCH_TIMEOUT_MS, PASTE_POLL_MS, pasteFailureText, pastePrepareErrorText,
+  PASTE_EXTRACT_TIMEOUT_MS, PASTE_FETCH_TIMEOUT_MS, PASTE_POLL_MS, pasteFailureText, pastePrepareErrorText,
   pasteProgressFrom, pasteReadyEntry, pasteReadyPaths, watchPasteFetch,
 } from "../src/lib/paste-transfer";
 import { setLocale } from "../src/i18n";
@@ -278,6 +278,69 @@ describe("following a paste fetch", () => {
       expect(onFailed).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1000);
       expect(onFailed).toHaveBeenCalledExactlyOnceWith("timeout");
+    } finally { run.stop(); }
+  });
+
+  it("restarts the idle timeout while the transfer is still progressing", async () => {
+    // The old cap was 250 s from the first follow, so a 13 GiB fetch was cut
+    // off while it was still moving.  A changed reading is progress, not
+    // silence; only a fetch that truly stops moving should time out.
+    const onFailed = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady: vi.fn(), onFailed });
+    try {
+      await settle();
+      vi.advanceTimersByTime(PASTE_FETCH_TIMEOUT_MS - 10_000);
+      await settle();
+      vi.mocked(bridge.transfers).mockResolvedValue(page([transfer({ progress: 40, speed: 2_000 })]));
+      vi.advanceTimersByTime(PASTE_POLL_MS);
+      await settle();
+      // Past the original 250 s deadline, but within 250 s of the new reading.
+      vi.advanceTimersByTime(20_000);
+      await settle();
+      expect(onFailed).not.toHaveBeenCalled();
+      // Then the readings stop changing: the idle watchdog still has a bound.
+      vi.advanceTimersByTime(PASTE_FETCH_TIMEOUT_MS);
+      await settle();
+      expect(onFailed).toHaveBeenCalledExactlyOnceWith("timeout");
+    } finally { run.stop(); }
+  });
+
+  it("does not time out a paused fetch like a silent one", async () => {
+    // Pause is deliberate.  Its transfer row keeps saying paused while no
+    // chunks move, and the UI must wait for the sidecar's own bounded outcome.
+    vi.mocked(bridge.transfers).mockResolvedValue(
+      page([transfer({ progress: 40, status: "paused" })]),
+    );
+    const onFailed = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady: vi.fn(), onFailed });
+    try {
+      await settle();
+      // Advance in chunks smaller than the idle window so the 400 ms poll can
+      // actually settle its promise between chunks, as it does with real time.
+      for (let i = 0; i < 3; i += 1) {
+        vi.advanceTimersByTime(100_000);
+        await settle();
+      }
+      expect(onFailed).not.toHaveBeenCalled();
+    } finally { run.stop(); }
+  });
+
+  it("allows a long folder unpack after the bytes landed", async () => {
+    // Extracting a large archive is not network progress: there are no chunks
+    // and no transfer rows moving.  The sidecar emits `extracting` once, then
+    // only the terminal event, so a fixed 250 s transfer watchdog would kill a
+    // folder that is still unpacking normally.
+    const onFailed = vi.fn();
+    const run = followPasteFetch("entry-1", { onProgress: vi.fn(), onReady: vi.fn(), onFailed });
+    try {
+      await settle();
+      handler?.(event("clip_files.paste_progress", { entry_id: "entry-1", phase: "extracting" }));
+      vi.advanceTimersByTime(PASTE_FETCH_TIMEOUT_MS + 10_000);
+      await settle();
+      expect(onFailed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(PASTE_EXTRACT_TIMEOUT_MS);
+      await settle();
+      expect(onFailed).toHaveBeenCalledWith("timeout");
     } finally { run.stop(); }
   });
 });

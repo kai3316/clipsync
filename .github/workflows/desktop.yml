@@ -429,7 +429,7 @@ jobs:
     # branches, a tag push does not trigger it, and this workflow runs no
     # Python, Vitest, Playwright, typecheck or Rust tests.  The full suites are
     # run locally before a tag is pushed and recorded in the release report
-    # (`work/RELEASE-1.4.9.md`); what this job does is assemble the artifacts
+    # (`work/RELEASE-1.4.10.md`); what this job does is assemble the artifacts
     # the package matrix built and write the update manifest.  Adding a `needs`
     # test job here is deliberately left out: a new CI gate at release time is
     # a risk this workflow does not need to take on.

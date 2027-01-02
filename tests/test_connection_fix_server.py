@@ -432,10 +432,14 @@ def test_unpaired_idle_deadline_preserves_active_pairing_chat_and_paired_peers(m
 class _SockBuf:
     def __init__(self, payload):
         self.data = struct.pack(">I", len(payload)) + payload
+        self.sent = b""
 
     def recv(self, size):
         chunk, self.data = self.data[:size], self.data[size:]
         return chunk
+
+    def sendall(self, frame):
+        self.sent += frame
 
     def settimeout(self, value):
         pass
@@ -476,3 +480,22 @@ def test_only_admitted_unpaired_frames_renew_the_idle_lease(monkeypatch, msg_typ
 
     assert received == ([(msg_type, "dev-b")] if admitted else [])
     assert connection._unpaired_activity == (now if admitted else 100.0)
+
+
+def test_an_outbound_frame_renews_the_unpaired_idle_lease(monkeypatch):
+    """A long one-way file send to an unpaired peer must not be closed at 300 s.
+
+    The unpaired lease was refreshed only by admitted inbound frames.  File
+    chunks flow the other way and the peer stays silent until the transfer
+    ends, so a >5-minute send used to be cut off mid-flight.
+    """
+    now = 10_000.0
+    monkeypatch.setattr(C.time, "monotonic", lambda: now)
+    connection = C.PeerConnection(
+        "dev-b", "Device B", _SockBuf(b""), pairing_mgr=_Pairing()
+    )
+    connection._unpaired_activity = 100.0
+
+    assert connection.send(b"chunk") is True
+    assert connection._unpaired_activity == now
+    assert connection._sock.sent.endswith(b"chunk")

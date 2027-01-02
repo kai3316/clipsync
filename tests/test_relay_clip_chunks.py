@@ -348,6 +348,23 @@ class TestRetransmit:
         assert assembler.sweep() == [transfer_id]
         assert assembler.pending_count() == 0
 
+    def test_a_slow_but_moving_assembly_is_not_swept_on_total_time(self):
+        """A big clipboard frame may take >ASSEMBLY_TIMEOUT while progressing."""
+        clock = FakeClock()
+        assembler = ClipChunkAssembler(clock=clock)
+        transfer_id = mint_clip_transfer_id()
+        assert assembler.add(transfer_id, 0, 3, b"a", "peer") is None
+        clock.advance(ASSEMBLY_TIMEOUT + 1)
+        # A second chunk lands after the original total window: progress keeps
+        # the assembly alive, and a later sweep must not use t=0 as the clock.
+        assert assembler.add(transfer_id, 1, 3, b"b", "peer") is None
+        assert assembler.sweep() == []
+        assert assembler.pending_count() == 1
+        # Silence from the last chunk still expires it.
+        clock.advance(ASSEMBLY_TIMEOUT + 1)
+        assert assembler.sweep() == [transfer_id]
+        assert assembler.pending_count() == 0
+
 
 class TestResendRequests:
     def test_the_requested_chunks_are_the_ones_returned(self):
@@ -384,6 +401,16 @@ class TestResendRequests:
         clock.advance(61.0)
         assert sends.resend(transfer_id, "peer", [0]) == []
         assert sends.tracked_count() == 0
+
+    def test_a_resend_extends_the_hold_while_the_receiver_is_still_repairing(self):
+        clock = FakeClock()
+        sends = ClipChunkSends(clock=clock, hold=60.0)
+        transfer_id = mint_clip_transfer_id()
+        sends.remember(transfer_id, "peer", [b"only"])
+        clock.advance(50.0)
+        assert sends.resend(transfer_id, "peer", [0]) == [b"only"]
+        clock.advance(50.0)  # past the original expiry, inside the renewed hold
+        assert sends.resend(transfer_id, "peer", [0]) == [b"only"]
 
     def test_only_a_bounded_number_of_sent_frames_is_kept(self):
         sends = ClipChunkSends(max_tracked=2)

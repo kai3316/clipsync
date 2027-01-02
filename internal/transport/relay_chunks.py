@@ -46,9 +46,11 @@ CLIP_CHUNK_ID_LEN = 32
 # bound on nonsense rather than on any frame this app sends: the smallest chunk
 # ``relay_chunk_for`` can return is 1 byte, which would be 10 million chunks.
 MAX_CHUNKS = 4096
-# How long a partial assembly is kept before it is given up on.  Generous: the
-# sender answers a resend request on its own thread, and the receiver's own
-# request cadence is slower than this.
+# How long a partial assembly may go without a chunk before it is given up on.
+# This is a stall window, not a total transfer budget: a large clipboard frame
+# on a slow relay can take longer than this in total while pieces keep landing.
+# Generous: the sender answers a resend request on its own thread, and the
+# receiver's own request cadence is slower than this.
 ASSEMBLY_TIMEOUT = 120.0
 # The most a reassembly may grow to.  The frame being rebuilt is a clipboard
 # message the capture path already refuses past this bound
@@ -279,13 +281,18 @@ class ClipChunkAssembler:
         return claimed
 
     def sweep(self) -> list[str]:
-        """Drop assemblies past their timeout; return the ids dropped."""
+        """Drop assemblies that have gone silent past their stall window.
+
+        Progress is measured from the last accepted chunk, not from the first:
+        a large clip moving steadily over a slow relay must not be discarded
+        merely because its total duration exceeds ``ASSEMBLY_TIMEOUT``.
+        """
         now = self._clock()
         with self._lock:
             expired = [
                 transfer_id
                 for transfer_id, state in self._pending.items()
-                if now - state["started"] > self._timeout
+                if now - state["last"] > self._timeout
             ]
             for transfer_id in expired:
                 self._pending.pop(transfer_id, None)
@@ -376,6 +383,10 @@ class ClipChunkSends:
             if not wanted:
                 return []
             state["rounds"] += 1
+            # The receiver is still actively repairing this frame; keep the
+            # resend source until the round budget ends, not a fixed hold from
+            # the original first pass.
+            state["expires"] = now + self._hold
         return [frames[index] for index in wanted]
 
     def forget(self, transfer_id: str) -> None:

@@ -1092,6 +1092,16 @@ class FileTransferManager:
             return None
         return transfer.get("_send_fn")
 
+    def is_transfer_paused(self, transfer_id: str) -> bool:
+        """Whether an in-flight transfer is paused.
+
+        A caller that owns its own stall timer (the on-demand paste watchdog)
+        asks this so a deliberate pause is not mistaken for a dead peer.
+        """
+        with self._lock:
+            transfer = self._transfers.get(transfer_id)
+        return bool(transfer and transfer.get("paused"))
+
     def accept_transfer(self, transfer_id: str, send_fn: Callable[[bytes], None]) -> None:
         """Accept an incoming file transfer request.
 
@@ -1161,9 +1171,18 @@ class FileTransferManager:
         )
 
     def cancel_transfer(
-        self, transfer_id: str, broadcast_fn: Callable[[bytes], None] | None = None
+        self,
+        transfer_id: str,
+        broadcast_fn: Callable[[bytes], None] | None = None,
+        *,
+        reason: str = "user",
     ) -> bool:
         """Cancel an active transfer (incoming or outgoing).
+
+        *reason* is for the log only: the UI/status keeps the same "cancelled"
+        ending for every caller.  A user pressing Cancel passes the default;
+        a paste stall, a lost link or a superseded fetch names itself so the
+        log does not blame the user for a timer's decision.
 
         Returns True if the transfer was found and cancelled, False otherwise.
         """
@@ -1194,7 +1213,10 @@ class FileTransferManager:
 
         self._add_to_history(transfer, False, status="cancelled")
         self._notify_complete(transfer_id, False, True, "cancelled")
-        logger.info("Transfer %s cancelled by user", transfer_id[:8])
+        if reason == "user":
+            logger.info("Transfer %s cancelled by user", transfer_id[:8])
+        else:
+            logger.info("Transfer %s cancelled (%s)", transfer_id[:8], reason)
         return True
 
     def reject_transfer(self, transfer_id: str, send_fn: Callable[[bytes], None]) -> None:
@@ -2605,6 +2627,18 @@ class FileTransferManager:
         # keeps the relay's settle.  A closure with no tag never gets the fast
         # path: that is the 1.4.5 behaviour, unchanged.
         lan_only = getattr(broadcast_fn, "lan_connected", False) is True
+        # A relay-tagged closure carries the configured broker pace.  Pace the
+        # first pass so the bounded relay queue is not handed an entire file in
+        # one burst; a refusal used to be counted as sent while the fixed
+        # completion window started ticking.  LAN-only closures have no
+        # relay_rate and are never slowed.
+        relay_rate = 0.0
+        if not lan_only:
+            try:
+                relay_rate = max(0.0, float(getattr(broadcast_fn, "relay_rate", 0.0) or 0.0))
+            except (TypeError, ValueError, OverflowError):
+                relay_rate = 0.0
+        pace_due = time.monotonic()
 
         logger.info(
             "Sending %d chunks for transfer %s (%s)",
@@ -2643,6 +2677,7 @@ class FileTransferManager:
                 for chunk_index in range(total_chunks):
                     # Pause check — wait while paused (with cancellation check)
                     cancelled = False
+                    paused_here = False
                     while True:
                         with self._lock:
                             transfer = self._transfers.get(transfer_id)
@@ -2653,6 +2688,7 @@ class FileTransferManager:
                                 break
                             if not transfer.get("paused"):
                                 break
+                        paused_here = True
                         time.sleep(0.5)
 
                     if cancelled:
@@ -2670,9 +2706,21 @@ class FileTransferManager:
                             self._notify_complete(transfer_id, False, True, "cancelled")
                         return
 
+                    if paused_here and relay_rate > 0:
+                        # Resume without a catch-up burst for the paused time.
+                        pace_due = max(pace_due, time.monotonic())
+                    if relay_rate > 0 and chunk_index > 0:
+                        delay = pace_due - time.monotonic()
+                        if delay > 0:
+                            time.sleep(delay)
                     _send_one_chunk(fh, chunk_index, total_chunks, seek=False)
                     if lan_only and getattr(broadcast_fn, "lan_connected", False) is not True:
                         lan_only = False
+                    if relay_rate > 0:
+                        if getattr(broadcast_fn, "lan_connected", False) is True:
+                            relay_rate = 0.0
+                        else:
+                            pace_due = max(pace_due, time.monotonic()) + chunk_size / relay_rate
 
                     progress = (chunk_index + 1) / total_chunks
                     # This transfer's own chunk size, for the same reason as the offsets: the
@@ -2796,9 +2844,10 @@ class FileTransferManager:
         # made the sender give up ~30s before the receiver's last retransmit
         # round on a lossy link -- a one-sided false failure.  Wait out the
         # full retransmit window so both sides agree on the outcome.
-        deadline = (
-            time.time() + COMPLETION_WAIT_TIMEOUT + MAX_RETRANSMIT_ROUNDS * RETRANSMIT_TIMEOUT
+        completion_budget = (
+            COMPLETION_WAIT_TIMEOUT + MAX_RETRANSMIT_ROUNDS * RETRANSMIT_TIMEOUT
         )
+        deadline = time.time() + completion_budget
         late_rounds = 0
         while time.time() < deadline:
             with self._lock:
@@ -2806,6 +2855,17 @@ class FileTransferManager:
                     return
                 transfer = self._transfers.get(transfer_id)
                 missing = transfer.pop("_retransmit_queue", None) if transfer is not None else None
+                if transfer is not None and transfer.get("paused"):
+                    paused_at = transfer.get("_paused_at")
+                    if (
+                        paused_at is not None
+                        and time.time() - paused_at < PAUSED_MAX_SECONDS
+                    ):
+                        # A pause is not the receiver going silent.  Its retransmit
+                        # wait already pushes its deadline out while paused; the
+                        # sender's finalizing window has to do the same or a pause
+                        # near the end fails the transfer before it can resume.
+                        deadline = max(deadline, time.time() + completion_budget)
             if missing and late_rounds < MAX_RETRANSMIT_ROUNDS:
                 late_rounds += 1
                 logger.info(

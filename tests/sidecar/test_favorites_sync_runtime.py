@@ -8,6 +8,7 @@ changed.
 """
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -342,6 +343,40 @@ def test_favorites_unsolicited_reply_and_unknown_ack_are_ignored(rig):
         REMOTE,
     )
     assert rig.transport.sent == []
+
+
+def test_a_page_ack_extends_the_outbound_exchange_deadline(rig):
+    """A slow but acknowledged snapshot must not be swept before its reply.
+
+    The initiator's outbound record was built once and its deadline was never
+    refreshed by page acks.  The inbound half already refreshed per page; the
+    reply arrives after the initiator's last page ack, so without this the
+    reply could be treated as unsolicited and dropped.
+    """
+    runtime = rig.runtime
+    sync_id = "e" * 32
+    record = {
+        "peer_id": REMOTE,
+        "deadline": time.monotonic() + 0.01,
+        "acked": set(),
+        "errors": {},
+        "event": threading.Event(),
+    }
+    with runtime._lock:
+        runtime._favorites_sync_outbound[sync_id] = record
+
+    runtime._on_favorites_sync_ack(
+        {
+            "v": favorites_sync.SYNC_VERSION,
+            "sync_id": sync_id,
+            "part": 0,
+            "parts": 1,
+        },
+        REMOTE,
+    )
+
+    assert record["acked"] == {0}
+    assert record["deadline"] > time.monotonic() + runtime.FAVORITES_SYNC_TIMEOUT - 5
 
 
 def test_favorites_invalid_page_is_acked_with_an_error_and_writes_nothing(rig):

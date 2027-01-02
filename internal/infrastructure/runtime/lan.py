@@ -138,12 +138,12 @@ logger = logging.getLogger(__name__)
 CLIP_FILE_WINDOW = 300.0
 
 # How long an on-demand paste may go without any progress at all before it is
-# reported failed.  Refreshed by every transfer it starts and every file that
-# lands, so a large paste over a slow relay is not cut off while it is moving —
-# what this bounds is a request that was dropped on the floor (a peer that
-# accepted the connection and then never answered).  Bounded for the same reason
-# every ledger here is: a paste abandoned by a crash must not pin a timer and a
-# progress panel forever.
+# reported failed.  Refreshed by every transfer it starts, every progress
+# callback and every file that lands, so a large paste (13 GiB over LAN, or a
+# slow relay) is not cut off while it is moving -- what this bounds is a request
+# that was dropped on the floor (a peer that accepted the connection and then
+# never answered).  Bounded for the same reason every ledger here is: a paste
+# abandoned by a crash must not pin a timer and a progress panel forever.
 PASTE_STALL_TIMEOUT = 240.0
 
 # How long an update request licenses the answering peer to send the blob.  The
@@ -782,6 +782,7 @@ class LanRuntime:
             # `_delivery_lan_connected`); a queue without this callback keeps
             # the conservative durable-first order.
             lan_connected=self._delivery_lan_connected,
+            relay_rate=self.config.relay_max_bytes_per_second,
         )
         self.internet_pairing.on_unpair = self._internet_unpaired
         self.internet_pairing.send_enroll = self._send_relay_enroll
@@ -1379,6 +1380,10 @@ class LanRuntime:
             return self._relay_publish_to_peer(data, pid)
 
         relay_send.lan_connected = False
+        # FileTransferManager paces a relay-tagged first pass to this ceiling;
+        # without it a large file was handed to the bounded broker queue in one
+        # burst and its fixed completion window expired before delivery.
+        relay_send.relay_rate = max(1, int(self.config.relay_max_bytes_per_second))
         return relay_send, chunk_size
 
     def _lan_file_send(self, pid):
@@ -2135,7 +2140,9 @@ class LanRuntime:
             return {"cancelled": 0, "entry_id": entry_key}
         if timer is not None:
             timer.cancel()
-        cancelled = self._cancel_pending_transfers(pending)
+        cancelled = self._cancel_pending_transfers(
+            pending, reason="user" if reason == "cancelled" else reason
+        )
         self._discard_pasted_files(pending)
         logger.info("On-demand paste cancelled (%s): entry %s", reason, entry_key[:8])
         self._publish("clip_files.paste_failed", {"entry_id": entry_key, "reason": reason})
@@ -2532,20 +2539,96 @@ class LanRuntime:
         previous = pending.get("timer")
         if previous is not None:
             previous.cancel()
+        # Each arming gets its own generation.  The timer callback may already
+        # be waiting for _lock when a newer arming (or a progress refresh) takes
+        # over; the generation keeps that stale callback from rescheduling or
+        # timing out a paste it no longer owns.
+        generation = int(pending.get("timer_generation") or 0) + 1
+        pending["timer_generation"] = generation
         pending["deadline"] = time.monotonic() + PASTE_STALL_TIMEOUT
-        timer = threading.Timer(PASTE_STALL_TIMEOUT, self._paste_timeout, args=(entry_key,))
+        self._schedule_paste_timeout_locked(entry_key, generation, PASTE_STALL_TIMEOUT)
+
+    def _schedule_paste_timeout_locked(
+        self, entry_key: str, generation: int | None, delay: float
+    ) -> None:
+        """Start one watchdog turn for a pending paste.  Caller holds _lock."""
+        pending = self._pending_pastes.get(entry_key)
+        if pending is None:
+            return
+        timer = threading.Timer(
+            max(0.001, float(delay)), self._paste_timeout, args=(entry_key, generation)
+        )
         timer.daemon = True
         timer.name = f"paste-timeout-{entry_key[:8]}"
         pending["timer"] = timer
         timer.start()
 
-    def _paste_timeout(self, entry_key: str) -> None:
+    def _note_paste_progress_locked(self, entry_key: str) -> None:
+        """Extend a pending paste's stall deadline on transfer progress.
+
+        The armed watchdog is a one-shot timer; when it fires it re-arms itself
+        for whatever remains of this deadline, so progress does not need to
+        create a timer on every chunk.  Caller holds ``_lock``.
+        """
+        pending = self._pending_pastes.get(entry_key)
+        if pending is not None:
+            pending["deadline"] = time.monotonic() + PASTE_STALL_TIMEOUT
+
+    def _paste_timeout(self, entry_key: str, generation: int | None = None) -> None:
         with self._lock:
             pending = self._pending_pastes.get(entry_key)
             if pending is None:
                 return
-            if time.monotonic() < float(pending.get("deadline") or 0.0):
+            if generation is not None and int(pending.get("timer_generation") or 0) != generation:
                 # A newer timer was armed after this one was left to expire.
+                return
+            remaining = float(pending.get("deadline") or 0.0) - time.monotonic()
+            if remaining > 0:
+                # Transfer progress extended the deadline while this timer was
+                # sleeping.  Wait out the remaining stall window rather than
+                # treating the original arm time as a total transfer budget.
+                self._schedule_paste_timeout_locked(entry_key, generation, remaining)
+                return
+            transfer_ids = list(pending.get("transfer_ids") or [])
+
+        # A user who paused the transfer has not abandoned the paste.  The
+        # transfer manager lets a paused transfer live (up to its own bounded
+        # pause limit), so this timer must not cancel it merely because no
+        # chunks are moving.  Check outside _lock: the manager has its own lock.
+        paused = False
+        for transfer_id in transfer_ids:
+            try:
+                if self.file_transfer.is_transfer_paused(transfer_id):
+                    paused = True
+                    break
+            except Exception:
+                logger.debug("Could not check whether %s is paused", transfer_id[:8], exc_info=True)
+        if paused:
+            with self._lock:
+                pending = self._pending_pastes.get(entry_key)
+                if pending is None:
+                    return
+                if (
+                    generation is not None
+                    and int(pending.get("timer_generation") or 0) != generation
+                ):
+                    return
+                pending["deadline"] = time.monotonic() + PASTE_STALL_TIMEOUT
+                self._schedule_paste_timeout_locked(
+                    entry_key, generation, PASTE_STALL_TIMEOUT
+                )
+            return
+
+        with self._lock:
+            pending = self._pending_pastes.get(entry_key)
+            if pending is None:
+                return
+            if generation is not None and int(pending.get("timer_generation") or 0) != generation:
+                return
+            remaining = float(pending.get("deadline") or 0.0) - time.monotonic()
+            if remaining > 0:
+                # Progress arrived while the pause state was being checked.
+                self._schedule_paste_timeout_locked(entry_key, generation, remaining)
                 return
             self._pending_pastes.pop(entry_key, None)
             pending["timer"] = None
@@ -2815,11 +2898,11 @@ class LanRuntime:
         with self._lock:
             for transfer_id in list(pending.get("transfer_ids") or []):
                 self._paste_transfers.pop(transfer_id, None)
-        self._cancel_pending_transfers(pending)
+        self._cancel_pending_transfers(pending, reason=reason)
         self._discard_pasted_files(pending)
         self._publish("clip_files.paste_failed", {"entry_id": entry_key, "reason": reason})
 
-    def _cancel_pending_transfers(self, pending) -> int:
+    def _cancel_pending_transfers(self, pending, reason: str = "user") -> int:
         """Cancel every live transfer of one paste; returns how many were."""
 
         def run() -> int:
@@ -2832,7 +2915,9 @@ class LanRuntime:
             for transfer_id in transfer_ids:
                 try:
                     send_fn = self.file_transfer.get_transfer_send_fn(transfer_id)
-                    if self.file_transfer.cancel_transfer(transfer_id, send_fn):
+                    if self.file_transfer.cancel_transfer(
+                        transfer_id, send_fn, reason=reason
+                    ):
                         cancelled += 1
                 except Exception:
                     logger.debug(
@@ -2886,7 +2971,7 @@ class LanRuntime:
             if timer is not None:
                 timer.cancel()
             try:
-                self._cancel_pending_transfers(pending)
+                self._cancel_pending_transfers(pending, reason="shutdown")
             except Exception:
                 logger.debug("Could not cancel a paste transfer on shutdown", exc_info=True)
             self._discard_pasted_files(pending)
@@ -4997,6 +5082,12 @@ class LanRuntime:
         """Progress for a row the user can see; silent for a served download."""
         with self._lock:
             paste_entry = self._paste_transfers.get(transfer_id, "")
+            if paste_entry:
+                # A pending paste's timer bounds a *stall*, not the total time a
+                # big file may take.  Refresh it before the visibility check
+                # below: an automatic fetch's transfer is deliberately hidden,
+                # but it still has to keep its own paste alive while bytes move.
+                self._note_paste_progress_locked(paste_entry)
         if paste_entry and self._auto_paste_lost_lan(paste_entry):
             # An automatic fetch whose direct link dropped: stop here rather
             # than let the remaining chunks (or a relay fallback) keep coming.
@@ -10330,7 +10421,9 @@ class LanRuntime:
             "skipped": 0,
             "done": False,
             "created": time.monotonic(),
-            "deadline": self._favorites_sync_deadline(page_bytes, favorites),
+            "deadline": self._favorites_sync_deadline(
+                payloads, favorites, relay_only=self._favorites_pure_relay(pid)
+            ),
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record
@@ -10401,20 +10494,23 @@ class LanRuntime:
             "skipped": int(record["skipped"]),
         }
 
-    def _favorites_sync_deadline(self, page_bytes, favorites) -> float:
+    def _favorites_sync_deadline(self, payloads, favorites, *, relay_only: bool) -> float:
         """When an exchange must be swept; relay sends pay for their own time.
 
         A relay-fed snapshot is paced by ``relay_max_bytes_per_second`` (64 KiB/s
         by default).  A large library therefore spends most of its exchange
         waiting on the broker, and a fixed 60s deadline swept the outbound
         record before the peer's reply could be matched.  The estimate covers
-        that pacing, with the historical window still there for LAN.
+        the actual encoded page bytes whenever the exchange is relay-only --
+        including a large configured relay limit whose pages equal the LAN
+        maximum -- with the historical window still there for LAN.
         """
         timeout = self.FAVORITES_SYNC_TIMEOUT
-        if page_bytes < favorites_sync.PAGE_MAX_BYTES:
+        if relay_only:
             try:
                 rate = max(1, int(getattr(self.config, "relay_max_bytes_per_second", 0)))
-                timeout += int(favorites_sync.snapshot_bytes(favorites) / rate) + 5
+                wire_bytes = sum(self._favorites_payload_size(payload) for payload in payloads)
+                timeout += int(wire_bytes / rate) + 5
             except Exception:
                 logger.debug("Favorites sync: relay deadline estimate failed", exc_info=True)
         return time.monotonic() + timeout
@@ -10575,6 +10671,13 @@ class LanRuntime:
         with self._lock:
             record["acked"].add(part)
             record["errors"].pop(part, None)
+            # A page ack is progress: keep the outbound record long enough for
+            # the rest of a slow exchange and the reply that follows it.  The
+            # inbound half already refreshes its deadline per page.
+            record["deadline"] = max(
+                float(record.get("deadline") or 0.0),
+                time.monotonic() + self.FAVORITES_SYNC_TIMEOUT,
+            )
 
     def _on_favorites_snapshot(self, payload, pid):
         """Merge one page of a peer's snapshot, ack it, and answer a fresh one."""
@@ -10790,7 +10893,9 @@ class LanRuntime:
             "skipped": 0,
             "done": False,
             "created": now,
-            "deadline": self._favorites_sync_deadline(page_bytes, favorites),
+            "deadline": self._favorites_sync_deadline(
+                payloads, favorites, relay_only=self._favorites_pure_relay(pid)
+            ),
         }
         with self._lock:
             self._favorites_sync_outbound[sync_id] = record

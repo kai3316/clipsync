@@ -1543,3 +1543,76 @@ def test_the_speed_test_streams_binary_chunks_not_base64_json():
     assert "speed_test_data" not in kinds, "the JSON/base64 path was used"
     assert "file_chunk" in kinds
     assert state["result_mbps"] > 5.0, state
+
+
+def test_a_paused_send_is_not_timed_out_waiting_for_file_complete(tmp_path, monkeypatch):
+    """A pause near the end must not let the sender's finalizing budget expire.
+
+    The receiver's retransmit wait already pushes its deadline out while paused,
+    but the sender's FILE_COMPLETE window was a flat 150 s from the end of its
+    first pass.  Pausing at 99% for longer than that failed the transfer before
+    a resume could complete it.
+    """
+    monkeypatch.setattr(file_transfer_mod, "COMPLETION_WAIT_TIMEOUT", 0.2)
+    monkeypatch.setattr(file_transfer_mod, "RETRANSMIT_TIMEOUT", 0.2)
+    monkeypatch.setattr(file_transfer_mod, "RETRANSMIT_SETTLE", 0.01)
+    manager = FileTransferManager("a" * 16, str(tmp_path / "recv"))
+    path = tmp_path / "paused.bin"
+    path.write_bytes(b"x" * 300_000)
+    frames: list[bytes] = []
+    transfer_id = manager.send_file(str(path), frames.append)
+    manager.handle_message("file_ack", {"transfer_id": transfer_id}, frames.append)
+
+    # The first pass has sent every chunk; the worker is now in the
+    # FILE_COMPLETE wait.
+    assert _wait_until(
+        lambda: (
+            (manager._transfers.get(transfer_id) or {}).get("_bytes_sent", 0)
+            >= (manager._transfers.get(transfer_id) or {}).get("file_size", 1)
+        ),
+        3.0,
+    )
+    assert manager.pause_transfer(transfer_id, frames.append)
+    # Longer than completion_budget (0.2 + 3 * 0.2 = 0.8 s).
+    time.sleep(1.0)
+    with manager._lock:
+        assert transfer_id in manager._transfers, "a paused send hit the flat completion timeout"
+
+    assert manager.resume_transfer(transfer_id, frames.append)
+    manager.handle_message(
+        "file_complete", {"transfer_id": transfer_id, "status": "success"}, frames.append
+    )
+    assert manager.get_history()[0]["status"] == "success"
+
+
+def test_a_relay_tagged_first_pass_is_paced_to_the_configured_rate(tmp_path):
+    """A relay send must not hand a whole file to the bounded broker queue at once.
+
+    A relay closure carries ``relay_rate``; the first pass used to ignore it and
+    blast every chunk in one burst.  Queue refusals were counted as sent while
+    the fixed completion window started, so a multi-megabyte relay file failed
+    even though the receiver was still getting chunks.
+    """
+    manager = FileTransferManager("a" * 16, str(tmp_path / "recv"))
+    path = tmp_path / "relay.bin"
+    path.write_bytes(b"x" * 100_000)
+    frames: list[bytes] = []
+
+    def sink(frame: bytes) -> None:
+        frames.append(frame)
+
+    sink.relay_rate = 300_000  # 3 chunks of 40 kB => the last is due ~0.27 s in
+    sink.lan_connected = False
+    transfer_id = manager.send_file(str(path), sink, chunk_size=40_000)
+    started = time.monotonic()
+    manager.handle_message("file_ack", {"transfer_id": transfer_id}, sink)
+    assert _wait_until(
+        lambda: (manager._transfers.get(transfer_id) or {}).get("_bytes_sent", 0) >= 100_000,
+        3.0,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.2, f"the relay pass burst 100 kB in {elapsed:.3f}s"
+
+    manager.handle_message(
+        "file_complete", {"transfer_id": transfer_id, "status": "success"}, sink
+    )

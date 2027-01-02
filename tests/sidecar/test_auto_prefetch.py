@@ -29,6 +29,7 @@ Pinned here:
 from __future__ import annotations
 
 import base64
+import logging
 import time
 import zipfile
 from copy import deepcopy
@@ -1075,6 +1076,88 @@ def test_an_auto_fetch_for_a_dual_paired_peer_still_uses_its_lan_link(auto_rig):
     assert saved.read_bytes() == b"hello"
     assert decode_paths(clipboard.writes[-1].types[ContentType.FILE]) == [str(saved)]
     assert store.find_by_id(entry)[1]["content_type"] == "FILE"
+    assert events_named(events, "clip_files.paste_failed") == []
+    assert events_named(events, "clip_files.paste_ready") == [
+        {"entry_id": entry, "paths": [str(saved)]}
+    ]
+
+
+def test_long_auto_fetch_progress_keeps_the_paste_stall_timer_alive(
+    auto_rig, monkeypatch, caplog
+):
+    """A 13 GiB fetch takes minutes; a stall timer must not become a total cap.
+
+    The reported transfer was cut off by the paste timer after exactly 4
+    minutes while it was still moving.  Progress has to extend the deadline;
+    once progress stops, the same timer must still fail the paste as timed out.
+    """
+    state = auto_rig
+    runtime, transport = state["runtime"], state["transport"]
+    events = state["events"]
+    monkeypatch.setattr(lan_module, "PASTE_STALL_TIMEOUT", 0.35)
+
+    transport.message(offer_message("h-1", _files("a.txt"), msg_id="m-1"), "remote")
+    entry = auto_entry_of(runtime, transport)
+    transport.message(file_request_frame("t1", "h-1", "a.txt", 6), "remote")
+    assert wait_until(lambda: "t1" in runtime._paste_transfers, 2.0)
+
+    # Progress for longer than the configured stall window.  The automatic
+    # transfer is hidden from the transfers page, so its progress must still
+    # reach the paste timer before the visibility check.
+    for _ in range(6):
+        runtime._on_transfer_progress("t1", 0.1)
+        time.sleep(0.1)
+
+    assert entry in runtime._pending_pastes
+    assert events_named(events, "clip_files.paste_failed") == []
+
+    # Progress stops: the stall timer still fires and reports a timeout, not a
+    # paste that stays pending forever.
+    with caplog.at_level(logging.INFO, logger="internal.sync.file_transfer"):
+        assert wait_until(lambda: events_named(events, "clip_files.paste_failed"), 3.0)
+    assert entry not in runtime._pending_pastes
+    assert events_named(events, "clip_files.paste_failed") == [
+        {"entry_id": entry, "reason": "timeout"}
+    ]
+    # A timer decision must not be logged as a user cancellation: the reported
+    # 13 GiB failure was blamed on the reader even though it was the paste timer.
+    assert any("cancelled (timeout)" in record.getMessage() for record in caplog.records)
+    assert not any(
+        "cancelled by user" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_a_paused_auto_fetch_is_not_timed_out_as_if_the_peer_were_gone(auto_rig, monkeypatch):
+    """Pausing is deliberate; it must not turn into a 4-minute cancellation.
+
+    The transfer manager already exempts a paused transfer from its idle sweep
+    (bounded by PAUSED_MAX_SECONDS), but the paste watchdog only asked whether
+    chunks were moving and would cancel the paste while the user had it paused.
+    """
+    state = auto_rig
+    runtime, transport = state["runtime"], state["transport"]
+    events, receive_dir = state["events"], state["receive_dir"]
+    monkeypatch.setattr(lan_module, "PASTE_STALL_TIMEOUT", 0.3)
+
+    transport.message(offer_message("h-1", _files("a.txt"), msg_id="m-1"), "remote")
+    entry = auto_entry_of(runtime, transport)
+    transport.message(file_request_frame("t1", "h-1", "a.txt", 6), "remote")
+    assert wait_until(lambda: "t1" in runtime._paste_transfers, 2.0)
+    send_fn = runtime.file_transfer.get_transfer_send_fn("t1")
+    assert runtime.file_transfer.pause_transfer("t1", send_fn)
+
+    # Longer than two whole stall windows, with no chunks and no progress: the
+    # paste must survive because the transfer is deliberately paused.
+    time.sleep(0.8)
+    assert entry in runtime._pending_pastes
+    assert events_named(events, "clip_files.paste_failed") == []
+
+    assert runtime.file_transfer.resume_transfer("t1", send_fn)
+    runtime._on_transfer_progress("t1", 0.1)
+    transport.message(chunk_frame("t1", b"hello!"), "remote")
+    saved = receive_dir / "a.txt"
+    assert wait_until(lambda: saved.exists(), 2.0)
+    assert saved.read_bytes() == b"hello!"
     assert events_named(events, "clip_files.paste_failed") == []
     assert events_named(events, "clip_files.paste_ready") == [
         {"entry_id": entry, "paths": [str(saved)]}

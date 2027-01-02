@@ -379,3 +379,36 @@ def test_a_redelivery_of_delivered_content_still_needs_its_own_ack(tmp_path):
     rows = {row["msg_id"]: row["status"] for row in rig.unit.status()["items"]}
     assert rows == {"m1": "delivered", "m2": "delivered"}
     assert rig.unit.status()["pending"] == 0
+
+
+def test_a_large_chunked_frame_gets_a_paced_ack_window(tmp_path):
+    """A 1 MiB clipboard frame is acked after reassembly, not in 15 seconds.
+
+    The delivery ledger had one flat ACK window for every frame.  A fragmented
+    frame at the default relay pace cannot even be delivered inside it, so the
+    row went back to queued and the whole frame was published again while the
+    receiver was still rebuilding the first copy.
+    """
+    clock = Clock()
+    queue = RelayDeliveryQueue(tmp_path / "relay_pending.json", clock=clock)
+    published = []
+    unit = RelayDelivery(
+        queue,
+        lambda frame, peer_id: published.append((peer_id, frame)) or True,
+        lambda *_args: None,
+        clock=clock,
+        relay_rate=65536,
+    )
+    frame = b"x" * (1024 * 1024)
+
+    assert unit.send_clipboard("peer", "big", "hash", "", frame) == "sent"
+    clock.advance(ACK_WINDOW + 1)
+    unit.scan()
+    assert statuses(unit) == ["sent"], "a paced frame was judged lost before reassembly could finish"
+    assert published == [("peer", frame)]
+
+    # 1 MiB at 64 KiB/s is 16 s; the margin is two ACK windows.  After that the
+    # missing ack is still treated as loss and the frame returns to the queue.
+    clock.advance(40)
+    unit.scan()
+    assert statuses(unit) == ["queued"]

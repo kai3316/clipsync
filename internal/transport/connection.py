@@ -152,9 +152,11 @@ ANON_CONN_MAX_LIFE = 60
 # would let junk connections crowd out a real unpaired peer.
 MAX_ANON_CONNECTIONS = 32
 
-# Authenticated but unpaired peers may legitimately keep a pairing or nearby
-# chat alive.  Bound both their number and how long they may stay silent; any
-# frame admitted by the unpaired receive gate refreshes the latter deadline.
+# Authenticated but unpaired peers may legitimately keep a pairing, nearby chat
+# or a first-contact file send alive.  Bound both their number and how long they
+# may stay silent; an admitted inbound frame refreshes the deadline here, and a
+# successful outbound send refreshes it in PeerConnection.send so a long
+# one-way file/update transfer is not cut off while it is still moving.
 MAX_UNPAIRED_CONNECTIONS = 32
 UNPAIRED_CONN_MAX_IDLE = 300.0
 
@@ -529,6 +531,11 @@ class PeerConnection:
             frame = struct.pack(">I", len(data)) + data
             with self._send_lock:
                 self._sock.sendall(frame)
+            # A frame actually leaving this connection is activity too: a
+            # one-way file send to an authenticated-but-unpaired peer emits no
+            # inbound frame until it finishes, and the health loop must not
+            # close the lease out from under a transfer that is still moving.
+            self._unpaired_activity = time.monotonic()
             return True
         except Exception as e:
             logger.warning("Send to %s failed: %s", self.device_name, e)
@@ -792,7 +799,8 @@ class PeerConnection:
                                 continue
                             # Pairing and nearby chat are allowed before pairing,
                             # so an absolute lifetime would disconnect active users.
-                            # Only authenticated, admitted frames renew the idle lease.
+                            # Only authenticated, admitted frames renew the idle lease
+                            # inbound; outbound sends renew it in ``send`` below.
                             self._unpaired_activity = time.monotonic()
                         # Pass this connection's peer id so handlers can respond to
                         # the sender (e.g. file-transfer acks/chunks) instead of
