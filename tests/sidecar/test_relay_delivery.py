@@ -1112,24 +1112,30 @@ def test_favorites_sync_cuts_relay_pages_below_the_broker_limit(relay_rig, tmp_p
             assert len(entry[0]) <= limit
 
 
-def test_a_dual_route_file_send_falls_back_to_the_relay_when_lan_drops(relay_rig):
-    """A paired device on both routes must not be pinned to the LAN forever.
+def test_a_dual_route_file_send_uses_lan_and_redecides_after_the_link_drops(relay_rig):
+    """A paired device on both routes uses the LAN while its link is up.
 
-    Files used to take the LAN-only closure whenever the LAN link was up, with
-    256 KiB chunks; a link that dropped mid-transfer left the retry path on the
-    dead route and chunks the broker refuses.  The route now sizes for the
-    relay and falls back to it.
+    A stored internet-pairing secret must not force relay-sized chunks on a
+    connected peer.  If the link drops mid-transfer, this transfer fails on
+    its LAN closure (it does not silently switch bytes to the broker); a retry
+    asks for the route again and gets the relay-safe cut.
     """
     runtime, transport, relay = relay_rig.runtime, relay_rig.transport, relay_rig.relay
     transport.connected.add("remote")
     send, chunk_size = runtime._file_send_route("remote")
-    assert chunk_size > 0, "a dual-route peer was not cut to relay-safe chunks"
+    assert chunk_size == 0, "a connected peer must keep the LAN chunk size"
     assert send.lan_connected is True
+    assert send(b"x") is True
+    assert relay.published == []
 
     transport.connected.discard("remote")  # the LAN link drops after the offer
-    assert send(b"x") is True
-    assert send.lan_connected is False, "the fallback must be visible to the transfer"
-    assert len(relay.published) == 1
+    assert send(b"x") is False
+    assert send.lan_connected is False, "the loss must be visible to the transfer"
+    assert relay.published == []
+
+    retry_send, retry_chunk = runtime._file_send_route("remote")
+    assert retry_chunk > 0, "a retry after the link is gone is cut relay-safe"
+    assert retry_send.lan_connected is False
 
 
 def test_the_relay_only_file_route_is_marked_not_on_the_lan(relay_rig):

@@ -5840,6 +5840,83 @@ def test_a_file_can_be_sent_to_an_internet_paired_device(rig, tmp_path):
     assert request._raw_payload["chunk_size"] != CHUNK_SIZE
 
 
+@pytest.mark.parametrize("internet_on", [False, True])
+def test_a_lan_file_send_uses_lan_chunks_despite_a_stored_internet_pairing(
+    rig, tmp_path, internet_on
+):
+    """A live LAN link wins over a stored internet-pairing secret.
+
+    The 13 GiB report: the Mac was paired and on this LAN, while a stale
+    ``peer_relay_secrets`` entry also made it relay-reachable.  The send was cut
+    at 44,929-byte relay chunks (310,683 chunks) even though every frame crossed
+    the LAN; a relay-sized offer also made the receiver enforce the 50 MB relay
+    paste cap.  A connected peer must get the LAN offer instead, whether or not
+    internet sync is currently enabled.
+    """
+    runtime, pairing, transport, *_ = rig
+    pairing.add_peer("remote", "Remote", pairing.get_peer_certificate("remote"), paired=True)
+    transport.connected.add("remote")
+    runtime.config.internet_sync_enabled = internet_on
+    runtime.config.peer_relay_secrets["remote"] = "stale-relay-secret"
+    published = []
+
+    class Relay:
+        def publish(self, frame, topic, key, qos=0):
+            published.append(decode_message(frame))
+            return True
+
+    runtime.relay = Relay()
+    path = tmp_path / "report.txt"
+    path.write_text("hello on the LAN", encoding="utf-8")
+    try:
+        assert runtime.send_files([str(path)], "remote")
+    finally:
+        runtime.relay = None
+
+    requests = _file_requests(transport)
+    assert len(requests) == 1
+    assert requests[0]["kind"] == "file"
+    assert requests[0].get("chunk_size", CHUNK_SIZE) == CHUNK_SIZE
+    assert "chunk_size" not in requests[0], "a LAN offer keeps its original wire shape"
+    assert published == [], "nothing about a LAN send should reach the relay"
+
+
+@pytest.mark.parametrize("internet_on", [False, True])
+def test_a_lan_pull_uses_lan_chunks_despite_a_stored_internet_pairing(
+    rig, tmp_path, internet_on
+):
+    """The download side of the same regression: LAN state chooses the route.
+
+    A remote history entry pulled from a connected peer must be answered with
+    the LAN chunk size, even when the peer still has an internet-pairing secret
+    (and even when internet sync is switched off, as in the reported install).
+    """
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"x")
+    runtime, transport, entry = _pullable(rig, tmp_path, _file_row(str(path)))
+    runtime.config.internet_sync_enabled = internet_on
+    runtime.config.peer_relay_secrets["remote"] = "stale-relay-secret"
+    published = []
+
+    class Relay:
+        def publish(self, frame, topic, key, qos=0):
+            published.append(decode_message(frame))
+            return True
+
+    runtime.relay = Relay()
+    try:
+        _ask(runtime, transport, entry)
+    finally:
+        runtime.relay = None
+
+    requests = _file_requests(transport)
+    assert len(requests) == 1
+    assert requests[0]["kind"] == "clip_file"
+    assert requests[0].get("chunk_size", CHUNK_SIZE) == CHUNK_SIZE
+    assert "chunk_size" not in requests[0], "a LAN offer keeps its original wire shape"
+    assert published == [], "the answer must stay on the direct link"
+
+
 def test_the_update_refusal_event_carries_the_asset_it_held_back(rig):
     """`cached_not_newer` has a sentence that names the file; it needs the name."""
     runtime, _pairing, _transport, _discovery, _clipboard, _history, events, *_ = rig
@@ -6471,6 +6548,42 @@ def test_a_relay_paste_over_its_own_cap_is_refused(paste_rig):
 
     assert refused.value.code == "PASTE_RELAY_TOO_LARGE"
     assert runtime._pending_pastes == {}
+
+
+def test_a_lan_paste_over_the_relay_cap_is_not_refused(paste_rig):
+    """The 50 MB relay cap is for relay transfers, not for a connected peer.
+
+    A LAN offer carries no ``chunk_size``, which is what tells this side the
+    transfer is not a relay transfer.  The reported 13 GiB pull was refused with
+    ``relay_too_large`` only because the sender cut the offer relay-safe while
+    the devices were connected on the LAN.
+    """
+    state = paste_rig
+    runtime, transport, store = state["runtime"], state["transport"], state["store"]
+    runtime.config.relay_paste_max_mb = 1
+    entry = _offer_row(store, _offer_files("big.bin", size=2 * 1024 * 1024))
+    assert runtime.prepare_paste_entry(entry, confirmed=True)["requested"] is True
+
+    transport.message(
+        _wire(
+            "file_request",
+            transfer_id="t1",
+            file_name="big.bin",
+            file_size=2 * 1024 * 1024,
+            kind="clip_file",
+            entry="h-1",
+        ),
+        "remote",
+    )
+
+    rejects = [
+        msg._raw_payload
+        for _, msg in transport.sent
+        if getattr(msg, "msg_type", "") == "file_reject"
+    ]
+    assert rejects == []
+    assert entry in runtime._pending_pastes, "a LAN transfer past the relay cap stays live"
+    runtime.cancel_paste_entry(entry)
 
 
 def test_an_offer_whose_size_was_unknown_is_checked_when_the_file_arrives(paste_rig):

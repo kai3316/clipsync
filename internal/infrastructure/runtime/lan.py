@@ -1353,50 +1353,33 @@ class LanRuntime:
     def _file_send_route(self, pid):
         """Pick the send closure and chunk size for a file offer to *pid*.
 
-        A device that is both on the LAN and internet-paired gets the same
-        route policy chat already had: relay-safe chunk sizing and a LAN-first
-        closure that falls back to the relay.  Sending fixed to the LAN with
-        256 KiB chunks meant a link that dropped mid-transfer left the retry
-        path trying the dead LAN route with chunks the broker refuses.
+        A live direct LAN link is the route whenever there is one: the offer is
+        cut at this build's LAN CHUNK_SIZE (the field is left out) and frames go
+        only over the direct link.  A stored internet-pairing secret must not
+        make a LAN transfer crawl as if it were crossing the broker, nor make
+        the receiver read its offer as a relay transfer and enforce the relay
+        paste cap on it.
 
-        The closure carries ``lan_connected`` for the transfer manager: True
-        while frames are actually going out over the direct link, False on a
-        relay-only route and flipped to False the moment a LAN send fails and
-        the frame is handed to the broker.  A LAN-only transfer uses that to
-        skip the fixed post-send settle wait; a transfer that ever fell back
-        keeps it, and the chunk size stays relay-safe for a dual-route peer.
+        The relay-safe cut and the relay fallback are for a peer with no live
+        LAN connection.  If a LAN link drops mid-transfer the transfer fails;
+        retrying picks the route from the device state at that time.
         """
         if not pid:
             return self.transport.broadcast, 0
-        connected = pid in (self.transport.get_connected_peers() or [])
-        reachable = self._peer_is_internet_reachable(pid)
-        if reachable:
-            chunk_size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
-            chunk_size = min(
-                chunk_size, max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE)
-            )
-
-            def relay_send(data, pid=pid):
-                return self._relay_publish_to_peer(data, pid)
-
-            relay_send.lan_connected = False
-            if not connected:
-                return relay_send, chunk_size
-
-            def send(data, pid=pid, relay_send=relay_send):
-                if self.transport.send_to_peer(pid, data):
-                    send.lan_connected = True
-                    return True
-                # The LAN link is gone (or refused this frame): say so before
-                # the broker carries it, so the transfer sees the route change.
-                send.lan_connected = False
-                return relay_send(data)
-
-            send.lan_connected = True
-            return send, chunk_size
-        if connected:
+        if pid in (self.transport.get_connected_peers() or []):
             return self._lan_file_send(pid), 0
-        raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+        if not self._peer_is_internet_reachable(pid):
+            raise ApplicationError("NOT_CONNECTED", "Device is not connected")
+        chunk_size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
+        chunk_size = min(
+            chunk_size, max(1, self._relay_frame_limit() - BINARY_HEADER_SIZE)
+        )
+
+        def relay_send(data, pid=pid):
+            return self._relay_publish_to_peer(data, pid)
+
+        relay_send.lan_connected = False
+        return relay_send, chunk_size
 
     def _lan_file_send(self, pid):
         """A LAN-only send closure for file frames to *pid*.
@@ -1544,9 +1527,9 @@ class LanRuntime:
                 origin = entry.get("origin_paths") or []
                 if origin:
                     return self._send_files(list(origin), peer_id)
-                # Use the same route policy as a fresh send: an
-                # internet-paired peer gets relay-safe chunks and a LAN→relay
-                # fallback, instead of always re-dialling the dead LAN route.
+                # Use the same route policy as a fresh send: a peer that is
+                # connected here gets the LAN route and chunks, while one with
+                # no live LAN link is cut relay-safe and sent over the relay.
                 send_fn, chunk_size = self._file_send_route(peer_id)
                 send_kwargs = {"chunk_size": chunk_size} if chunk_size else {}
                 return self._send_file_or_refuse(entry["source_path"], send_fn, **send_kwargs)
@@ -2911,32 +2894,23 @@ class LanRuntime:
     def _file_route_for(self, pid: str) -> tuple:
         """How to send a file's frames to *pid*, and at what chunk size.
 
-        Two questions with one answer each, and they are coupled: the chunk size
-        is fixed when the offer is made while the route is chosen per frame, so a
-        transfer that *might* cross the relay has to be cut small enough for it
-        from the start.  Sizing by the live LAN link alone was the bug chat
-        already fixed for itself -- a link that drops halfway through a file
-        hands every remaining 256 KiB frame to a broker that refuses them,
-        failing a transfer that had already delivered most of itself.
-
-        The LAN case keeps the LAN wire format exactly as it was: the peer's own
-        send, and no ``chunk_size`` on the offer, so both that order and older
-        builds read it as they always did.
-
-        The relay case borrows the chat closure, which is LAN-first with a relay
-        fallback and carries the chunk-ack tag the public broker needs to be
-        trusted with a burst.  Sharing that closure rather than writing a second
-        one is the point: it is where "a dual-connected peer is sent to exactly
-        once" already lives, and a second copy of that rule is a second place for
-        it to be wrong.
+        The direct LAN link wins whenever one is live: the LAN case keeps its
+        original wire format (no ``chunk_size`` on the offer, 256 KiB chunks)
+        and never touches the relay.  A stored internet-pairing secret is not a
+        reason to put a LAN transfer on the relay-safe cut — doing that used to
+        make a 13 GiB LAN pull 310,683 chunks instead of 53,248 and, worse, let
+        the receiver read the offer as a relay transfer and refuse it against
+        the 50 MB relay paste cap.  Only a peer with no live LAN connection is
+        cut relay-safe and given the relay route.
         """
+        if pid in (self.transport.get_connected_peers() or []):
+            return self._lan_file_send(pid), 0
         if self._peer_is_internet_reachable(pid):
             size = ChatManager.relay_chunk_for(self.config.relay_max_message_bytes)
             return self._chat_send_fn(pid), size
-        # LAN-only answer: tag the closure so FileTransfer skips its fixed 1s
-        # settle when every frame actually crossed the direct link.  A relay
-        # fallback (or a link that refuses a frame) keeps the settle; see
-        # ``_lan_file_send``.
+        # No live LAN link and no relay pairing: the caller normally refused
+        # this already; keeping the LAN closure makes the send fail visibly
+        # instead of silently dropping the answer.
         return self._lan_file_send(pid), 0
 
     def _serve_clip_file(self, pid: str, payload: dict) -> None:
@@ -3008,8 +2982,10 @@ class LanRuntime:
                 return
             prepared.append((subject, archive))
 
-        # Asked for here rather than at the send: a peer that drops off the LAN mid-click is still
-        # the same peer on the relay, and this is the one place that decides which frames go where.
+        # Asked for here, from the device's state at the click: a live LAN link
+        # means LAN chunks and a LAN-only send, regardless of any stored
+        # internet-pairing secret.  Only a peer with no live LAN link is cut
+        # relay-safe and sent over the relay.
         send_fn, chunk_size = self._file_route_for(pid)
         sent = 0
         orphaned: list[tuple[str, str]] = []

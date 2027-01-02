@@ -62,15 +62,15 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 
 ## 下载
 
-到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.8 对应系统的安装包：
+到 [Releases](https://github.com/kai3316/clipsync/releases/latest) 下载 1.4.9 对应系统的安装包：
 
 | 系统 | 安装包 |
 |---|---|
-| Windows 10 / 11（64 位） | `ClipSync_1.4.8_x64-setup.exe` |
-| macOS 12+（Apple 芯片） | `ClipSync_1.4.8_aarch64.dmg` |
-| macOS 12+（Intel 芯片） | `ClipSync_1.4.8_x64.dmg` |
-| Linux（x86_64） | `ClipSync_1.4.8_amd64.deb` 或 `.AppImage` |
-| Linux（ARM64，尽力构建） | `ClipSync_1.4.8_arm64.deb` 或 `ClipSync_1.4.8_aarch64.AppImage` |
+| Windows 10 / 11（64 位） | `ClipSync_1.4.9_x64-setup.exe` |
+| macOS 12+（Apple 芯片） | `ClipSync_1.4.9_aarch64.dmg` |
+| macOS 12+（Intel 芯片） | `ClipSync_1.4.9_x64.dmg` |
+| Linux（x86_64） | `ClipSync_1.4.9_amd64.deb` 或 `.AppImage` |
+| Linux（ARM64，尽力构建） | `ClipSync_1.4.9_arm64.deb` 或 `ClipSync_1.4.9_aarch64.AppImage` |
 
 下载安装后打开就能用。**macOS 最低支持 macOS 12（Monterey）**，Apple 芯片与 Intel 对应上表两个安装包。应用只做了 ad-hoc 签名、未使用 Developer ID，也未经 Apple 公证，所以首次启动会被 Gatekeeper 拦下：
 
@@ -82,14 +82,14 @@ ClipSync 让你在几台电脑之间自然地复制粘贴：一边复制，另�
 **Windows** 安装包没有 Authenticode 代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。下载后建议核对 SHA-256，与 Release 说明中公布的值比对（不一致就不要运行）：
 
 ```powershell
-Get-FileHash .\ClipSync_1.4.8_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256
 # 或
-certutil -hashfile ClipSync_1.4.8_x64-setup.exe SHA256
+certutil -hashfile ClipSync_1.4.9_x64-setup.exe SHA256
 ```
 
 **Linux**：`.deb` 依赖 `libayatana-appindicator3-1`、`libwebkit2gtk-4.1-0`、`libgtk-3-0`、`xclip`，并推荐（Recommends）安装 `wl-clipboard`（apt 默认会安装）；使用 AppImage 时请自行确保已安装 `xclip`（X11）或 `wl-clipboard`（Wayland）。
 
-也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.8 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
+也可以从 Cloudflare R2 镜像下载（与 GitHub Releases 是同一份 1.4.9 字节，发布前已核对；镜像不可用时请用 Releases）：[Windows](https://dl.kai3316.dpdns.org/download/windows-x64.exe) · [macOS Apple 芯片](https://dl.kai3316.dpdns.org/download/macos-arm64.dmg) · [macOS Intel](https://dl.kai3316.dpdns.org/download/macos-x64.dmg) · [Linux x86_64](https://dl.kai3316.dpdns.org/download/linux-x64.AppImage) · [Linux ARM64](https://dl.kai3316.dpdns.org/download/linux-arm64.AppImage)
 
 ## 第一次使用
 
@@ -230,7 +230,7 @@ ClipSync 自己下载到接收目录的文件默认保留 7 天，缓存总量�
 
 <details>
 <summary>Windows 提示「已保护你的电脑」，或者怎么核对安装包？</summary>
-<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.8_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.8_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
+<p>Windows 安装包没有 Authenticode 代码签名，所以 SmartScreen 会提示「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」即可。安装前可在 PowerShell 里执行 <code>Get-FileHash .\ClipSync_1.4.9_x64-setup.exe -Algorithm SHA256</code>（或 <code>certutil -hashfile ClipSync_1.4.9_x64-setup.exe SHA256</code>），把结果与 Release 说明里公布的 SHA-256 比对；不一致就不要运行。</p>
 </details>
 
 <details>
@@ -240,7 +240,7 @@ ClipSync 自己下载到接收目录的文件默认保留 7 天，缓存总量�
 
 ## 反馈与支持
 
-- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.8 安装包和更新清单（权威下载源）
+- [Releases](https://github.com/kai3316/clipsync/releases)：1.4.9 安装包和更新清单（权威下载源）
 - [Issues](https://github.com/kai3316/clipsync/issues)：问题反馈与漏洞报告
 - [官网](https://kai3316.dpdns.org/)：功能介绍和界面截图（域名若失效请以 GitHub 为准）
 - [下载](https://kai3316.dpdns.org/#download)：Windows / macOS / Linux 安装包（Cloudflare R2 镜像）

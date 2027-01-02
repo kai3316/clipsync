@@ -1052,10 +1052,12 @@ def test_a_manual_paste_still_falls_back_to_the_relay_after_the_lan_link_drops(a
 def test_an_auto_fetch_for_a_dual_paired_peer_still_uses_its_lan_link(auto_rig):
     """Both routes paired: the offer came on the LAN, so the pull runs on it.
 
-    The sender cuts a dual-route file for the relay (its frames are relay-sized
-    and sent LAN-first), so the offer says ``relay=True`` even while the bytes
-    travel the direct link.  That must not be mistaken for a relay fallback:
-    the automatic fetch completes as long as the LAN link is actually up.
+    A live LAN link now makes the sender use LAN chunks, but an offer can still
+    be relay-sized: the link may have come up after that transfer was cut, or
+    one side may be on a build that predates the LAN-first route.  Such an offer
+    says ``relay=True`` even while its bytes travel the direct link.  That must
+    not be mistaken for a relay fallback: the automatic fetch completes as long
+    as the LAN link is actually up.
     """
     state = auto_rig
     runtime, transport, store = state["runtime"], state["transport"], state["store"]
@@ -1065,8 +1067,8 @@ def test_an_auto_fetch_for_a_dual_paired_peer_still_uses_its_lan_link(auto_rig):
     transport.message(offer_message("h-1", _files("a.txt"), msg_id="m-1"), "remote")
     entry = auto_entry_of(runtime, transport)
 
-    # Relay-sized chunks are what a dual-route sender offers, delivered here
-    # on the live LAN link (via_relay=False).
+    # An offer that was cut relay-safe before the link was up, delivered here on
+    # the live LAN link (via_relay=False).
     serve_file(transport, "t1", "h-1", "a.txt", b"hello", chunk_size=1000)
 
     saved = receive_dir / "a.txt"
